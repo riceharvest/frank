@@ -362,9 +362,11 @@ def _quantize_mx_core(
 
         return best_err, best_scale_codes, best_q_codes
 
-    # When row_fisher is supplied with a nonzero rot_seed, pick the best block-local
-    # H_32 sign seed minimizing Fisher-weighted error D_G[i] * err[i] (+0 B runtime cost!).
-    if rf is not None and rot_seed != 0 and fisher_seed_candidates > 1:
+    # When row_fisher is supplied with a nonzero rot_seed and NOT part of a fused projection group
+    # (fusion_group == 0), pick the best block-local H_32 sign seed minimizing Fisher-weighted error
+    # D_G[i] * err[i] (+0 B runtime cost!). Fused groups (qkv_proj / gate_up_proj) MUST share one
+    # identical rot_seed across all members so vLLM attaches pre-quantized payloads with zero requant.
+    if rf is not None and rot_seed != 0 and fisher_seed_candidates > 1 and int(fusion_group) == 0:
         best_obj = float("inf")
         chosen_seed = rot_seed
         best_scale_codes = None

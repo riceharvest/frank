@@ -1719,6 +1719,195 @@ class TestCUDAGraphDecodeAndFastKernels:
         assert inspect_frank_dir(out_cli)["sha256_verified"] is True
 
 
+def test_load_frank_model_preserves_nondefault_rope_theta(tmp_path):
+    """Regression: transformers 5.x stores rope_theta in config.rope_parameters and drops
+    self.rope_init_fn on Qwen3RotaryEmbedding. load_frank_model MUST preserve exact non-default
+    inv_freq & original_inv_freq (1_000_000.0) rather than falling back to 10_000.0 or zeros.
+    """
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    torch.manual_seed(123)
+    cfg = Qwen3Config(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=1024,
+        rope_theta=1_000_000.0,
+        tie_word_embeddings=True,
+    )
+    ref = Qwen3ForCausalLM(cfg).to(torch.bfloat16).eval()
+    src = tmp_path / "qwen3_rope1m"
+    ref.save_pretrained(str(src), safe_serialization=True)
+    # Reload via from_pretrained so inv_freq matches standard HF FP32 non-persistent buffer init
+    ref = Qwen3ForCausalLM.from_pretrained(str(src), torch_dtype=torch.bfloat16).eval()
+
+    out = tmp_path / "qwen3_rope1m_frank"
+    quantize_hf_model(
+        src,
+        out,
+        preset="lossless-max",
+        calib_mode="online",
+        device="cpu",
+        dtype=torch.bfloat16,
+        verbose=False,
+    )
+    loaded = load_frank_model(out, device="cpu", dtype=torch.bfloat16, verify_sha256=True)
+
+    inv_ref = ref.model.rotary_emb.inv_freq.float()
+    inv_got = loaded.model.rotary_emb.inv_freq.float()
+    assert (inv_ref - inv_got).abs().max().item() == 0.0, (
+        f"inv_freq drifted: ref[1]={inv_ref[1].item():.6e} vs got[1]={inv_got[1].item():.6e}"
+    )
+    if hasattr(ref.model.rotary_emb, "original_inv_freq"):
+        orig_ref = ref.model.rotary_emb.original_inv_freq.float()
+        orig_got = loaded.model.rotary_emb.original_inv_freq.float()
+        assert (orig_ref - orig_got).abs().max().item() == 0.0, (
+            f"original_inv_freq drifted: max_diff={(orig_ref - orig_got).abs().max().item()}"
+        )
+
+    # Verify long-position (pos=500..515) logits stay tightly aligned to BF16 reference
+    ids = torch.randint(0, 256, (1, 16), dtype=torch.long)
+    pos = torch.arange(500, 516, dtype=torch.long).unsqueeze(0)
+    with torch.no_grad():
+        logits_ref = ref(input_ids=ids, position_ids=pos).logits.float()
+        logits_got = loaded(input_ids=ids, position_ids=pos).logits.float()
+    cos = torch.nn.functional.cosine_similarity(
+        logits_ref.reshape(-1), logits_got.reshape(-1), dim=0
+    ).item()
+    assert cos > 0.99, f"Long-position RoPE logits diverged (cos={cos:.4f})"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton M=1..64 + Split-K + CUDAGraph test")
+def test_triton_splitk_and_m1_to_m64_fp16_bf16_cudagraph():
+    """Verify all 5 fused Triton GEMM modes across M in {1, 8, 16, 32, 64}, both float16 and
+    bfloat16, Split-K shapes (N<=1024, K>=2048) & standard shapes, Law-6 bit-exactness (M=1..16),
+    and CUDA graph capture+replay at M=32 with zero HBM dequant fallback.
+    """
+    from frank.kernels import (
+        fast_fp8_row_gemm,
+        fast_int4_gemm,
+        fast_mxfp4_gemm,
+        fast_mxfp6_gemm,
+        fast_nvfp4_gemm,
+    )
+    from frank.mode_m import dequantize_mx, quantize_mxfp4, quantize_mxfp6
+    from frank.mode_n import (
+        decode_ue4m3,
+        dequantize_int4_uint4b8,
+        dequantize_nvfp4,
+        quantize_int4_uint4b8,
+        quantize_nvfp4,
+    )
+    from frank.zipf_mckp import _quantize_signed_e4m3_rows
+
+    dev = torch.device("cuda")
+    torch.manual_seed(77)
+
+    # Test both standard shape (split_k=1) and down_proj/o_proj Split-K shape (N<=1024, K>=2048)
+    shapes = [(128, 128), (256, 2048)]
+    dtypes = [torch.float16, torch.bfloat16]
+
+    for n_out, k_in in shapes:
+        w = torch.randn(n_out, k_in, device=dev, dtype=torch.float32) * 0.04
+        q_nv4 = quantize_nvfp4(w)
+        w_nv4 = dequantize_nvfp4(q_nv4, dtype=torch.float32)
+
+        q_i4 = quantize_int4_uint4b8(w)
+        w_i4 = dequantize_int4_uint4b8(q_i4, dtype=torch.float32)
+
+        q_mx4 = quantize_mxfp4(w, rot_seed=19)
+        w_mx4 = dequantize_mx(q_mx4, dtype=torch.float32, undo_rotation=True)
+
+        q_mx6 = quantize_mxfp6(w, rot_seed=23)
+        w_mx6 = dequantize_mx(q_mx6, dtype=torch.float32, undo_rotation=True)
+
+        fp8_codes, fp8_scales = _quantize_signed_e4m3_rows(w)
+        fp8_sign = torch.where((fp8_codes & 0x80) != 0, -1.0, 1.0)
+        w_fp8 = fp8_sign * decode_ue4m3(fp8_codes & 0x7F, validate=False) * fp8_scales.float().unsqueeze(-1)
+
+        cases = [
+            (
+                "nvfp4",
+                w_nv4,
+                lambda x, q=q_nv4, n=n_out, k=k_in: fast_nvfp4_gemm(
+                    x, q.w_packed, q.w_scales, float(q.s_global), n, k
+                ),
+            ),
+            (
+                "int4",
+                w_i4,
+                lambda x, q=q_i4, n=n_out, k=k_in: fast_int4_gemm(
+                    x, q.w_packed, q.w_scales, int(q.group_size), n, k
+                ),
+            ),
+            (
+                "mxfp4",
+                w_mx4,
+                lambda x, q=q_mx4, n=n_out, k=k_in: fast_mxfp4_gemm(
+                    x, q.w_packed, q.w_scales, int(q.rot_seed), n, k
+                ),
+            ),
+            (
+                "mxfp6",
+                w_mx6,
+                lambda x, q=q_mx6, n=n_out, k=k_in: fast_mxfp6_gemm(
+                    x, q.w_packed, q.w_scales, int(q.rot_seed), n, k
+                ),
+            ),
+            (
+                "fp8_row",
+                w_fp8,
+                lambda x, c=fp8_codes, s=fp8_scales, n=n_out, k=k_in: fast_fp8_row_gemm(
+                    x, c, s, n, k
+                ),
+            ),
+        ]
+
+        for dt in dtypes:
+            x64 = torch.randn(64, k_in, device=dev, dtype=dt)
+            tol = 5e-2 if dt == torch.bfloat16 else 1.5e-2
+            for name, w_ref, fn in cases:
+                y1 = fn(x64[:1])
+                y8 = fn(x64[:8])
+                y16 = fn(x64[:16])
+                y32 = fn(x64[:32])
+                y64 = fn(x64)
+
+                # Law 6 bit-exactness across M=1..16 (same BLOCK_M=16 TC tile + deterministic Split-K)
+                assert (y1[0] - y8[0]).abs().max().item() == 0.0, f"{name} {dt} ({n_out},{k_in}) M1!=M8"
+                assert (y1[0] - y16[0]).abs().max().item() == 0.0, f"{name} {dt} ({n_out},{k_in}) M1!=M16"
+
+                # Numerical parity against exact FP32 dequantized reference at all M
+                for m_sz, ym in ((1, y1), (8, y8), (16, y16), (32, y32), (64, y64)):
+                    assert ym.dtype == dt and ym.shape == (m_sz, n_out)
+                    ref_y = torch.matmul(x64[:m_sz].float(), w_ref.t())
+                    err = (ym.float() - ref_y).abs().max().item()
+                    assert err < tol, f"{name} {dt} ({n_out},{k_in}) M={m_sz} err={err:.4e} >= {tol}"
+
+            # CUDA Graph capture + replay at M=32 on Split-K shape for all 5 modes
+            if k_in >= 2048:
+                x_static = x64[:32].clone()
+                for name, _, fn in cases:
+                    # Warmup JIT outside graph capture
+                    _ = fn(x_static)
+                    torch.cuda.synchronize()
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g):
+                        y_g = fn(x_static)
+                    x_static.copy_(torch.randn(32, k_in, device=dev, dtype=dt))
+                    g.replay()
+                    torch.cuda.synchronize()
+                    expected = fn(x_static)
+                    assert (y_g - expected).abs().max().item() == 0.0, (
+                        f"CUDAGraph mismatch for {name} {dt} at M=32"
+                    )
+
+
+
 
 
 

@@ -33,18 +33,34 @@ from .mode_n import (
 )
 
 
-def _quantize_signed_e4m3_rows(w: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Portable bit-exact signed E4M3FN per-row quantization (1 byte/param + FP32 row scale)."""
-    wf = w.to(torch.float32)
-    row_amax = wf.abs().amax(dim=-1)  # [N]
-    nonzero = row_amax > 0.0
-    row_scale = torch.where(nonzero, row_amax / UE4M3_MAX_VAL, torch.ones_like(row_amax))
-    scaled = wf / row_scale.unsqueeze(-1)
-    sign = (scaled < 0).to(torch.uint8) << 7
-    mag_code = encode_ue4m3(scaled.abs())  # [0..126]
-    packed = torch.where(mag_code == 0, torch.zeros_like(mag_code), sign | mag_code)
-    row_scale = torch.where(nonzero, row_scale, torch.zeros_like(row_scale))
-    return packed.contiguous(), row_scale.contiguous()
+def _quantize_signed_e4m3_rows(w: torch.Tensor, row_chunk: int = 16384) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Portable bit-exact signed E4M3FN per-row quantization (1 byte/param + FP32 row scale).
+
+    Chunks large vocab matrices along dim 0 so peak temporary memory (from `torch.bucketize`
+    int64 intermediates) stays bounded under ~150 MiB even for V=152K..256K.
+    """
+    n = int(w.shape[0])
+    if n <= row_chunk or w.ndim != 2:
+        wf = w.to(torch.float32)
+        row_amax = wf.abs().amax(dim=-1)  # [N]
+        nonzero = row_amax > 0.0
+        row_scale = torch.where(nonzero, row_amax / UE4M3_MAX_VAL, torch.ones_like(row_amax))
+        scaled = wf / row_scale.unsqueeze(-1)
+        sign = (scaled < 0).to(torch.uint8) << 7
+        mag_code = encode_ue4m3(scaled.abs())  # [0..126]
+        packed = torch.where(mag_code == 0, torch.zeros_like(mag_code), sign | mag_code)
+        row_scale = torch.where(nonzero, row_scale, torch.zeros_like(row_scale))
+        return packed.contiguous(), row_scale.contiguous()
+
+    k = int(w.shape[1])
+    packed_out = torch.empty((n, k), device=w.device, dtype=torch.uint8)
+    scale_out = torch.empty((n,), device=w.device, dtype=torch.float32)
+    for r0 in range(0, n, row_chunk):
+        r1 = min(r0 + row_chunk, n)
+        p_c, s_c = _quantize_signed_e4m3_rows(w[r0:r1], row_chunk=row_chunk)
+        packed_out[r0:r1] = p_c
+        scale_out[r0:r1] = s_c
+    return packed_out, scale_out
 
 
 def _dequantize_signed_e4m3_rows(packed: torch.Tensor, row_scale: torch.Tensor) -> torch.Tensor:
@@ -488,15 +504,50 @@ def quantize_zipf_mckp_vocab(
     else:
         t0_w, t0_s = _quantize_signed_e4m3_rows(w0)
 
-    # Tier 1: Mode-N NVFP4 or Mode-N-INT4
+    # Tier 1: Mode-N NVFP4 or Mode-N-INT4 (chunked along rows for V > 16384 to bound peak VRAM)
     t1_w: Optional[object] = None
     if o2 > o1:
         w1 = w_ord[o1:o2]
+        n1 = o2 - o1
+        row_chunk = 16384
         if tier1_mode == "nvfp4":
-            t1_w = quantize_nvfp4(w1)
+            if n1 <= row_chunk:
+                t1_w = quantize_nvfp4(w1)
+            else:
+                from .mode_n import compute_shared_s_global
+
+                sg = compute_shared_s_global([w1], ct_divisor_snap=True)
+                wp_out = torch.empty((n1, h // 2), device=w1.device, dtype=torch.uint8)
+                ws_out = torch.empty((n1, h // 16), device=w1.device, dtype=torch.uint8)
+                for r0 in range(0, n1, row_chunk):
+                    r1 = min(r0 + row_chunk, n1)
+                    q_c = quantize_nvfp4(w1[r0:r1], s_global=sg)
+                    wp_out[r0:r1] = q_c.w_packed
+                    ws_out[r0:r1] = q_c.w_scales
+                t1_w = NVFP4Tensor(
+                    w_packed=wp_out,
+                    w_scales=ws_out,
+                    s_global=sg,
+                    shape=(n1, h),
+                )
         else:
             gs = 128 if h % 128 == 0 else 32
-            t1_w = quantize_int4_uint4b8(w1, group_size=gs)
+            if n1 <= row_chunk:
+                t1_w = quantize_int4_uint4b8(w1, group_size=gs)
+            else:
+                wp_out = torch.empty((n1, h // 2), device=w1.device, dtype=torch.uint8)
+                ws_out = torch.empty((n1, h // gs), device=w1.device, dtype=torch.float16)
+                for r0 in range(0, n1, row_chunk):
+                    r1 = min(r0 + row_chunk, n1)
+                    q_c = quantize_int4_uint4b8(w1[r0:r1], group_size=gs)
+                    wp_out[r0:r1] = q_c.w_packed
+                    ws_out[r0:r1] = q_c.w_scales
+                t1_w = INT4Uint4b8Tensor(
+                    w_packed=wp_out,
+                    w_scales=ws_out,
+                    shape=(n1, h),
+                    group_size=gs,
+                )
 
     # Tier 2: Mode-C 3.0 bpw slab
     t2_w: Optional[ModeCSlabTensor] = None

@@ -3087,11 +3087,9 @@ def _run_streaming_decoder_layer_forward(
     del sub_sd
 
     # Re-initialize any leftover meta buffers (e.g. non-persistent inv_freq inside a layer)
-    for bname, buf in list(lmod.named_buffers()):
-        if buf is not None and buf.is_meta:
-            parts = bname.rsplit(".", 1)
-            parent = lmod.get_submodule(parts[0]) if len(parts) == 2 else lmod
-            parent.register_buffer(parts[-1], torch.zeros(buf.shape, device=dev, dtype=buf.dtype), persistent=False)
+    from .hf_loader import _reinit_nonpersistent_meta_buffers
+
+    _reinit_nonpersistent_meta_buffers(lmod, dev)
 
     x_bufs: Dict[str, List[torch.Tensor]] = {n: [] for n in target_linear_names}
     handles = []
