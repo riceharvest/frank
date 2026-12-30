@@ -20,6 +20,31 @@ What is stitched inside `FRK1` — and why each piece stays in its lane:
 
 ---
 
+## Frank's Parts (Credits & Anatomy)
+
+Every organ in Frank comes from someone who did real systems or math work during the late-2026 quantization wave. Credit where credit is due:
+
+| Organ / Primitive in Frank | Upstream Source & Creators | What Frank Takes (and Where It Lives) |
+| :--- | :--- | :--- |
+| **NVFP4 `E2M1` + `UE4M3` microblocks** | **NVIDIA** (Blackwell `NVFP4` / `ModelOpt`) | Stock `G=16` microblock format + shared FP32 `s_global` ([`frank/mode_n.py`](frank/mode_n.py)) |
+| **Four Over Six (`4/6`) scaling** | **Four Over Six** (`arXiv:2512.02010`) | Per-block `max=4` vs `max=6` E2M1 grid selection ([`frank/mode_n.py`](frank/mode_n.py)) |
+| **`±2 ULP` block scale search** | **ScaleSearch** (`arXiv:2605.12464`, MLSys 2026) | Offline UE4M3 block-scale neighborhood search ([`frank/mode_n.py`](frank/mode_n.py)) |
+| **CT-optimal divisor snapping** | **QUASAR** — Vincent Counathe ([`vincentcounathe/quasar-qat`](https://github.com/vincentcounathe/quasar-qat), `arXiv:2608.13966`) | `ct_divisor_snap` exact FP32 `1/s_global` grid snapping (`+0 B`, [`frank/mode_n.py`](frank/mode_n.py)) |
+| **OCP MXFP4 / MXFP6 + `Midmax` + `H_32`** | **OCP Microscaling v1.1** + **MR-GPTQ / QuTLASS** (`arXiv:2509.23202`, ICLR 2026) + **Composability Study** (`arXiv:2611.32873`) | `G=32 UE8M0` `MXFP4`/`MXFP6` paired strictly 1:1 with GPU-native block-local `H_32` + `Midmax` scales ([`frank/mode_m.py`](frank/mode_m.py)) |
+| **`0x3600` 4 KiB cold slabs, `Zipf-MCKP`, `R141`** | **KroQ / `xe-serve`** — Sergio ([`SergiioB/kroq`](https://github.com/SergiioB/kroq), [`SergiioB/xe-serve`](https://github.com/SergiioB/xe-serve)) | `Mode-C` zero-SLM `0x3600` 4 KiB cold-MoE slabs, 3-tier `Zipf-MCKP` `lm_head`, and `R141` `g128` + exact-FP16 `in_scales` guard ([`frank/mode_c.py`](frank/mode_c.py), [`frank/zipf_mckp.py`](frank/zipf_mckp.py), [`frank/laws.py`](frank/laws.py)) |
+| **Trellis baseline & Output-Fisher $D_G$** | **ExLlamaV3** — turboderp ([`turboderp-org/exllamav3`](https://github.com/turboderp-org/exllamav3)) + **EXL3-KFC / KronQ** — `spiritbuun` / `Buun` (`arXiv:2607.07964`, `arXiv:2608.06291`) | Diagonal output-Fisher weighting $D_G = \mathrm{diag}(\mathbb{E}[g_i^2])$ across `Mode-N`/`Mode-M`/calibration (`+0 B`, [`frank/mode_n.py`](frank/mode_n.py), [`frank/calibrate.py`](frank/calibrate.py)) |
+| **Low-rank nonlinear BF16 MoE compensator** | **kaiPTQ / kaiLLM** — Benjamin Marie / The Kaitchup ([`the-kaitchup/kaiLLM`](https://github.com/the-kaitchup/kaiLLM), [KIndex](https://kindex.kaitchup.com/)) | Optional `y += B_L silu(A_L h)` BF16 residual compensator (`<0.02 bpw`) orthogonal to stock MMA + KIndex empirical W4A16/W4A8 & attention-elevation rules ([`frank/compensator.py`](frank/compensator.py)) |
+| **`+0 B` monotonic Hessian flip-refinement** | **MACaQ / oMLX (`oQ3e`/`oQ4h`)** — Jundot ([`jundot/omlx`](https://github.com/jundot/omlx), `arXiv:2611.10649`) | `H + 3 diag(H)` accept-only neighbor-code flips + mandatory calibration-walk forward-parity self-check ([`frank/calibrate.py`](frank/calibrate.py)) |
+| **Schur Replay, GPTAQ & Ridge-Prior Qronos** | **Schur Replay** (`arXiv:2609.36654`), **GPTAQ** (`arXiv:2504.02692`), **Qronos** (`arXiv:2505.11695`) | Exact block Schur-complement Hessian replay + past-layer error cancellation with exact `(rhs + λW)H⁻¹` nullspace preservation ([`frank/calibrate.py`](frank/calibrate.py)) |
+| **Cold-MoE synthetic router calibration** | **FEED** (`arXiv:2612.29854`) | FP32 router-difference synthetic token generation preventing cold-expert Hessian starvation ([`frank/calibrate.py`](frank/calibrate.py)) |
+| **Damped assistant-only `+0 B` KL polish** | **EXLR8** & **Unsloth Dynamic 3.5** (Unsloth) | `0.6×` damped assistant-only Forward-KL polish (masking tool stdout) + elevated attention/spine protection ([`frank/calibrate.py`](frank/calibrate.py), [`frank/hf_quantize.py`](frank/hf_quantize.py)) |
+| **Non-Zipf Engram / PLE 4-bit memory** | **GateRQ** (`arXiv:2610.35985`) | `x²`-weighted 4-bit host-`mmap` Engram/PLE policy (explicitly forbidding Zipf tiering on conditional memory, [`frank/hf_quantize.py`](frank/hf_quantize.py)) |
+| **Dense vs MoE A8 activation policy** | **dokidoki-humming** & **FITQ 2.0** ([`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)) | `dynamic_group (gs=128)` dense A8 / `dynamic_token` MoE A8 guards + `f64` Hadamard Hessian accumulation ([`frank/laws.py`](frank/laws.py), [`frank/calibrate.py`](frank/calibrate.py)) |
+| **Tail-risk & geometric drift evaluation** | **OptiQ (`optiq-quality`)** — Ivan K ([`srose69/optiq`](https://github.com/srose69/optiq)) + **SLQ** (`arXiv:2605.02404`) + **Ivan Fioravanti** (`ICE5`) | Clean-room bounded `TV`, `CVaR 10%/1%`, `Answer nats`, exact pruned Voronoi `LDD`, `EAR@100`, and premature-surrender gates ([`frank/eval_agentic.py`](frank/eval_agentic.py)) |
+| **KV rotation absorption & spec-verify lock** | **ManifoldKV v5** ([`riceharvest/manifold-kv`](https://github.com/riceharvest/manifold-kv)) & **UniSpec v2** ([`riceharvest/unispec`](https://github.com/riceharvest/unispec)) | Offline RoPE-free `R_v`/`R_v^T` & MLA `Q` absorption, `k_proj.bias` `c_fast` handoff, `HotVocabHead` Tier-0 pinning, and Law-6 `0.0` `M=1..16` verify ([`frank/codesign.py`](frank/codesign.py), [`frank/kernels.py`](frank/kernels.py)) |
+
+---
+
 ## Architecture & 6 Non-Composition Laws
 
 <p align="center">
