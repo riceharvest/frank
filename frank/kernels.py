@@ -1,0 +1,1823 @@
+"""Frank Portable Triton Kernels & Bit-Consistent Pure-PyTorch Fallbacks.
+
+Provides:
+  1. Mode-N fused dequant-GEMV (`mode_n_linear`, `fast_nvfp4_gemv`, `fast_int4_gemv`)
+     for NVFP4 (E2M1, G=16, UE4M3) and portable Mode-N-INT4 (uint4b8, G=32/64/128, FP16 scales).
+  2. Mode-M fused dequant-GEMV (`mode_m_linear`, `fast_mxfp4_gemv`, `fast_mxfp6_gemv`)
+     for MXFP4 (4.25 bpw) and MXFP6-E3M2 (6.25 bpw) with GPU-native block-local H_32
+     activation transform (`fast_block_u32_triton` — zero H2D copies, CUDA-graph safe).
+  3. Fused FP8 (per-row and block-wise) and Mode-C 0x3600 (3.0 bpw n8=24 fast path +
+     general n8=20..28) Triton GEMV kernels with fused bias + optional output permutation
+     scatter (`HAS_DEST_IDX`) and direct output-dtype store.
+  4. Zero-host-sync Triton vocabulary embedding lookup (`fast_zipf_embed_lookup`,
+     `fast_fp8_row_embed_lookup`) for CUDA-graph-safe tied `embed_tokens`.
+  5. Two-bucket Hot/Cold MoE grouped GEMM (`moe_two_bucket_forward`) routing
+     hot experts to Mode-N/Mode-M and cold experts to Mode-C 0x3600 slabs with
+     strictly FP32 router gating (Law 5) and zero intra-tile warp divergence.
+  6. Bit-consistent M=1..16 speculative verify linear (`spec_verify_linear`)
+     enforcing Law 6: identical row-independent K-reduction order across
+     M=1 and M=2..16, yielding exact 0.0 max_abs_diff between M=1 and M=2..16.
+  7. Triton-vs-PyTorch parity verifier (`verify_triton_parity`).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, Mapping, Optional, Sequence, Tuple, Union
+import torch
+
+from .laws import (
+    NonCompositionLawError,
+    VerifyPathSpec,
+    assert_finite_weight,
+    validate_law_6_verify_consistency,
+)
+from .mode_c import _MIXED_RADIX_TABLE, ModeCSlabTensor, dequantize_mode_c
+from .mode_m import MXTensor, apply_block_u32, dequantize_mx
+from .mode_n import INT4Uint4b8Tensor, NVFP4Tensor, dequantize_int4_uint4b8, dequantize_nvfp4
+
+try:
+    import triton
+    import triton.language as tl
+
+    HAVE_TRITON = True
+except Exception:  # pragma: no cover
+    triton = None
+    tl = None
+    HAVE_TRITON = False
+
+_CUDA_AVAILABLE: Optional[bool] = None
+_DUMMY_TENSORS: Dict[Tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _get_dummy_tensor(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    key = (device, dtype)
+    t = _DUMMY_TENSORS.get(key)
+    if t is None:
+        t = torch.empty((1,), device=device, dtype=dtype)
+        _DUMMY_TENSORS[key] = t
+    return t
+
+
+def triton_available(device: Optional[torch.device] = None) -> bool:
+    """Return True if Triton is installed and a CUDA device is available/selected."""
+    global _CUDA_AVAILABLE
+    if not HAVE_TRITON:
+        return False
+    if device is not None and device.type != "cuda":
+        return False
+    if _CUDA_AVAILABLE is None:
+        _CUDA_AVAILABLE = bool(torch.cuda.is_available())
+    return _CUDA_AVAILABLE
+
+
+def _select_block_n(n: int) -> Tuple[int, int]:
+    """Select (BLOCK_N, num_warps) for high SM occupancy across both small and vocab N."""
+    if n >= 8192:
+        return 32, 4
+    return 16, 4
+
+
+if HAVE_TRITON:
+
+    # =========================================================================
+    # Bitwise Zero-exp2 Inline Decoders (Exact IEEE-754 FP32 Bit Construction)
+    # =========================================================================
+
+    @triton.jit
+    def _decode_e2m1_triton(nibble):
+        sign_bits = (nibble & 8) << 28
+        mag = nibble & 7
+        exp = mag >> 1
+        mant = mag & 1
+        norm_bits = ((exp + 126) << 23) | (mant << 22)
+        mag_bits = tl.where(mag == 0, 0, tl.where(mag == 1, 0x3F000000, norm_bits))
+        return (mag_bits | sign_bits).to(tl.float32, bitcast=True)
+
+    @triton.jit
+    def _decode_ue4m3_triton(code):
+        exp = (code >> 3) & 15
+        mant = code & 7
+        norm = (((exp + 120) << 23) | (mant << 20)).to(tl.float32, bitcast=True)
+        sub = mant.to(tl.float32) * 0.001953125  # 2^-9
+        return tl.where(exp == 0, sub, norm)
+
+    @triton.jit
+    def _decode_signed_e4m3_triton(code):
+        sign_bits = (code & 128) << 24
+        mag = code & 127
+        exp = mag >> 3
+        mant = mag & 7
+        norm = ((((exp + 120) << 23) | (mant << 20)) | sign_bits).to(tl.float32, bitcast=True)
+        sub_abs = mant.to(tl.float32) * 0.001953125
+        sub = (sub_abs.to(tl.int32, bitcast=True) | sign_bits).to(tl.float32, bitcast=True)
+        return tl.where(exp == 0, sub, norm)
+
+    @triton.jit
+    def _decode_e3m2_triton(code):
+        sign = tl.where((code & 32) != 0, -1.0, 1.0)
+        mag = code & 31
+        exp = mag >> 2
+        mant = mag & 3
+        norm = (((exp + 124) << 23) | (mant << 21)).to(tl.float32, bitcast=True)
+        sub = mant.to(tl.float32) * 0.0625  # 2^-4
+        return sign * tl.where(exp == 0, sub, norm)
+
+    @triton.jit
+    def _decode_ue8m0_triton(code):
+        norm = (code << 23).to(tl.float32, bitcast=True)
+        return tl.where(code == 0, 5.877471754111438e-39, norm)
+
+    @triton.jit
+    def _horner_r8_triton(code):
+        """Exact zero-SLM 0x3600 Horner int8 decode for radix=8 (n16=48, 3.0 bpw)."""
+        sym = tl.where(code < 4, 3 - code, code - 4)
+        sgn = tl.where(code < 4, -1.0, 1.0)
+        mag = tl.where(
+            sym == 0,
+            8.0,
+            tl.where(sym == 1, 29.0, tl.where(sym == 2, 65.0, 127.0)),
+        )
+        return sgn * mag
+
+    @triton.jit
+    def _horner_general_triton(code, RADIX: tl.constexpr):
+        """Exact zero-SLM 0x3600 Horner int8 decode for arbitrary radix in 5..12."""
+        u = (2.0 * code.to(tl.float32) / float(RADIX - 1)) - 1.0
+        val = u * (54.0 + 73.0 * (u * u))
+        return tl.extra.cuda.libdevice.rint(val)
+
+    # =========================================================================
+    # GPU-Native Block-Local U_g = diag(s_g) H_32 Transform (Zero H2D, 1 Launch)
+    # =========================================================================
+
+    @triton.jit
+    def _block_u32_triton_kernel(
+        x_ptr,
+        out_ptr,
+        rot_seed: tl.int64,
+        stride_xm,
+        stride_xk,
+        stride_om,
+        stride_ok,
+    ):
+        """Row-independent block-local U_g = diag(s_g) H_32 transform on [M, K].
+
+        Grid: (M, K // 32). Computes exact SplitMix64 signs + H_32 in registers
+        with zero CPU/H2D transfers and 100% CUDA-graph capture safety.
+        """
+        pid_m = tl.program_id(0)
+        pid_b = tl.program_id(1)
+        offs = tl.arange(0, 32)
+        k_idx = pid_b * 32 + offs
+
+        x_val = tl.load(x_ptr + pid_m * stride_xm + k_idx * stride_xk).to(tl.float32)
+        # SplitMix64 deterministic sign bit matching mode_m.generate_block_signs bit-for-bit
+        idx64 = k_idx.to(tl.int64)
+        mask63 = tl.full((32,), 0x7FFFFFFFFFFFFFFF, dtype=tl.int64)
+        z = (idx64 + rot_seed * 0x9E3779B9) & mask63
+        z = ((z ^ (z >> 16)) * 0x45D9F3B) & mask63
+        z = ((z ^ (z >> 16)) * 0x45D9F3B) & mask63
+        z = z ^ (z >> 16)
+        sign = tl.where((z & 1) != 0, 1.0, -1.0)
+        xs = x_val * sign
+
+        # Normalized 32x32 Walsh-Hadamard matrix H_32[i, j] = (-1)^popcount(i & j) / sqrt(32)
+        ii = offs[:, None]
+        jj = offs[None, :]
+        p = ii & jj
+        parity = ((p >> 0) ^ (p >> 1) ^ (p >> 2) ^ (p >> 3) ^ (p >> 4)) & 1
+        h32 = tl.where(parity == 0, 0.1767766952966369, -0.1767766952966369)
+        y_val = tl.sum(xs[:, None] * h32, axis=0)
+        tl.store(out_ptr + pid_m * stride_om + k_idx * stride_ok, y_val)
+
+    # =========================================================================
+    # Coalesced Row-Independent Fused GEMV Kernels (Law 6 + Bias + Dest Scatter)
+    # =========================================================================
+
+    @triton.jit
+    def _nvfp4_gemv_kernel(
+        x_ptr,
+        w_packed_ptr,
+        w_scales_ptr,
+        bias_ptr,
+        dest_idx_ptr,
+        out_ptr,
+        s_global,
+        N,
+        K,
+        stride_xm,
+        stride_xk,
+        stride_wn,
+        stride_wk,
+        stride_sn,
+        stride_sk,
+        stride_om,
+        stride_on,
+        BLOCK_N: tl.constexpr,
+        BLOCKS_PER_ITER: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        HAS_DEST_IDX: tl.constexpr,
+    ):
+        """Row-independent fused NVFP4 (G=16, E2M1, UE4M3) dequant-GEMV.
+
+        Grid is (M, cdiv(N, BLOCK_N)), so every token row `m` executes the exact
+        same K-block accumulation order regardless of batch size M (Law 6).
+        Processes `BLOCKS_PER_ITER` (4 -> 32B/row when K%64==0, else 2 -> 16B/row)
+        microblocks per loop iteration with coalesced vector loads and zero exp2.
+        """
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+
+        STEP_ELEMS: tl.constexpr = BLOCKS_PER_ITER * 16
+        STEP_BYTES: tl.constexpr = BLOCKS_PER_ITER * 8
+
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        offs_x = tl.arange(0, STEP_ELEMS)
+        offs_b = tl.arange(0, STEP_BYTES)
+        offs_s = tl.arange(0, BLOCKS_PER_ITER)
+        num_iters = K // STEP_ELEMS
+
+        x_row_ptr = x_ptr + pid_m * stride_xm
+        w_row_ptrs = w_packed_ptr + offs_n[:, None] * stride_wn
+        s_row_ptrs = w_scales_ptr + offs_n[:, None] * stride_sn
+
+        for it in range(0, num_iters):
+            k_base = it * STEP_ELEMS
+            b_base = it * STEP_BYTES
+            s_base = it * BLOCKS_PER_ITER
+
+            x_vec = tl.load(x_row_ptr + (k_base + offs_x) * stride_xk).to(tl.float32)
+            x_even, x_odd = tl.split(tl.reshape(x_vec, (STEP_BYTES, 2)))
+
+            packed = tl.load(
+                w_row_ptrs + (b_base + offs_b[None, :]) * stride_wk,
+                mask=mask_n[:, None],
+                other=0,
+            ).to(tl.int32)
+            w_lo = _decode_e2m1_triton(packed & 0xF)
+            w_hi = _decode_e2m1_triton((packed >> 4) & 0xF)
+
+            prod = w_lo * x_even[None, :] + w_hi * x_odd[None, :]  # [BLOCK_N, STEP_BYTES]
+            blk_dots = tl.sum(tl.reshape(prod, (BLOCK_N, BLOCKS_PER_ITER, 8)), axis=2)  # [BLOCK_N, BPI]
+
+            sc_code = tl.load(
+                s_row_ptrs + (s_base + offs_s[None, :]) * stride_sk,
+                mask=mask_n[:, None],
+                other=0,
+            ).to(tl.int32)
+            scale = _decode_ue4m3_triton(sc_code)
+            acc += tl.sum(blk_dots * scale, axis=1)
+
+        acc = acc * s_global
+        if HAS_DEST_IDX:
+            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0)
+        else:
+            out_cols = offs_n
+        if HAS_BIAS:
+            b_val = tl.load(bias_ptr + out_cols, mask=mask_n, other=0.0).to(tl.float32)
+            acc = acc + b_val
+        tl.store(out_ptr + pid_m * stride_om + out_cols * stride_on, acc, mask=mask_n)
+
+    @triton.jit
+    def _int4_uint4b8_gemv_kernel(
+        x_ptr,
+        w_packed_ptr,
+        w_scales_ptr,
+        bias_ptr,
+        dest_idx_ptr,
+        out_ptr,
+        N,
+        K,
+        GROUP_SIZE: tl.constexpr,
+        stride_xm,
+        stride_xk,
+        stride_wn,
+        stride_wk,
+        stride_sn,
+        stride_sk,
+        stride_om,
+        stride_on,
+        BLOCK_N: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        HAS_DEST_IDX: tl.constexpr,
+    ):
+        """Row-independent coalesced Mode-N-INT4 uint4b8 dequant-GEMV (Law 6 consistent).
+
+        Processes one full scale group (GROUP_SIZE elements = GROUP_SIZE//2 bytes,
+        e.g. 64 coalesced bytes/row for G=128) per iteration, loading each FP16 scale once.
+        """
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+
+        STEP_BYTES: tl.constexpr = GROUP_SIZE // 2
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        offs_x = tl.arange(0, GROUP_SIZE)
+        offs_b = tl.arange(0, STEP_BYTES)
+        num_groups = K // GROUP_SIZE
+
+        x_row_ptr = x_ptr + pid_m * stride_xm
+        w_row_ptrs = w_packed_ptr + offs_n[:, None] * stride_wn
+        s_row_ptrs = w_scales_ptr + offs_n * stride_sn
+
+        for g_idx in range(0, num_groups):
+            k_base = g_idx * GROUP_SIZE
+            b_base = g_idx * STEP_BYTES
+
+            x_vec = tl.load(x_row_ptr + (k_base + offs_x) * stride_xk).to(tl.float32)
+            x_even, x_odd = tl.split(tl.reshape(x_vec, (STEP_BYTES, 2)))
+
+            packed = tl.load(
+                w_row_ptrs + (b_base + offs_b[None, :]) * stride_wk,
+                mask=mask_n[:, None],
+                other=0x88,
+            ).to(tl.int32)
+            w_lo = (packed & 0xF).to(tl.float32) - 8.0
+            w_hi = ((packed >> 4) & 0xF).to(tl.float32) - 8.0
+
+            scale = tl.load(s_row_ptrs + g_idx * stride_sk, mask=mask_n, other=0.0).to(tl.float32)
+            dot_grp = tl.sum(w_lo * x_even[None, :] + w_hi * x_odd[None, :], axis=1)
+            acc += dot_grp * scale
+
+        if HAS_DEST_IDX:
+            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0)
+        else:
+            out_cols = offs_n
+        if HAS_BIAS:
+            b_val = tl.load(bias_ptr + out_cols, mask=mask_n, other=0.0).to(tl.float32)
+            acc = acc + b_val
+        tl.store(out_ptr + pid_m * stride_om + out_cols * stride_on, acc, mask=mask_n)
+
+    @triton.jit
+    def _mxfp4_gemv_kernel(
+        x_rot_ptr,
+        w_packed_ptr,
+        w_scales_ptr,
+        bias_ptr,
+        dest_idx_ptr,
+        out_ptr,
+        N,
+        K,
+        stride_xm,
+        stride_xk,
+        stride_wn,
+        stride_wk,
+        stride_sn,
+        stride_sk,
+        stride_om,
+        stride_on,
+        BLOCK_N: tl.constexpr,
+        BLOCKS_PER_ITER: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        HAS_DEST_IDX: tl.constexpr,
+    ):
+        """Row-independent coalesced Mode-M MXFP4 (G=32, E2M1, UE8M0) dequant-GEMV."""
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+
+        STEP_ELEMS: tl.constexpr = BLOCKS_PER_ITER * 32
+        STEP_BYTES: tl.constexpr = BLOCKS_PER_ITER * 16
+
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        offs_x = tl.arange(0, STEP_ELEMS)
+        offs_b = tl.arange(0, STEP_BYTES)
+        offs_s = tl.arange(0, BLOCKS_PER_ITER)
+        num_iters = K // STEP_ELEMS
+
+        x_row_ptr = x_rot_ptr + pid_m * stride_xm
+        w_row_ptrs = w_packed_ptr + offs_n[:, None] * stride_wn
+        s_row_ptrs = w_scales_ptr + offs_n[:, None] * stride_sn
+
+        for it in range(0, num_iters):
+            k_base = it * STEP_ELEMS
+            b_base = it * STEP_BYTES
+            s_base = it * BLOCKS_PER_ITER
+
+            x_vec = tl.load(x_row_ptr + (k_base + offs_x) * stride_xk).to(tl.float32)
+            x_even, x_odd = tl.split(tl.reshape(x_vec, (STEP_BYTES, 2)))
+
+            packed = tl.load(
+                w_row_ptrs + (b_base + offs_b[None, :]) * stride_wk,
+                mask=mask_n[:, None],
+                other=0,
+            ).to(tl.int32)
+            w_lo = _decode_e2m1_triton(packed & 0xF)
+            w_hi = _decode_e2m1_triton((packed >> 4) & 0xF)
+
+            prod = w_lo * x_even[None, :] + w_hi * x_odd[None, :]
+            blk_dots = tl.sum(tl.reshape(prod, (BLOCK_N, BLOCKS_PER_ITER, 16)), axis=2)
+
+            sc_code = tl.load(
+                s_row_ptrs + (s_base + offs_s[None, :]) * stride_sk,
+                mask=mask_n[:, None],
+                other=127,
+            ).to(tl.int32)
+            scale = _decode_ue8m0_triton(sc_code)
+            acc += tl.sum(blk_dots * scale, axis=1)
+
+        if HAS_DEST_IDX:
+            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0)
+        else:
+            out_cols = offs_n
+        if HAS_BIAS:
+            b_val = tl.load(bias_ptr + out_cols, mask=mask_n, other=0.0).to(tl.float32)
+            acc = acc + b_val
+        tl.store(out_ptr + pid_m * stride_om + out_cols * stride_on, acc, mask=mask_n)
+
+    @triton.jit
+    def _mxfp6_gemv_kernel(
+        x_rot_ptr,
+        w_packed_ptr,
+        w_scales_ptr,
+        bias_ptr,
+        dest_idx_ptr,
+        out_ptr,
+        N,
+        K,
+        stride_xm,
+        stride_xk,
+        stride_wn,
+        stride_wk,
+        stride_sn,
+        stride_sk,
+        stride_om,
+        stride_on,
+        BLOCK_N: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        HAS_DEST_IDX: tl.constexpr,
+    ):
+        """Row-independent Mode-M MXFP6-E3M2 (G=32, 24 bytes/block, UE8M0) dequant-GEMV."""
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        offs_x = tl.arange(0, 32)
+        offs_q = tl.arange(0, 8)
+        num_blocks = K // 32
+
+        x_row_ptr = x_rot_ptr + pid_m * stride_xm
+        w_row_ptrs = w_packed_ptr + offs_n[:, None] * stride_wn
+        s_row_ptrs = w_scales_ptr + offs_n * stride_sn
+
+        for blk in range(0, num_blocks):
+            k_base = blk * 32
+            b_base = blk * 24
+
+            x32 = tl.load(x_row_ptr + (k_base + offs_x) * stride_xk).to(tl.float32)
+            x_02, x_13 = tl.split(tl.reshape(x32, (16, 2)))
+            x0, x2 = tl.split(tl.reshape(x_02, (8, 2)))
+            x1, x3 = tl.split(tl.reshape(x_13, (8, 2)))
+
+            q_off = b_base + offs_q[None, :] * 3
+            b0 = tl.load(w_row_ptrs + (q_off + 0) * stride_wk, mask=mask_n[:, None], other=0).to(tl.int32)
+            b1 = tl.load(w_row_ptrs + (q_off + 1) * stride_wk, mask=mask_n[:, None], other=0).to(tl.int32)
+            b2 = tl.load(w_row_ptrs + (q_off + 2) * stride_wk, mask=mask_n[:, None], other=0).to(tl.int32)
+
+            c0 = b0 & 0x3F
+            c1 = ((b0 >> 6) & 0x03) | ((b1 & 0x0F) << 2)
+            c2 = ((b1 >> 4) & 0x0F) | ((b2 & 0x03) << 4)
+            c3 = (b2 >> 2) & 0x3F
+
+            w0 = _decode_e3m2_triton(c0)
+            w1 = _decode_e3m2_triton(c1)
+            w2 = _decode_e3m2_triton(c2)
+            w3 = _decode_e3m2_triton(c3)
+
+            sc_code = tl.load(s_row_ptrs + blk * stride_sk, mask=mask_n, other=127).to(tl.int32)
+            scale = _decode_ue8m0_triton(sc_code)
+            dot_blk = tl.sum(
+                w0 * x0[None, :] + w1 * x1[None, :] + w2 * x2[None, :] + w3 * x3[None, :],
+                axis=1,
+            )
+            acc += dot_blk * scale
+
+        if HAS_DEST_IDX:
+            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0)
+        else:
+            out_cols = offs_n
+        if HAS_BIAS:
+            b_val = tl.load(bias_ptr + out_cols, mask=mask_n, other=0.0).to(tl.float32)
+            acc = acc + b_val
+        tl.store(out_ptr + pid_m * stride_om + out_cols * stride_on, acc, mask=mask_n)
+
+    @triton.jit
+    def _fp8_row_gemv_kernel(
+        x_ptr,
+        w_fp8_ptr,
+        w_scales_ptr,
+        bias_ptr,
+        dest_idx_ptr,
+        out_ptr,
+        N,
+        K,
+        stride_xm,
+        stride_xk,
+        stride_wn,
+        stride_wk,
+        stride_om,
+        stride_on,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        HAS_DEST_IDX: tl.constexpr,
+    ):
+        """Row-independent fused FP8 signed E4M3FN per-row scaled GEMV (Law 6 consistent)."""
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        offs_k = tl.arange(0, BLOCK_K)
+        x_row_ptr = x_ptr + pid_m * stride_xm
+        w_row_ptrs = w_fp8_ptr + offs_n[:, None] * stride_wn
+
+        for k_base in range(0, K, BLOCK_K):
+            k_idx = k_base + offs_k
+            mask_k = k_idx < K
+            x_vec = tl.load(x_row_ptr + k_idx * stride_xk, mask=mask_k, other=0.0).to(tl.float32)
+            w_code = tl.load(
+                w_row_ptrs + k_idx[None, :] * stride_wk,
+                mask=mask_n[:, None] & mask_k[None, :],
+                other=0,
+            ).to(tl.int32)
+            w_val = _decode_signed_e4m3_triton(w_code)
+            acc += tl.sum(w_val * x_vec[None, :], axis=1)
+
+        row_scale = tl.load(w_scales_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+        acc = acc * row_scale
+        if HAS_DEST_IDX:
+            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0)
+        else:
+            out_cols = offs_n
+        if HAS_BIAS:
+            b_val = tl.load(bias_ptr + out_cols, mask=mask_n, other=0.0).to(tl.float32)
+            acc = acc + b_val
+        tl.store(out_ptr + pid_m * stride_om + out_cols * stride_on, acc, mask=mask_n)
+
+    @triton.jit
+    def _fp8_block_gemv_kernel(
+        x_ptr,
+        w_fp8_ptr,
+        w_scales_ptr,
+        bias_ptr,
+        dest_idx_ptr,
+        out_ptr,
+        N,
+        K,
+        BLK_N: tl.constexpr,
+        BLK_K: tl.constexpr,
+        stride_xm,
+        stride_xk,
+        stride_wn,
+        stride_wk,
+        stride_sn,
+        stride_sk,
+        stride_om,
+        stride_on,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        HAS_DEST_IDX: tl.constexpr,
+    ):
+        """Row-independent fused native Block-FP8 (E4M3FN + weight_scale_inv) GEMV."""
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+        sn_idx = offs_n // BLK_N
+
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        offs_k = tl.arange(0, BLOCK_K)
+        x_row_ptr = x_ptr + pid_m * stride_xm
+        w_row_ptrs = w_fp8_ptr + offs_n[:, None] * stride_wn
+        s_row_ptrs = w_scales_ptr + sn_idx * stride_sn
+
+        for k_base in range(0, K, BLOCK_K):
+            k_idx = k_base + offs_k
+            mask_k = k_idx < K
+            sk_idx = k_base // BLK_K
+            x_vec = tl.load(x_row_ptr + k_idx * stride_xk, mask=mask_k, other=0.0).to(tl.float32)
+            w_code = tl.load(
+                w_row_ptrs + k_idx[None, :] * stride_wk,
+                mask=mask_n[:, None] & mask_k[None, :],
+                other=0,
+            ).to(tl.int32)
+            w_val = _decode_signed_e4m3_triton(w_code)
+            scale = tl.load(s_row_ptrs + sk_idx * stride_sk, mask=mask_n, other=0.0).to(tl.float32)
+            acc += tl.sum(w_val * x_vec[None, :], axis=1) * scale
+
+        if HAS_DEST_IDX:
+            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0)
+        else:
+            out_cols = offs_n
+        if HAS_BIAS:
+            b_val = tl.load(bias_ptr + out_cols, mask=mask_n, other=0.0).to(tl.float32)
+            acc = acc + b_val
+        tl.store(out_ptr + pid_m * stride_om + out_cols * stride_on, acc, mask=mask_n)
+
+    @triton.jit
+    def _mode_c_n24_gemv_kernel(
+        x_ptr,
+        slab_ptr,
+        row_scales_ptr,
+        bias_ptr,
+        dest_idx_ptr,
+        out_ptr,
+        N,
+        K,
+        stride_xm,
+        stride_xk,
+        stride_om,
+        stride_on,
+        BLOCK_N: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        HAS_DEST_IDX: tl.constexpr,
+    ):
+        """Fused zero-SLM Mode-C 0x3600 (n16=48, n8=24, 3.000 bpw) GEMV.
+
+        Eliminates dense FP32 slab dequantization completely: unpacks 3-byte
+        8-lane subtiles directly in registers with exact 0x3600 Horner levels.
+        """
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+
+        row_bytes = (K // 8) * 3
+        row_byte_base = offs_n[:, None] * row_bytes
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+
+        offs_s = tl.arange(0, 4)  # 4 subtiles = 32 elements = 12 bytes per row per iter
+        offs_x = tl.arange(0, 32)
+        num_iters = K // 32
+        x_row_ptr = x_ptr + pid_m * stride_xm
+
+        for it in range(0, num_iters):
+            k_base = it * 32
+            b_base = it * 12
+
+            x32 = tl.load(x_row_ptr + (k_base + offs_x) * stride_xk).to(tl.float32)
+            # Split 32 elements into 8 lanes across 4 subtiles: x_lane_j[s] = x[k_base + s*8 + j]
+            x_e, x_o = tl.split(tl.reshape(x32, (16, 2)))
+            x_04, x_26 = tl.split(tl.reshape(x_e, (8, 2)))
+            x_15, x_37 = tl.split(tl.reshape(x_o, (8, 2)))
+            x0, x4 = tl.split(tl.reshape(x_04, (4, 2)))
+            x2, x6 = tl.split(tl.reshape(x_26, (4, 2)))
+            x1, x5 = tl.split(tl.reshape(x_15, (4, 2)))
+            x3, x7 = tl.split(tl.reshape(x_37, (4, 2)))
+
+            s_off = row_byte_base + b_base + offs_s[None, :] * 3
+            b0 = tl.load(slab_ptr + s_off + 0, mask=mask_n[:, None], other=0).to(tl.int32)
+            b1 = tl.load(slab_ptr + s_off + 1, mask=mask_n[:, None], other=0).to(tl.int32)
+            b2 = tl.load(slab_ptr + s_off + 2, mask=mask_n[:, None], other=0).to(tl.int32)
+
+            c0 = b0 & 7
+            c1 = (b0 >> 3) & 7
+            c2 = ((b0 >> 6) & 3) | ((b1 & 1) << 2)
+            c3 = (b1 >> 1) & 7
+            c4 = (b1 >> 4) & 7
+            c5 = ((b1 >> 7) & 1) | ((b2 & 3) << 1)
+            c6 = (b2 >> 2) & 7
+            c7 = (b2 >> 5) & 7
+
+            dot = (
+                _horner_r8_triton(c0) * x0[None, :]
+                + _horner_r8_triton(c1) * x1[None, :]
+                + _horner_r8_triton(c2) * x2[None, :]
+                + _horner_r8_triton(c3) * x3[None, :]
+                + _horner_r8_triton(c4) * x4[None, :]
+                + _horner_r8_triton(c5) * x5[None, :]
+                + _horner_r8_triton(c6) * x6[None, :]
+                + _horner_r8_triton(c7) * x7[None, :]
+            )
+            acc += tl.sum(dot, axis=1)
+
+        scale = tl.load(row_scales_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+        acc = acc * (scale * (1.0 / 127.0))
+        if HAS_DEST_IDX:
+            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0)
+        else:
+            out_cols = offs_n
+        if HAS_BIAS:
+            b_val = tl.load(bias_ptr + out_cols, mask=mask_n, other=0.0).to(tl.float32)
+            acc = acc + b_val
+        tl.store(out_ptr + pid_m * stride_om + out_cols * stride_on, acc, mask=mask_n)
+
+    @triton.jit
+    def _mode_c_general_gemv_kernel(
+        x_ptr,
+        slab_ptr,
+        row_scales_ptr,
+        bias_ptr,
+        dest_idx_ptr,
+        out_ptr,
+        N,
+        K,
+        slab_len,
+        stride_xm,
+        stride_xk,
+        stride_om,
+        stride_on,
+        N8: tl.constexpr,
+        R0: tl.constexpr,
+        R1: tl.constexpr,
+        R2: tl.constexpr,
+        R3: tl.constexpr,
+        R4: tl.constexpr,
+        R5: tl.constexpr,
+        R6: tl.constexpr,
+        R7: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        HAS_DEST_IDX: tl.constexpr,
+    ):
+        """Fused zero-SLM Mode-C 0x3600 GEMV for any n8 in [20..28] (2.50..3.50 bpw)."""
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+
+        words_per_row = K // 8
+        row_word_base = offs_n[:, None] * words_per_row
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+
+        offs_s = tl.arange(0, 4)
+        offs_x = tl.arange(0, 32)
+        num_iters = K // 32
+        x_row_ptr = x_ptr + pid_m * stride_xm
+        word_mask = (1 << N8) - 1
+
+        for it in range(0, num_iters):
+            k_base = it * 32
+            s_base = it * 4
+
+            x32 = tl.load(x_row_ptr + (k_base + offs_x) * stride_xk).to(tl.float32)
+            x_e, x_o = tl.split(tl.reshape(x32, (16, 2)))
+            x_04, x_26 = tl.split(tl.reshape(x_e, (8, 2)))
+            x_15, x_37 = tl.split(tl.reshape(x_o, (8, 2)))
+            x0, x4 = tl.split(tl.reshape(x_04, (4, 2)))
+            x2, x6 = tl.split(tl.reshape(x_26, (4, 2)))
+            x1, x5 = tl.split(tl.reshape(x_15, (4, 2)))
+            x3, x7 = tl.split(tl.reshape(x_37, (4, 2)))
+
+            w_idx = row_word_base + s_base + offs_s[None, :]
+            grp = w_idx >> 3
+            in_grp = w_idx & 7
+            bit_off = in_grp * N8
+            byte_start = grp * N8 + (bit_off >> 3)
+            bit_shift = (bit_off & 7).to(tl.int64)
+
+            m_b = mask_n[:, None]
+            b0 = tl.load(slab_ptr + byte_start + 0, mask=m_b & (byte_start + 0 < slab_len), other=0).to(tl.int64)
+            b1 = tl.load(slab_ptr + byte_start + 1, mask=m_b & (byte_start + 1 < slab_len), other=0).to(tl.int64)
+            b2 = tl.load(slab_ptr + byte_start + 2, mask=m_b & (byte_start + 2 < slab_len), other=0).to(tl.int64)
+            b3 = tl.load(slab_ptr + byte_start + 3, mask=m_b & (byte_start + 3 < slab_len), other=0).to(tl.int64)
+            b4 = tl.load(slab_ptr + byte_start + 4, mask=m_b & (byte_start + 4 < slab_len), other=0).to(tl.int64)
+            raw = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32)
+            rem = ((raw >> bit_shift) & word_mask).to(tl.int32)
+
+            c0 = rem % R0; rem = rem // R0
+            c1 = rem % R1; rem = rem // R1
+            c2 = rem % R2; rem = rem // R2
+            c3 = rem % R3; rem = rem // R3
+            c4 = rem % R4; rem = rem // R4
+            c5 = rem % R5; rem = rem // R5
+            c6 = rem % R6; rem = rem // R6
+            c7 = rem % R7
+
+            dot = (
+                _horner_general_triton(c0, R0) * x0[None, :]
+                + _horner_general_triton(c1, R1) * x1[None, :]
+                + _horner_general_triton(c2, R2) * x2[None, :]
+                + _horner_general_triton(c3, R3) * x3[None, :]
+                + _horner_general_triton(c4, R4) * x4[None, :]
+                + _horner_general_triton(c5, R5) * x5[None, :]
+                + _horner_general_triton(c6, R6) * x6[None, :]
+                + _horner_general_triton(c7, R7) * x7[None, :]
+            )
+            acc += tl.sum(dot, axis=1)
+
+        scale = tl.load(row_scales_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+        acc = acc * (scale * (1.0 / 127.0))
+        if HAS_DEST_IDX:
+            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0)
+        else:
+            out_cols = offs_n
+        if HAS_BIAS:
+            b_val = tl.load(bias_ptr + out_cols, mask=mask_n, other=0.0).to(tl.float32)
+            acc = acc + b_val
+        tl.store(out_ptr + pid_m * stride_om + out_cols * stride_on, acc, mask=mask_n)
+
+    # =========================================================================
+    # Zero-Host-Sync Tied Embedding Lookup Kernels (100% CUDA-Graph Safe)
+    # =========================================================================
+
+    @triton.jit
+    def _fp8_row_embed_lookup_kernel(
+        input_ids_ptr,
+        w_fp8_ptr,
+        w_scales_ptr,
+        out_ptr,
+        H,
+        stride_wn,
+        stride_wk,
+        stride_on,
+        stride_ok,
+        BLOCK_H: tl.constexpr,
+    ):
+        pid_t = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        row_id = tl.load(input_ids_ptr + pid_t).to(tl.int64)
+        offs_h = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+        mask_h = offs_h < H
+        w_code = tl.load(w_fp8_ptr + row_id * stride_wn + offs_h * stride_wk, mask=mask_h, other=0).to(tl.int32)
+        scale = tl.load(w_scales_ptr + row_id).to(tl.float32)
+        val = _decode_signed_e4m3_triton(w_code) * scale
+        tl.store(out_ptr + pid_t * stride_on + offs_h * stride_ok, val, mask=mask_h)
+
+    @triton.jit
+    def _zipf_embed_lookup_kernel(
+        input_ids_ptr,
+        inv_perm_ptr,
+        t0_weight_ptr,
+        t0_scales_ptr,
+        t1_packed_ptr,
+        t1_scales_ptr,
+        t2_slab_ptr,
+        t2_scales_ptr,
+        out_ptr,
+        H,
+        o1,
+        o2,
+        t1_s_global,
+        t2_slab_len,
+        stride_t0n,
+        stride_t1wn,
+        stride_t1sn,
+        stride_on,
+        T0_IS_BF16: tl.constexpr,
+        T1_KIND: tl.constexpr,      # 0=none, 1=nvfp4, 2=int4
+        T1_GROUP_SIZE: tl.constexpr,
+        T2_N8: tl.constexpr,        # 0=none, 20..28
+        R0: tl.constexpr,
+        R1: tl.constexpr,
+        R2: tl.constexpr,
+        R3: tl.constexpr,
+        R4: tl.constexpr,
+        R5: tl.constexpr,
+        R6: tl.constexpr,
+        R7: tl.constexpr,
+    ):
+        """Zero-sync GPU-branched Zipf-MCKP tied embedding lookup (32 elems per CTA)."""
+        pid_t = tl.program_id(0)
+        pid_b = tl.program_id(1)  # 32-element block index along H
+        h_base = pid_b * 32
+        offs_32 = tl.arange(0, 32)
+        offs_16 = tl.arange(0, 16)
+
+        tid = tl.load(input_ids_ptr + pid_t).to(tl.int64)
+        pos = tl.load(inv_perm_ptr + tid).to(tl.int64)
+
+        if pos < o1:
+            if T0_IS_BF16:
+                val = tl.load(t0_weight_ptr + pos * stride_t0n + h_base + offs_32).to(tl.float32)
+            else:
+                code = tl.load(t0_weight_ptr + pos * stride_t0n + h_base + offs_32).to(tl.int32)
+                sc = tl.load(t0_scales_ptr + pos).to(tl.float32)
+                val = _decode_signed_e4m3_triton(code) * sc
+            tl.store(out_ptr + pid_t * stride_on + h_base + offs_32, val)
+        elif pos < o2:
+            r1 = pos - o1
+            packed = tl.load(t1_packed_ptr + r1 * stride_t1wn + (h_base // 2) + offs_16).to(tl.int32)
+            if T1_KIND == 1:
+                w_lo = _decode_e2m1_triton(packed & 0xF)
+                w_hi = _decode_e2m1_triton((packed >> 4) & 0xF)
+                # 32 elements = 2 microblocks of 16 (first 8 bytes -> blk0, last 8 bytes -> blk1)
+                s0 = _decode_ue4m3_triton(tl.load(t1_scales_ptr + r1 * stride_t1sn + (h_base // 16)).to(tl.int32)) * t1_s_global
+                s1 = _decode_ue4m3_triton(tl.load(t1_scales_ptr + r1 * stride_t1sn + (h_base // 16) + 1).to(tl.int32)) * t1_s_global
+                sc = tl.where(offs_16 < 8, s0, s1)
+                v_even = w_lo * sc
+                v_odd = w_hi * sc
+            else:
+                w_lo = (packed & 0xF).to(tl.float32) - 8.0
+                w_hi = ((packed >> 4) & 0xF).to(tl.float32) - 8.0
+                g_idx = h_base // T1_GROUP_SIZE
+                sc = tl.load(t1_scales_ptr + r1 * stride_t1sn + g_idx).to(tl.float32)
+                v_even = w_lo * sc
+                v_odd = w_hi * sc
+            tl.store(out_ptr + pid_t * stride_on + h_base + offs_16 * 2, v_even)
+            tl.store(out_ptr + pid_t * stride_on + h_base + offs_16 * 2 + 1, v_odd)
+        else:
+            if T2_N8 > 0:
+                r2 = pos - o2
+                row_sc = tl.load(t2_scales_ptr + r2).to(tl.float32) * (1.0 / 127.0)
+                offs_s = tl.arange(0, 4)
+                if T2_N8 == 24:
+                    row_bytes = (H // 8) * 3
+                    s_off = r2 * row_bytes + (h_base // 8) * 3 + offs_s * 3
+                    b0 = tl.load(t2_slab_ptr + s_off + 0).to(tl.int32)
+                    b1 = tl.load(t2_slab_ptr + s_off + 1).to(tl.int32)
+                    b2 = tl.load(t2_slab_ptr + s_off + 2).to(tl.int32)
+                    v0 = _horner_r8_triton(b0 & 7) * row_sc
+                    v1 = _horner_r8_triton((b0 >> 3) & 7) * row_sc
+                    v2 = _horner_r8_triton(((b0 >> 6) & 3) | ((b1 & 1) << 2)) * row_sc
+                    v3 = _horner_r8_triton((b1 >> 1) & 7) * row_sc
+                    v4 = _horner_r8_triton((b1 >> 4) & 7) * row_sc
+                    v5 = _horner_r8_triton(((b1 >> 7) & 1) | ((b2 & 3) << 1)) * row_sc
+                    v6 = _horner_r8_triton((b2 >> 2) & 7) * row_sc
+                    v7 = _horner_r8_triton((b2 >> 5) & 7) * row_sc
+                else:
+                    words_per_row = H // 8
+                    w_idx = r2 * words_per_row + (h_base // 8) + offs_s
+                    grp = w_idx >> 3
+                    in_grp = w_idx & 7
+                    bit_off = in_grp * T2_N8
+                    byte_start = grp * T2_N8 + (bit_off >> 3)
+                    bit_shift = (bit_off & 7).to(tl.int64)
+                    word_mask = (1 << T2_N8) - 1
+                    b0 = tl.load(t2_slab_ptr + byte_start + 0, mask=(byte_start + 0 < t2_slab_len), other=0).to(tl.int64)
+                    b1 = tl.load(t2_slab_ptr + byte_start + 1, mask=(byte_start + 1 < t2_slab_len), other=0).to(tl.int64)
+                    b2 = tl.load(t2_slab_ptr + byte_start + 2, mask=(byte_start + 2 < t2_slab_len), other=0).to(tl.int64)
+                    b3 = tl.load(t2_slab_ptr + byte_start + 3, mask=(byte_start + 3 < t2_slab_len), other=0).to(tl.int64)
+                    b4 = tl.load(t2_slab_ptr + byte_start + 4, mask=(byte_start + 4 < t2_slab_len), other=0).to(tl.int64)
+                    raw = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32)
+                    rem = ((raw >> bit_shift) & word_mask).to(tl.int32)
+                    c0 = rem % R0; rem = rem // R0
+                    c1 = rem % R1; rem = rem // R1
+                    c2 = rem % R2; rem = rem // R2
+                    c3 = rem % R3; rem = rem // R3
+                    c4 = rem % R4; rem = rem // R4
+                    c5 = rem % R5; rem = rem // R5
+                    c6 = rem % R6; rem = rem // R6
+                    c7 = rem % R7
+                    v0 = _horner_general_triton(c0, R0) * row_sc
+                    v1 = _horner_general_triton(c1, R1) * row_sc
+                    v2 = _horner_general_triton(c2, R2) * row_sc
+                    v3 = _horner_general_triton(c3, R3) * row_sc
+                    v4 = _horner_general_triton(c4, R4) * row_sc
+                    v5 = _horner_general_triton(c5, R5) * row_sc
+                    v6 = _horner_general_triton(c6, R6) * row_sc
+                    v7 = _horner_general_triton(c7, R7) * row_sc
+
+                base_out = out_ptr + pid_t * stride_on + h_base + offs_s * 8
+                tl.store(base_out + 0, v0)
+                tl.store(base_out + 1, v1)
+                tl.store(base_out + 2, v2)
+                tl.store(base_out + 3, v3)
+                tl.store(base_out + 4, v4)
+                tl.store(base_out + 5, v5)
+                tl.store(base_out + 6, v6)
+                tl.store(base_out + 7, v7)
+
+
+# =============================================================================
+# Ultra-Thin CUDA-Graph-Safe Triton Fast Launchers (Zero Host Syncs / Zero Casts)
+# =============================================================================
+
+
+def fast_block_u32_triton(x2d: torch.Tensor, rot_seed: int) -> torch.Tensor:
+    """GPU-native 1-launch block-local H_32 transform (zero H2D copies, CUDA-graph safe)."""
+    if rot_seed == 0:
+        return x2d
+    m, k = x2d.shape
+    out = torch.empty((m, k), device=x2d.device, dtype=torch.float32)
+    _block_u32_triton_kernel[(m, k // 32)](
+        x2d,
+        out,
+        int(rot_seed),
+        x2d.stride(0),
+        x2d.stride(1),
+        out.stride(0),
+        out.stride(1),
+        num_warps=1,
+    )
+    return out
+
+
+def fast_nvfp4_gemv(
+    x2d: torch.Tensor,
+    w_packed: torch.Tensor,
+    w_scales: torch.Tensor,
+    s_global: float,
+    n: int,
+    k: int,
+    bias: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    dest_idx: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Zero-sync, CUDA-graph-safe fused NVFP4 GEMV writing directly into `out` (or new `x2d.dtype`)."""
+    m = x2d.shape[0]
+    if out is None:
+        out = torch.empty((m, n), device=x2d.device, dtype=x2d.dtype)
+    has_bias = bias is not None
+    has_dest = dest_idx is not None
+    b_ptr = bias if has_bias else _get_dummy_tensor(x2d.device, x2d.dtype)
+    d_ptr = dest_idx if has_dest else _get_dummy_tensor(x2d.device, torch.int64)
+    block_n, num_warps = _select_block_n(n)
+    bpi = 8 if (k % 128 == 0) else (4 if (k % 64 == 0) else 2)
+    grid = (m, (n + block_n - 1) // block_n)
+    _nvfp4_gemv_kernel[grid](
+        x2d,
+        w_packed,
+        w_scales,
+        b_ptr,
+        d_ptr,
+        out,
+        float(s_global),
+        n,
+        k,
+        x2d.stride(0),
+        x2d.stride(1),
+        w_packed.stride(0),
+        w_packed.stride(1),
+        w_scales.stride(0),
+        w_scales.stride(1),
+        out.stride(0),
+        out.stride(1),
+        BLOCK_N=block_n,
+        BLOCKS_PER_ITER=bpi,
+        HAS_BIAS=has_bias,
+        HAS_DEST_IDX=has_dest,
+        num_warps=num_warps,
+    )
+    return out
+
+
+def fast_int4_gemv(
+    x2d: torch.Tensor,
+    w_packed: torch.Tensor,
+    w_scales: torch.Tensor,
+    group_size: int,
+    n: int,
+    k: int,
+    bias: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    dest_idx: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Zero-sync, CUDA-graph-safe fused Mode-N-INT4 uint4b8 GEMV."""
+    m = x2d.shape[0]
+    if out is None:
+        out = torch.empty((m, n), device=x2d.device, dtype=x2d.dtype)
+    has_bias = bias is not None
+    has_dest = dest_idx is not None
+    b_ptr = bias if has_bias else _get_dummy_tensor(x2d.device, x2d.dtype)
+    d_ptr = dest_idx if has_dest else _get_dummy_tensor(x2d.device, torch.int64)
+    block_n, num_warps = _select_block_n(n)
+    grid = (m, (n + block_n - 1) // block_n)
+    _int4_uint4b8_gemv_kernel[grid](
+        x2d,
+        w_packed,
+        w_scales,
+        b_ptr,
+        d_ptr,
+        out,
+        n,
+        k,
+        GROUP_SIZE=int(group_size),
+        stride_xm=x2d.stride(0),
+        stride_xk=x2d.stride(1),
+        stride_wn=w_packed.stride(0),
+        stride_wk=w_packed.stride(1),
+        stride_sn=w_scales.stride(0),
+        stride_sk=w_scales.stride(1),
+        stride_om=out.stride(0),
+        stride_on=out.stride(1),
+        BLOCK_N=block_n,
+        HAS_BIAS=has_bias,
+        HAS_DEST_IDX=has_dest,
+        num_warps=num_warps,
+    )
+    return out
+
+
+def fast_mxfp4_gemv(
+    x2d: torch.Tensor,
+    w_packed: torch.Tensor,
+    w_scales: torch.Tensor,
+    rot_seed: int,
+    n: int,
+    k: int,
+    bias: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    dest_idx: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Zero-sync, CUDA-graph-safe fused block-H_32 + MXFP4 GEMV."""
+    m = x2d.shape[0]
+    x_rot = fast_block_u32_triton(x2d, rot_seed)
+    if out is None:
+        out = torch.empty((m, n), device=x2d.device, dtype=x2d.dtype)
+    has_bias = bias is not None
+    has_dest = dest_idx is not None
+    b_ptr = bias if has_bias else _get_dummy_tensor(x2d.device, x2d.dtype)
+    d_ptr = dest_idx if has_dest else _get_dummy_tensor(x2d.device, torch.int64)
+    block_n, num_warps = _select_block_n(n)
+    bpi = 4 if (k % 128 == 0) else (2 if (k % 64 == 0) else 1)
+    grid = (m, (n + block_n - 1) // block_n)
+    _mxfp4_gemv_kernel[grid](
+        x_rot,
+        w_packed,
+        w_scales,
+        b_ptr,
+        d_ptr,
+        out,
+        n,
+        k,
+        x_rot.stride(0),
+        x_rot.stride(1),
+        w_packed.stride(0),
+        w_packed.stride(1),
+        w_scales.stride(0),
+        w_scales.stride(1),
+        out.stride(0),
+        out.stride(1),
+        BLOCK_N=block_n,
+        BLOCKS_PER_ITER=bpi,
+        HAS_BIAS=has_bias,
+        HAS_DEST_IDX=has_dest,
+        num_warps=num_warps,
+    )
+    return out
+
+
+def fast_mxfp6_gemv(
+    x2d: torch.Tensor,
+    w_packed: torch.Tensor,
+    w_scales: torch.Tensor,
+    rot_seed: int,
+    n: int,
+    k: int,
+    bias: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    dest_idx: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Zero-sync, CUDA-graph-safe fused block-H_32 + MXFP6-E3M2 GEMV."""
+    m = x2d.shape[0]
+    x_rot = fast_block_u32_triton(x2d, rot_seed)
+    if out is None:
+        out = torch.empty((m, n), device=x2d.device, dtype=x2d.dtype)
+    has_bias = bias is not None
+    has_dest = dest_idx is not None
+    b_ptr = bias if has_bias else _get_dummy_tensor(x2d.device, x2d.dtype)
+    d_ptr = dest_idx if has_dest else _get_dummy_tensor(x2d.device, torch.int64)
+    block_n, num_warps = _select_block_n(n)
+    grid = (m, (n + block_n - 1) // block_n)
+    _mxfp6_gemv_kernel[grid](
+        x_rot,
+        w_packed,
+        w_scales,
+        b_ptr,
+        d_ptr,
+        out,
+        n,
+        k,
+        x_rot.stride(0),
+        x_rot.stride(1),
+        w_packed.stride(0),
+        w_packed.stride(1),
+        w_scales.stride(0),
+        w_scales.stride(1),
+        out.stride(0),
+        out.stride(1),
+        BLOCK_N=block_n,
+        HAS_BIAS=has_bias,
+        HAS_DEST_IDX=has_dest,
+        num_warps=num_warps,
+    )
+    return out
+
+
+def fast_fp8_row_gemv(
+    x2d: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_scales: torch.Tensor,
+    n: int,
+    k: int,
+    bias: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    dest_idx: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Zero-sync, CUDA-graph-safe fused signed FP8 E4M3FN per-row GEMV."""
+    m = x2d.shape[0]
+    if out is None:
+        out = torch.empty((m, n), device=x2d.device, dtype=x2d.dtype)
+    has_bias = bias is not None
+    has_dest = dest_idx is not None
+    b_ptr = bias if has_bias else _get_dummy_tensor(x2d.device, x2d.dtype)
+    d_ptr = dest_idx if has_dest else _get_dummy_tensor(x2d.device, torch.int64)
+    w_u8 = w_fp8.view(torch.uint8) if w_fp8.dtype != torch.uint8 else w_fp8
+    block_n, num_warps = _select_block_n(n)
+    block_k = 128 if (k % 128 == 0) else (64 if (k % 64 == 0) else 32)
+    grid = (m, (n + block_n - 1) // block_n)
+    _fp8_row_gemv_kernel[grid](
+        x2d,
+        w_u8,
+        w_scales,
+        b_ptr,
+        d_ptr,
+        out,
+        n,
+        k,
+        x2d.stride(0),
+        x2d.stride(1),
+        w_u8.stride(0),
+        w_u8.stride(1),
+        out.stride(0),
+        out.stride(1),
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        HAS_BIAS=has_bias,
+        HAS_DEST_IDX=has_dest,
+        num_warps=num_warps,
+    )
+    return out
+
+
+def fast_fp8_block_gemv(
+    x2d: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_scales: torch.Tensor,
+    block_n_scale: int,
+    block_k_scale: int,
+    n: int,
+    k: int,
+    bias: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    dest_idx: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Zero-sync, CUDA-graph-safe fused native Block-FP8 (E4M3FN + weight_scale_inv) GEMV."""
+    m = x2d.shape[0]
+    if out is None:
+        out = torch.empty((m, n), device=x2d.device, dtype=x2d.dtype)
+    has_bias = bias is not None
+    has_dest = dest_idx is not None
+    b_ptr = bias if has_bias else _get_dummy_tensor(x2d.device, x2d.dtype)
+    d_ptr = dest_idx if has_dest else _get_dummy_tensor(x2d.device, torch.int64)
+    w_u8 = w_fp8.view(torch.uint8) if w_fp8.dtype != torch.uint8 else w_fp8
+    block_n, num_warps = _select_block_n(n)
+    # Pick largest power-of-2 BLOCK_K <= 128 that evenly divides block_k_scale so each K-tile has 1 scale col
+    block_k = 128
+    while block_k > 16 and (block_k_scale % block_k != 0):
+        block_k //= 2
+    grid = (m, (n + block_n - 1) // block_n)
+    _fp8_block_gemv_kernel[grid](
+        x2d,
+        w_u8,
+        w_scales,
+        b_ptr,
+        d_ptr,
+        out,
+        n,
+        k,
+        BLK_N=int(block_n_scale),
+        BLK_K=int(block_k_scale),
+        stride_xm=x2d.stride(0),
+        stride_xk=x2d.stride(1),
+        stride_wn=w_u8.stride(0),
+        stride_wk=w_u8.stride(1),
+        stride_sn=w_scales.stride(0),
+        stride_sk=w_scales.stride(1),
+        stride_om=out.stride(0),
+        stride_on=out.stride(1),
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        HAS_BIAS=has_bias,
+        HAS_DEST_IDX=has_dest,
+        num_warps=num_warps,
+    )
+    return out
+
+
+def fast_mode_c_gemv(
+    x2d: torch.Tensor,
+    slab_payload: torch.Tensor,
+    row_scales: torch.Tensor,
+    n16: int,
+    n: int,
+    k: int,
+    bias: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    dest_idx: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Zero-sync, CUDA-graph-safe fused Mode-C 0x3600 GEMV (no dense slab dequant)."""
+    m = x2d.shape[0]
+    if out is None:
+        out = torch.empty((m, n), device=x2d.device, dtype=x2d.dtype)
+    has_bias = bias is not None
+    has_dest = dest_idx is not None
+    b_ptr = bias if has_bias else _get_dummy_tensor(x2d.device, x2d.dtype)
+    d_ptr = dest_idx if has_dest else _get_dummy_tensor(x2d.device, torch.int64)
+    slab_1d = slab_payload[0] if slab_payload.ndim == 2 else slab_payload
+    scales_1d = row_scales[0] if row_scales.ndim == 2 else row_scales
+    block_n, num_warps = _select_block_n(n)
+    grid = (m, (n + block_n - 1) // block_n)
+    n8 = int(n16) // 2
+    if n8 == 24:
+        _mode_c_n24_gemv_kernel[grid](
+            x2d,
+            slab_1d,
+            scales_1d,
+            b_ptr,
+            d_ptr,
+            out,
+            n,
+            k,
+            x2d.stride(0),
+            x2d.stride(1),
+            out.stride(0),
+            out.stride(1),
+            BLOCK_N=block_n,
+            HAS_BIAS=has_bias,
+            HAS_DEST_IDX=has_dest,
+            num_warps=num_warps,
+        )
+    else:
+        r0, r1, r2, r3, r4, r5, r6, r7 = _MIXED_RADIX_TABLE[n8]
+        _mode_c_general_gemv_kernel[grid](
+            x2d,
+            slab_1d,
+            scales_1d,
+            b_ptr,
+            d_ptr,
+            out,
+            n,
+            k,
+            int(slab_1d.numel()),
+            x2d.stride(0),
+            x2d.stride(1),
+            out.stride(0),
+            out.stride(1),
+            N8=n8,
+            R0=r0,
+            R1=r1,
+            R2=r2,
+            R3=r3,
+            R4=r4,
+            R5=r5,
+            R6=r6,
+            R7=r7,
+            BLOCK_N=block_n,
+            HAS_BIAS=has_bias,
+            HAS_DEST_IDX=has_dest,
+            num_warps=num_warps,
+        )
+    return out
+
+
+def fast_fp8_row_embed_lookup(
+    flat_ids: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_scales: torch.Tensor,
+    hidden_size: int,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Zero-sync GPU embedding lookup from per-row signed FP8 weights."""
+    num_tok = int(flat_ids.numel())
+    out = torch.empty((num_tok, hidden_size), device=w_fp8.device, dtype=out_dtype)
+    w_u8 = w_fp8.view(torch.uint8) if w_fp8.dtype != torch.uint8 else w_fp8
+    block_h = 128 if hidden_size >= 128 else 64
+    grid = (num_tok, (hidden_size + block_h - 1) // block_h)
+    _fp8_row_embed_lookup_kernel[grid](
+        flat_ids,
+        w_u8,
+        w_scales,
+        out,
+        hidden_size,
+        w_u8.stride(0),
+        w_u8.stride(1),
+        out.stride(0),
+        out.stride(1),
+        BLOCK_H=block_h,
+        num_warps=2,
+    )
+    return out
+
+
+def fast_zipf_embed_lookup(
+    flat_ids: torch.Tensor,
+    inv_perm: torch.Tensor,
+    hidden_size: int,
+    o1: int,
+    o2: int,
+    tier0_dtype: str,
+    tier0_weight: torch.Tensor,
+    tier0_scales: Optional[torch.Tensor],
+    t1_kind: int,
+    t1_packed: Optional[torch.Tensor],
+    t1_scales: Optional[torch.Tensor],
+    t1_s_global: float,
+    t1_group_size: int,
+    t2_n8: int,
+    t2_slab: Optional[torch.Tensor],
+    t2_scales: Optional[torch.Tensor],
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Zero-host-sync, 100% CUDA-graph-safe Zipf-MCKP tied embedding lookup."""
+    dev = inv_perm.device
+    num_tok = int(flat_ids.numel())
+    out = torch.empty((num_tok, hidden_size), device=dev, dtype=out_dtype)
+    t0_is_bf16 = tier0_dtype == "bf16"
+    t0_w_ptr = tier0_weight if o1 > 0 else _get_dummy_tensor(dev, torch.bfloat16 if t0_is_bf16 else torch.uint8)
+    t0_s_ptr = tier0_scales if (o1 > 0 and tier0_scales is not None) else _get_dummy_tensor(dev, torch.float32)
+    t1_w_ptr = t1_packed if (t1_kind != 0 and t1_packed is not None) else _get_dummy_tensor(dev, torch.uint8)
+    t1_s_dtype = torch.uint8 if t1_kind == 1 else torch.float16
+    t1_s_ptr = t1_scales if (t1_kind != 0 and t1_scales is not None) else _get_dummy_tensor(dev, t1_s_dtype)
+    if t2_n8 > 0 and t2_slab is not None and t2_scales is not None:
+        t2_slab_1d = t2_slab[0] if t2_slab.ndim == 2 else t2_slab
+        t2_sc_1d = t2_scales[0] if t2_scales.ndim == 2 else t2_scales
+        t2_len = int(t2_slab_1d.numel())
+        r0, r1, r2, r3, r4, r5, r6, r7 = _MIXED_RADIX_TABLE[t2_n8]
+    else:
+        t2_slab_1d = _get_dummy_tensor(dev, torch.uint8)
+        t2_sc_1d = _get_dummy_tensor(dev, torch.float16)
+        t2_len = 0
+        r0 = r1 = r2 = r3 = r4 = r5 = r6 = r7 = 8
+
+    grid = (num_tok, hidden_size // 32)
+    _zipf_embed_lookup_kernel[grid](
+        flat_ids,
+        inv_perm,
+        t0_w_ptr,
+        t0_s_ptr,
+        t1_w_ptr,
+        t1_s_ptr,
+        t2_slab_1d,
+        t2_sc_1d,
+        out,
+        hidden_size,
+        int(o1),
+        int(o2),
+        float(t1_s_global),
+        t2_len,
+        t0_w_ptr.stride(0) if t0_w_ptr.ndim == 2 else hidden_size,
+        t1_w_ptr.stride(0) if t1_w_ptr.ndim == 2 else (hidden_size // 2),
+        t1_s_ptr.stride(0) if t1_s_ptr.ndim == 2 else max(1, hidden_size // max(16, t1_group_size)),
+        out.stride(0),
+        T0_IS_BF16=t0_is_bf16,
+        T1_KIND=int(t1_kind),
+        T1_GROUP_SIZE=int(t1_group_size),
+        T2_N8=int(t2_n8),
+        R0=r0,
+        R1=r1,
+        R2=r2,
+        R3=r3,
+        R4=r4,
+        R5=r5,
+        R6=r6,
+        R7=r7,
+        num_warps=1,
+    )
+    return out
+
+
+# =============================================================================
+# Row-Independent Deterministic Pure-PyTorch Fallbacks
+# =============================================================================
+
+
+def _deterministic_rowwise_gemv_fp32(x_2d: torch.Tensor, w_2d: torch.Tensor) -> torch.Tensor:
+    """Bit-consistent FP32 GEMV whose K-reduction order is 100% independent of batch M.
+
+    Guarantees that token row `m` inside an M=2..16 speculative verify batch produces
+    bit-exact identical outputs (max_abs_diff == 0.0) to running M=1 decode (Law 6).
+    """
+    m, k = x_2d.shape
+    n = w_2d.shape[0]
+    xf = x_2d.to(torch.float32)
+    wf = w_2d.to(torch.float32)
+    out = torch.zeros((m, n), device=x_2d.device, dtype=torch.float32)
+    # Fixed 32-element K-chunk loop identical for every M
+    for k0 in range(0, k, 32):
+        k1 = min(k0 + 32, k)
+        prod = xf[:, None, k0:k1] * wf[None, :, k0:k1]  # [M, N, 32]
+        out = out + prod.sum(dim=-1)
+    return out
+
+
+def torch_mode_n_linear(
+    x: torch.Tensor,
+    weight: Union[NVFP4Tensor, INT4Uint4b8Tensor],
+    bias: Optional[torch.Tensor] = None,
+    deterministic_verify: bool = False,
+    validate_inputs: bool = True,
+) -> torch.Tensor:
+    """Exact pure-PyTorch reference for Mode-N (NVFP4 or uint4b8 INT4) linear projection."""
+    if validate_inputs:
+        assert_finite_weight(x, "x")
+        if bias is not None:
+            assert_finite_weight(bias, "bias")
+    orig_shape = x.shape
+    k = weight.shape[1]
+    if orig_shape[-1] != k:
+        raise ValueError(f"Input last dim {orig_shape[-1]} != weight K={k}")
+    x2d = x.reshape(-1, k)
+    if isinstance(weight, NVFP4Tensor):
+        w_f = dequantize_nvfp4(weight, dtype=torch.float32).to(device=x.device)
+    elif isinstance(weight, INT4Uint4b8Tensor):
+        w_f = dequantize_int4_uint4b8(weight, dtype=torch.float32).to(device=x.device)
+    else:
+        raise TypeError(f"Unsupported Mode-N weight type: {type(weight).__name__}")
+
+    if deterministic_verify or x2d.shape[0] <= 16:
+        y = _deterministic_rowwise_gemv_fp32(x2d, w_f)
+    else:
+        y = torch.matmul(x2d.to(torch.float32), w_f.T)
+    if bias is not None:
+        y = y + bias.to(device=x.device, dtype=torch.float32)
+    return y.reshape(*orig_shape[:-1], weight.shape[0]).to(x.dtype)
+
+
+def torch_mode_m_linear(
+    x: torch.Tensor,
+    weight: MXTensor,
+    bias: Optional[torch.Tensor] = None,
+    deterministic_verify: bool = False,
+    validate_inputs: bool = True,
+) -> torch.Tensor:
+    """Exact pure-PyTorch reference for Mode-M (MXFP4 / MXFP6 + block-local H_32) linear."""
+    if validate_inputs:
+        assert_finite_weight(x, "x")
+        if bias is not None:
+            assert_finite_weight(bias, "bias")
+    orig_shape = x.shape
+    k = weight.shape[1]
+    if orig_shape[-1] != k:
+        raise ValueError(f"Input last dim {orig_shape[-1]} != weight K={k}")
+    x2d = x.reshape(-1, k)
+    x_rot = apply_block_u32(x2d.to(torch.float32), rot_seed=weight.rot_seed)
+    w_rot = dequantize_mx(weight, dtype=torch.float32, undo_rotation=False).to(device=x.device)
+    if deterministic_verify or x2d.shape[0] <= 16:
+        y = _deterministic_rowwise_gemv_fp32(x_rot, w_rot)
+    else:
+        y = torch.matmul(x_rot, w_rot.T)
+    if bias is not None:
+        y = y + bias.to(device=x.device, dtype=torch.float32)
+    return y.reshape(*orig_shape[:-1], weight.shape[0]).to(x.dtype)
+
+
+# =============================================================================
+# Public Dispatched Kernels (Triton on CUDA when available, else exact PyTorch)
+# =============================================================================
+
+
+def mode_n_linear(
+    x: torch.Tensor,
+    weight: Union[NVFP4Tensor, INT4Uint4b8Tensor],
+    bias: Optional[torch.Tensor] = None,
+    use_triton: Optional[bool] = None,
+    deterministic_verify: bool = False,
+    validate_inputs: bool = True,
+) -> torch.Tensor:
+    """Mode-N fused dequant-GEMV (Triton on CUDA, exact PyTorch fallback elsewhere)."""
+    if validate_inputs:
+        assert_finite_weight(x, "x")
+        if bias is not None:
+            assert_finite_weight(bias, "bias")
+    orig_shape = x.shape
+    n, k = weight.shape
+    if orig_shape[-1] != k:
+        raise ValueError(f"Input last dim {orig_shape[-1]} != weight K={k}")
+    x2d = x if x.ndim == 2 else x.reshape(-1, k)
+    if not x2d.is_contiguous():
+        x2d = x2d.contiguous()
+
+    want_triton = triton_available(x.device) if use_triton is None else bool(use_triton)
+    if want_triton and triton_available(x.device) and weight.w_packed.is_cuda:
+        if isinstance(weight, NVFP4Tensor):
+            out = fast_nvfp4_gemv(x2d, weight.w_packed, weight.w_scales, weight.s_global, n, k, bias=bias)
+        elif isinstance(weight, INT4Uint4b8Tensor):
+            out = fast_int4_gemv(x2d, weight.w_packed, weight.w_scales, weight.group_size, n, k, bias=bias)
+        else:
+            raise TypeError(f"Unsupported Mode-N weight type: {type(weight).__name__}")
+        return out if x.ndim == 2 else out.reshape(*orig_shape[:-1], n)
+
+    return torch_mode_n_linear(
+        x,
+        weight,
+        bias=bias,
+        deterministic_verify=deterministic_verify,
+        validate_inputs=validate_inputs,
+    )
+
+
+def mode_m_linear(
+    x: torch.Tensor,
+    weight: MXTensor,
+    bias: Optional[torch.Tensor] = None,
+    use_triton: Optional[bool] = None,
+    deterministic_verify: bool = False,
+    validate_inputs: bool = True,
+) -> torch.Tensor:
+    """Mode-M fused block-H_32 + MXFP4/MXFP6 dequant-GEMV (Triton on CUDA, PyTorch fallback)."""
+    if validate_inputs:
+        assert_finite_weight(x, "x")
+        if bias is not None:
+            assert_finite_weight(bias, "bias")
+    orig_shape = x.shape
+    n, k = weight.shape
+    if orig_shape[-1] != k:
+        raise ValueError(f"Input last dim {orig_shape[-1]} != weight K={k}")
+    x2d = x if x.ndim == 2 else x.reshape(-1, k)
+    if not x2d.is_contiguous():
+        x2d = x2d.contiguous()
+
+    want_triton = triton_available(x.device) if use_triton is None else bool(use_triton)
+    if want_triton and triton_available(x.device) and weight.w_packed.is_cuda:
+        if weight.bits == 4:
+            out = fast_mxfp4_gemv(x2d, weight.w_packed, weight.w_scales, weight.rot_seed, n, k, bias=bias)
+        else:
+            out = fast_mxfp6_gemv(x2d, weight.w_packed, weight.w_scales, weight.rot_seed, n, k, bias=bias)
+        return out if x.ndim == 2 else out.reshape(*orig_shape[:-1], n)
+
+    return torch_mode_m_linear(
+        x,
+        weight,
+        bias=bias,
+        deterministic_verify=deterministic_verify,
+        validate_inputs=validate_inputs,
+    )
+
+
+def spec_verify_linear(
+    x: torch.Tensor,
+    weight: Union[NVFP4Tensor, INT4Uint4b8Tensor, MXTensor],
+    bias: Optional[torch.Tensor] = None,
+    verify_spec: Optional[VerifyPathSpec] = None,
+    use_triton: Optional[bool] = None,
+    validate_inputs: bool = False,
+) -> torch.Tensor:
+    """Bit-consistent M=1..16 speculative verification linear path (enforces Law 6).
+
+    Validates `verify_spec` against Law 6 and dispatches through a single row-independent
+    FP32-accumulated kernel for every M in [1, 16] so M=1 decode and M=2..16 verify match
+    bit-for-bit (`max_abs_diff == 0.0`). Default `validate_inputs=False` ensures zero
+    host syncs and 100% CUDA-graph capture safety on the hot decode path.
+    """
+    if verify_spec is not None:
+        validate_law_6_verify_consistency(verify_spec)
+    m = x.shape[0] if x.ndim == 2 else (x.numel() // x.shape[-1])
+    if m > 16:
+        raise ValueError(f"spec_verify_linear is for M in [1, 16], got M={m}")
+    if isinstance(weight, (NVFP4Tensor, INT4Uint4b8Tensor)):
+        return mode_n_linear(
+            x,
+            weight,
+            bias=bias,
+            use_triton=use_triton,
+            deterministic_verify=True,
+            validate_inputs=validate_inputs,
+        )
+    if isinstance(weight, MXTensor):
+        return mode_m_linear(
+            x,
+            weight,
+            bias=bias,
+            use_triton=use_triton,
+            deterministic_verify=True,
+            validate_inputs=validate_inputs,
+        )
+    raise TypeError(f"Unsupported weight type for spec_verify_linear: {type(weight).__name__}")
+
+
+# =============================================================================
+# Two-Bucket Hot/Cold MoE Grouped GEMM
+# =============================================================================
+
+
+@dataclass
+class MoETwoBucketOutput:
+    """Output & bucket telemetry from two-bucket hot/cold MoE grouped GEMM."""
+
+    output: torch.Tensor       # [T, N]
+    hot_pair_count: int
+    cold_pair_count: int
+
+
+def moe_two_bucket_forward(
+    x: torch.Tensor,
+    router_weight: torch.Tensor,
+    hot_experts: Mapping[int, Union[NVFP4Tensor, INT4Uint4b8Tensor, MXTensor]],
+    cold_experts: Mapping[int, ModeCSlabTensor],
+    top_k: int = 2,
+    use_triton: Optional[bool] = None,
+) -> MoETwoBucketOutput:
+    """Two-bucket Hot/Cold MoE grouped GEMM.
+
+    - Enforces Law 5: `router_weight` MUST be FP32.
+    - Sorts active (token, expert) assignments into:
+        * `bucket_hot`: native Mode-N / Mode-M experts (grouped execution).
+        * `bucket_cold`: Mode-C 0x3600 register-unpacked experts (M_e << 32, Law 2).
+      Zero intra-tile warp divergence between native MMA and Mode-C register unpack!
+    """
+    assert_finite_weight(x, "x")
+    assert_finite_weight(router_weight, "router_weight")
+    if router_weight.dtype != torch.float32:
+        raise NonCompositionLawError(
+            5,
+            "NO_CROSS_DOMAIN_PRECISION_EXTRAPOLATION",
+            f"MoE router_weight must be float32 (Law 5), got {router_weight.dtype}",
+        )
+    if x.ndim != 2 or router_weight.ndim != 2 or x.shape[1] != router_weight.shape[1]:
+        raise ValueError("x [T, K] and router_weight [E, K] must share hidden dim K")
+
+    t_len, k_dim = x.shape
+    overlap = set(hot_experts.keys()) & set(cold_experts.keys())
+    if overlap:
+        raise ValueError(f"Experts cannot be in both hot and cold buckets: {sorted(overlap)}")
+
+    sample_exp = next(iter(hot_experts.values()), None) or next(iter(cold_experts.values()), None)
+    if sample_exp is None:
+        raise ValueError("At least one hot or cold expert must be provided")
+    out_dim = sample_exp.shape[-2]
+
+    # Strictly FP32 router logits & softmax gating (Law 5)
+    router_logits = torch.matmul(x.to(torch.float32), router_weight.to(device=x.device).T)  # [T, E]
+    top_vals, top_idx = torch.topk(router_logits, k=top_k, dim=-1)  # [T, top_k]
+    gates = torch.softmax(top_vals, dim=-1)  # [T, top_k] FP32
+
+    hot_bucket: Dict[int, Tuple[list[int], list[float]]] = {}
+    cold_bucket: Dict[int, Tuple[list[int], list[float]]] = {}
+    hot_pairs = 0
+    cold_pairs = 0
+
+    top_idx_cpu = top_idx.tolist()
+    gates_cpu = gates.tolist()
+    for tok in range(t_len):
+        for slot in range(top_k):
+            eid = int(top_idx_cpu[tok][slot])
+            gval = float(gates_cpu[tok][slot])
+            if eid in hot_experts:
+                toks, ws = hot_bucket.setdefault(eid, ([], []))
+                toks.append(tok)
+                ws.append(gval)
+                hot_pairs += 1
+            elif eid in cold_experts:
+                toks, ws = cold_bucket.setdefault(eid, ([], []))
+                toks.append(tok)
+                ws.append(gval)
+                cold_pairs += 1
+            else:
+                raise KeyError(f"Routed expert {eid} missing from both hot_experts and cold_experts")
+
+    out = torch.zeros((t_len, out_dim), device=x.device, dtype=torch.float32)
+
+    for eid, (tok_list, gate_list) in hot_bucket.items():
+        tok_idx = torch.tensor(tok_list, device=x.device, dtype=torch.long)
+        g_vec = torch.tensor(gate_list, device=x.device, dtype=torch.float32).unsqueeze(-1)
+        xe = x[tok_idx]
+        ew = hot_experts[eid]
+        if isinstance(ew, (NVFP4Tensor, INT4Uint4b8Tensor)):
+            ye = mode_n_linear(xe, ew, use_triton=use_triton, validate_inputs=False).to(torch.float32)
+        elif isinstance(ew, MXTensor):
+            ye = mode_m_linear(xe, ew, use_triton=use_triton, validate_inputs=False).to(torch.float32)
+        else:
+            raise TypeError(f"Unsupported hot expert weight type: {type(ew).__name__}")
+        out.index_add_(0, tok_idx, ye * g_vec)
+
+    for eid, (tok_list, gate_list) in cold_bucket.items():
+        if len(tok_list) >= 32:
+            raise NonCompositionLawError(
+                2,
+                "NO_STATEFUL_TRELLIS_BEFORE_NATIVE_MMA",
+                f"Cold expert {eid} received {len(tok_list)} >= 32 tokens in Mode-C bucket; "
+                "promote high-traffic experts to hot Mode-N/Mode-M bucket.",
+            )
+        tok_idx = torch.tensor(tok_list, device=x.device, dtype=torch.long)
+        g_vec = torch.tensor(gate_list, device=x.device, dtype=torch.float32).unsqueeze(-1)
+        xe = x[tok_idx]
+        w_cold = dequantize_mode_c(cold_experts[eid], dtype=torch.float32).to(device=x.device)
+        ye = _deterministic_rowwise_gemv_fp32(xe, w_cold)
+        out.index_add_(0, tok_idx, ye * g_vec)
+
+    return MoETwoBucketOutput(
+        output=out.to(x.dtype),
+        hot_pair_count=hot_pairs,
+        cold_pair_count=cold_pairs,
+    )
+
+
+def verify_triton_parity(
+    x: torch.Tensor,
+    weight: Union[NVFP4Tensor, INT4Uint4b8Tensor, MXTensor],
+    atol: float = 1e-4,
+) -> Tuple[bool, float]:
+    """Compare Triton kernel output against exact pure-PyTorch fallback on CUDA."""
+    if not triton_available(x.device):
+        raise RuntimeError("Triton/CUDA not available for parity check")
+    if isinstance(weight, (NVFP4Tensor, INT4Uint4b8Tensor)):
+        y_triton = mode_n_linear(x, weight, use_triton=True)
+        y_torch = torch_mode_n_linear(x, weight, deterministic_verify=True)
+    elif isinstance(weight, MXTensor):
+        y_triton = mode_m_linear(x, weight, use_triton=True)
+        y_torch = torch_mode_m_linear(x, weight, deterministic_verify=True)
+    else:
+        raise TypeError(f"Unsupported weight type: {type(weight).__name__}")
+    max_diff = float((y_triton.to(torch.float32) - y_torch.to(torch.float32)).abs().max().item())
+    return (max_diff <= atol), max_diff

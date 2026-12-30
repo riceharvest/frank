@@ -1,0 +1,58 @@
+{
+  "benchmark": "RTX 3060 (sm_86) Kernel Micro-Benchmarks, Qwen3-0.6B CUDA-Graph Decode, Live vLLM, and 4-Preset Monotonicity",
+  "date": "2026-12-30",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3060 (sm_86, 12 GiB VRAM)",
+    "stack": "PyTorch 2.14.0+cu130, Triton 3.8.0, vllm 0.34.0rc1"
+  },
+  "m1_kernel_microbenchmarks_us": {
+    "linear_3072x1024_bf16_ref_us": 23.5,
+    "lm_head_151936x1024_bf16_ref_us": 986.7,
+    "kernels": [
+      {"name": "INT4-G128 [3072x1024]", "cg_us": 8.4, "bf16_ref_us": 23.5, "speedup_vs_bf16": 2.80},
+      {"name": "FP8-row [3072x1024]", "cg_us": 15.7, "bf16_ref_us": 23.5, "speedup_vs_bf16": 1.50},
+      {"name": "MXFP4 H_32 [3072x1024]", "cg_us": 16.1, "bf16_ref_us": 23.5, "speedup_vs_bf16": 1.46},
+      {"name": "ZipfMCKP lm_head [151936x1024]", "cg_us": 702.5, "bf16_ref_us": 986.7, "speedup_vs_bf16": 1.40},
+      {"name": "NVFP4 G=16 [3072x1024]", "cg_us": 16.9, "bf16_ref_us": 23.5, "speedup_vs_bf16": 1.39},
+      {"name": "MXFP6 H_32 [3072x1024]", "cg_us": 28.6, "bf16_ref_us": 23.5, "speedup_vs_bf16": 0.82}
+    ],
+    "qwen3_4l_cg_speedup": {
+      "bf16_eager_tok_s": 257.4,
+      "bf16_cg_tok_s": 1318.3,
+      "frank_eager_tok_s": 170.0,
+      "frank_cg_tok_s": 2211.6,
+      "speedup_vs_bf16_cg": 1.68,
+      "law6_m1_to_m16_max_diff": 0.0
+    }
+  },
+  "qwen3_06b_100turn_rtx3060": {
+    "model": "Qwen/Qwen3-0.6B",
+    "calib_mode": "online",
+    "num_turns": 100,
+    "tokens_per_turn": 12,
+    "bf16_mib": 1136.88,
+    "arms": [
+      {"method": "bf16_ref", "label": "BF16 Ref (CG)", "effective_bpw": 16.0, "compression_vs_bf16": 1.0, "mean_kl": 0.0, "top1_match_rate": 1.0, "tool_arg_flip_rate": 0.0, "eos_min_suppression_ratio": 1.0, "decode_cuda_graph_tok_s": 143.95},
+      {"method": "frank_int4", "label": "Frank INT4 (CG)", "effective_bpw": 4.6161, "compression_vs_bf16": 3.4661, "mean_kl": 0.178729, "top1_match_rate": 0.94, "tool_arg_flip_rate": 0.03, "eos_min_suppression_ratio": 1.0, "decode_cuda_graph_tok_s": 157.48},
+      {"method": "frank_lossless_max", "label": "Frank lossless-max (CG)", "effective_bpw": 7.2593, "compression_vs_bf16": 2.2041, "mean_kl": 0.127617, "top1_match_rate": 0.93, "tool_arg_flip_rate": 0.18, "eos_min_suppression_ratio": 0.4631, "decode_cuda_graph_tok_s": 149.9},
+      {"method": "frank_mxfp4", "label": "Frank MXFP4 (CG)", "effective_bpw": 4.6716, "compression_vs_bf16": 3.425, "mean_kl": 0.349659, "top1_match_rate": 0.92, "tool_arg_flip_rate": 0.18, "eos_min_suppression_ratio": 0.2266, "decode_cuda_graph_tok_s": 144.71},
+      {"method": "frank_nvfp4", "label": "Frank NVFP4 (CG)", "effective_bpw": 4.8035, "compression_vs_bf16": 3.3309, "mean_kl": 0.209609, "top1_match_rate": 0.92, "tool_arg_flip_rate": 0.26, "eos_min_suppression_ratio": 1.0, "decode_cuda_graph_tok_s": 144.52},
+      {"method": "frank_near_lossless", "label": "Frank near-lossless (CG)", "effective_bpw": 5.3116, "compression_vs_bf16": 3.0123, "mean_kl": 0.212207, "top1_match_rate": 0.93, "tool_arg_flip_rate": 0.29, "eos_min_suppression_ratio": 0.5074, "decode_cuda_graph_tok_s": 133.89}
+    ],
+    "live_vllm_0340_b4_tok_s": {
+      "frank_stock_kv": 300.6,
+      "bf16_manifold_v5": 45.2,
+      "frank_manifold_v5_absorbed_rv": 39.1,
+      "frank_manifold_v5_unispec_k4": 7.28
+    }
+  },
+  "four_preset_monotonicity_qwen3_4l_cpu": {
+    "description": "Deterministic CPU 4-preset sweep (Qwen3Config 4L H=64 I=128 V=256, seed=909, polish_steps=10)",
+    "presets": [
+      {"preset": "lossless-max", "payload_plus_scales_bpw": 7.5187, "effective_bpw": 8.4813, "total_counted_bytes": 226688, "mse": 0.000108, "kl": 0.000054},
+      {"preset": "near-lossless", "payload_plus_scales_bpw": 6.0341, "effective_bpw": 6.9919, "total_counted_bytes": 186880, "mse": 0.000417, "kl": 0.000207},
+      {"preset": "balanced", "payload_plus_scales_bpw": 5.5600, "effective_bpw": 6.5944, "total_counted_bytes": 176256, "mse": 0.000959, "kl": 0.000480},
+      {"preset": "max-compress", "payload_plus_scales_bpw": 4.3652, "effective_bpw": 5.3756, "total_counted_bytes": 143680, "mse": 0.004801, "kl": 0.002392}
+    ]
+  }
+}

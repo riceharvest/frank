@@ -1,0 +1,31 @@
+# Python & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+*.egg
+
+# Virtual environments & caches
+.venv/
+.venv*/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Model checkpoints & large binary artifacts (never commit weights)
+*.frk1
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.gguf
+checkpoints/
+models/
+
+# Logs & temporary scratch
+*.log
+*.tmp
+.DS_Store

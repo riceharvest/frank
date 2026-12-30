@@ -1,0 +1,1724 @@
+"""End-to-end production tests for Frank HF quantizer, streaming loader, vLLM plugin, CLI, and benchmark."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import pytest
+import torch
+import torch.nn as nn
+
+from transformers import LlamaConfig, LlamaForCausalLM, Qwen2Config, Qwen2ForCausalLM
+
+import frank
+from frank import (
+    FRK1IntegrityError,
+    FrankLinear,
+    FrankLinearMethod,
+    FrankMode,
+    FrankQuantizationConfig,
+    FrankZipfEmbedding,
+    ZipfMCKPLMHead,
+    build_serve_plan,
+    detect_hf_architecture,
+    inspect_frank_dir,
+    load_frank_model,
+    load_unispec_hot_vocab_ids,
+    quantize_hf_model,
+    register_vllm_quant,
+)
+from frank.bench_real_model import benchmark_real_model, discover_local_hf_model
+from frank.cli import main as frank_cli_main, serve_main as frank_serve_main
+from frank.container import read_frk1_header
+from frank.mode_c import quantize_mode_c
+from frank.mode_m import quantize_mxfp4, quantize_mxfp6
+from frank.mode_n import quantize_int4_uint4b8, quantize_nvfp4
+from frank.vllm_quant import reset_registration
+
+
+def _make_tiny_qwen2(seed: int = 123, tie_word_embeddings: bool = True, inject_k_bias: bool = True) -> Qwen2ForCausalLM:
+    torch.manual_seed(seed)
+    cfg = Qwen2Config(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=512,
+        tie_word_embeddings=tie_word_embeddings,
+    )
+    model = Qwen2ForCausalLM(cfg).to(torch.float32)
+    if inject_k_bias:
+        with torch.no_grad():
+            # Inject realistic Qwen2.5-style extreme k_proj.bias (+316.0) on layer 0
+            model.model.layers[0].self_attn.k_proj.bias.zero_()
+            model.model.layers[0].self_attn.k_proj.bias[3] = 316.0
+            model.model.layers[0].self_attn.k_proj.bias[19] = -142.5
+    model.eval()
+    return model
+
+
+def _make_tiny_llama(seed: int = 456, tie_word_embeddings: bool = False) -> LlamaForCausalLM:
+    torch.manual_seed(seed)
+    cfg = LlamaConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=512,
+        tie_word_embeddings=tie_word_embeddings,
+    )
+    model = LlamaForCausalLM(cfg).to(torch.float32)
+    model.eval()
+    return model
+
+
+class _TinyHybridMoEBlock(nn.Module):
+    """Minimal MoE + GDN + shared_expert + hyper_conn block to verify Law 2, Law 5 & ICE5 spine protection."""
+
+    def __init__(self, hidden: int = 64, num_experts: int = 4):
+        super().__init__()
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.linear_attn = nn.Module()
+        self.linear_attn.in_proj_qkvz = nn.Linear(hidden, hidden, bias=False)
+        self.linear_attn.ssm_out = nn.Linear(hidden, hidden, bias=False)
+        self.hyper_conn = nn.Linear(hidden, hidden, bias=False)
+        self.block_attn_res = nn.Linear(hidden, hidden, bias=False)
+        self.block_sparse_moe = nn.Module()
+        self.block_sparse_moe.gate = nn.Linear(hidden, num_experts, bias=False)
+        self.block_sparse_moe.shared_expert = nn.ModuleDict(
+            {"gate_proj": nn.Linear(hidden, hidden, bias=False), "down_proj": nn.Linear(hidden, hidden, bias=False)}
+        )
+        self.block_sparse_moe.experts = nn.ModuleList(
+            [
+                nn.ModuleDict(
+                    {
+                        "gate_proj": nn.Linear(hidden, hidden, bias=False),
+                        "up_proj": nn.Linear(hidden, hidden, bias=False),
+                        "down_proj": nn.Linear(hidden, hidden, bias=False),
+                    }
+                )
+                for _ in range(num_experts)
+            ]
+        )
+
+
+class _TinyHybridMoEModel(nn.Module):
+    def __init__(self, vocab_size: int = 128, hidden: int = 64, num_layers: int = 1):
+        super().__init__()
+        self.config = type(
+            "HybridCfg",
+            (),
+            {
+                "model_type": "qwen3_hybrid_moe",
+                "hidden_size": hidden,
+                "num_hidden_layers": num_layers,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "vocab_size": vocab_size,
+                "tie_word_embeddings": False,
+                "to_dict": lambda self: {
+                    "model_type": "qwen3_hybrid_moe",
+                    "hidden_size": hidden,
+                    "num_hidden_layers": num_layers,
+                    "vocab_size": vocab_size,
+                },
+            },
+        )()
+        self.model = nn.Module()
+        self.model.embed_tokens = nn.Embedding(vocab_size, hidden)
+        self.model.layers = nn.ModuleList([_TinyHybridMoEBlock(hidden=hidden, num_experts=4) for _ in range(num_layers)])
+        self.model.norm = nn.LayerNorm(hidden)
+        self.lm_head = nn.Linear(hidden, vocab_size, bias=False)
+
+    def forward(self, input_ids: torch.Tensor, use_cache: bool = False):
+        h = self.model.embed_tokens(input_ids)
+        for blk in self.model.layers:
+            x = blk.input_layernorm(h)
+            h = h + blk.linear_attn.ssm_out(blk.linear_attn.in_proj_qkvz(x))
+            h = h + 0.05 * blk.hyper_conn(x) + 0.05 * blk.block_attn_res(x)
+            # Route through FP32 gate & experts + always-active shared_expert
+            g = torch.softmax(blk.block_sparse_moe.gate(h.to(torch.float32)), dim=-1).to(h.dtype)
+            e_out = blk.block_sparse_moe.shared_expert["down_proj"](
+                torch.sigmoid(blk.block_sparse_moe.shared_expert["gate_proj"](h))
+            )
+            for i, exp in enumerate(blk.block_sparse_moe.experts):
+                e_out = e_out + g[..., i : i + 1] * exp["down_proj"](
+                    exp["gate_proj"](h) * torch.sigmoid(exp["up_proj"](h))
+                )
+            h = h + e_out
+        h = self.model.norm(h)
+        logits = self.lm_head(h)
+        return type("Out", (), {"logits": logits})()
+
+
+class TestFrankLinearAndModules:
+    @pytest.mark.parametrize("mode", ["nvfp4", "int4", "mxfp4", "mxfp6", "mode_c"])
+    def test_frank_linear_m1_m16_bit_consistent_and_prefill(self, mode: str):
+        torch.manual_seed(7)
+        w = torch.randn(48, 64, dtype=torch.float32) * 0.25
+        bias = torch.randn(48, dtype=torch.float32) * 0.05
+        if mode == "nvfp4":
+            qt = quantize_nvfp4(w)
+        elif mode == "int4":
+            qt = quantize_int4_uint4b8(w, group_size=32)
+        elif mode == "mxfp4":
+            qt = quantize_mxfp4(w, rot_seed=1337)
+        elif mode == "mxfp6":
+            qt = quantize_mxfp6(w, rot_seed=1337)
+        else:
+            qt = quantize_mode_c(w, n16=48)
+
+        layer = FrankLinear(qt, bias=bias, use_triton=False)
+        x = torch.randn(24, 64, dtype=torch.float32)
+
+        # Law 6: M=1 vs M=8 vs M=16 MUST be bit-exact (0.0 diff)
+        y1 = layer(x[0:1])
+        y8 = layer(x[0:8])
+        y16 = layer(x[0:16])
+        assert (y1[0] - y8[0]).abs().max().item() == 0.0
+        assert (y1[0] - y16[0]).abs().max().item() == 0.0
+
+        # Prefill M=24 (>16) must closely match M=1
+        y24 = layer(x)
+        assert (y1[0] - y24[0]).abs().max().item() < 1e-4
+
+        # CUDA Triton path check when CUDA is available
+        if torch.cuda.is_available() and mode != "mode_c":
+            layer_cu = FrankLinear(qt, bias=bias, use_triton=True).cuda()
+            x_cu = x.cuda()
+            yc1 = layer_cu(x_cu[0:1])
+            yc8 = layer_cu(x_cu[0:8])
+            assert (yc1[0] - yc8[0]).abs().max().item() == 0.0
+            assert (yc1[0].cpu() - y1[0]).abs().max().item() < 1e-4
+
+
+class TestHFQuantizeAndStreamingLoader:
+    def test_qwen2_online_full_absorb_rv_kbias_unispec_and_generate(self, tmp_path: Path):
+        model = _make_tiny_qwen2(seed=101, tie_word_embeddings=True, inject_k_bias=True)
+        arch = detect_hf_architecture(model)
+        assert arch.model_type == "qwen2"
+        assert arch.num_layers == 2
+        assert len(arch.fusion_groups) == 4  # 2 layers x (QKV + GateUp)
+        assert len(arch.k_proj_biases) == 2
+        assert len(arch.vo_pairs) == 2
+        assert arch.tie_word_embeddings is True
+
+        # Save UniSpec hot vocab IDs file
+        hot_ids_file = tmp_path / "unispec_hot.json"
+        pinned_ids = [0, 1, 7, 42, 127, 250]
+        hot_ids_file.write_text(json.dumps({"hot_vocab_ids": pinned_ids}), encoding="utf-8")
+
+        # 1. Quantize Path A Online with --absorb-manifold-kv + UniSpec hot vocab
+        out_online = tmp_path / "qwen2_nvfp4_online"
+        rep = quantize_hf_model(
+            model,
+            out_online,
+            mode="nvfp4",
+            calib_mode="online",
+            absorb_manifold_kv=True,
+            rv_seed=77,
+            unispec_hot_vocab=hot_ids_file,
+            device="cpu",
+            dtype=torch.float32,
+            verbose=False,
+        )
+        assert (out_online / "model.frk1").is_file()
+        assert (out_online / "frank_manifest.json").is_file()
+        assert (out_online / "config.json").is_file()
+        assert rep.absorbed_manifold_rv["enabled"] is True
+        assert rep.absorbed_manifold_rv["deleted_online_gemms_per_layer"] == 2
+        assert rep.unispec_hot_vocab_count == len(pinned_ids)
+        assert len(rep.k_proj_bias_layers) == 2
+        assert rep.compression_ratio > 1.5
+
+        cfg_saved = json.loads((out_online / "config.json").read_text(encoding="utf-8"))
+        assert cfg_saved["quantization_config"]["quant_method"] == "frank"
+        assert cfg_saved["quantization_config"]["absorbed_manifold_rv"] is True
+
+        # 2. Stream-load directly onto target device (zero meta params left)
+        load_dev = "cuda" if torch.cuda.is_available() else "cpu"
+        loaded = load_frank_model(out_online, device=load_dev, dtype=torch.float32, verify_sha256=True)
+
+        # Verify FrankLinear & ZipfMCKPLMHead & tied FrankZipfEmbedding are live!
+        q0 = loaded.model.layers[0].self_attn.q_proj
+        k0 = loaded.model.layers[0].self_attn.k_proj
+        v0 = loaded.model.layers[0].self_attn.v_proj
+        assert isinstance(q0, FrankLinear)
+        assert isinstance(k0, FrankLinear)
+        assert isinstance(v0, FrankLinear)
+        # Law 4: QKV fused group shares ONE identical s_global
+        assert q0.fusion_group > 0
+        assert q0.fusion_group == k0.fusion_group == v0.fusion_group
+        assert q0.s_global == k0.s_global == v0.s_global
+
+        # Verify k_proj.bias (+316.0) preserved exact FP32 & ManifoldKV c_fast metadata exposed
+        kb_key = "model.layers.0.self_attn.k_proj.bias"
+        assert kb_key in loaded.k_proj_biases
+        assert loaded.k_proj_biases[kb_key]["bias_fp32"].dtype == torch.float32
+        assert abs(float(loaded.k_proj_biases[kb_key]["bias_fp32"][3].item()) - 316.0) < 1e-5
+        assert 3 in loaded.k_proj_biases[kb_key]["peak_channel_indices"]
+        assert loaded.absorbed_manifold_rv["enabled"] is True
+
+        # Verify ZipfMCKPLMHead Tier-0 UniSpec pinning & hot-only fast path
+        assert isinstance(loaded.lm_head, ZipfMCKPLMHead)
+        assert isinstance(loaded.model.embed_tokens, FrankZipfEmbedding)
+        t0_set = set(loaded.lm_head.tier0_vocab_ids.tolist())
+        assert set(pinned_ids).issubset(t0_set)
+
+        h_probe = torch.randn(2, 64, device=load_dev, dtype=torch.float32)
+        hot_logits, hot_ids = loaded.lm_head.forward_hot_only(h_probe)
+        full_logits = loaded.lm_head(h_probe)
+        assert (hot_logits - full_logits[:, hot_ids]).abs().max().item() < 1e-4
+
+        # Verify row-sparse embed_lookup across Tier 0, Tier 1, AND Tier 2 matches full dequantize exactly!
+        all_ids = torch.arange(256, device=load_dev, dtype=torch.long)
+        sparse_emb = loaded.lm_head.embed_lookup(all_ids, dtype=torch.float32)
+        # Reconstruct full lm_head weight by running identity basis
+        eye_h = torch.eye(64, device=load_dev, dtype=torch.float32)
+        full_w_t = loaded.lm_head(eye_h)  # [64, 256]
+        assert (sparse_emb - full_w_t.T).abs().max().item() < 1e-4
+
+        # Verify forward() and generate() work end-to-end and logits stay finite and close to BF16/FP32 ref
+        inp = torch.tensor([[1, 7, 42, 19, 5]], dtype=torch.long)
+        with torch.no_grad():
+            ref_logits = model(inp).logits
+            q_logits = loaded(inp.to(load_dev)).logits.cpu()
+        assert torch.isfinite(q_logits).all()
+        cos_sim = torch.nn.functional.cosine_similarity(
+            ref_logits.reshape(-1, ref_logits.shape[-1]),
+            q_logits.reshape(-1, q_logits.shape[-1]),
+            dim=-1,
+        ).mean().item()
+        assert cos_sim > 0.90, f"Expected high logit cosine similarity after R_v absorption + NVFP4, got {cos_sim}"
+
+        gen_out = loaded.generate(inp.to(load_dev), max_new_tokens=5, do_sample=False)
+        assert gen_out.shape == (1, 10)
+
+        # Verify no-zipf-mckp + tie_word_embeddings=True and non-32-multiple hidden_size load cleanly!
+        out_no_zipf = tmp_path / "qwen2_tied_no_zipf"
+        quantize_hf_model(
+            model,
+            out_no_zipf,
+            mode="nvfp4",
+            use_zipf_mckp=False,
+            device="cpu",
+            dtype=torch.float32,
+            verbose=False,
+        )
+        loaded_nz = load_frank_model(out_no_zipf, device="cpu", dtype=torch.float32, verify_sha256=True)
+        assert isinstance(loaded_nz.lm_head, FrankLinear)
+        assert loaded_nz.lm_head.mode == FrankMode.FP8_BLK128
+        with torch.no_grad():
+            nz_logits = loaded_nz(inp).logits
+        assert torch.isfinite(nz_logits).all()
+        nz_gen = loaded_nz.generate(inp, max_new_tokens=3, do_sample=False)
+        assert nz_gen.shape == (1, 8)
+
+        # Non-32-multiple hidden_size=48 with tie_word_embeddings=True
+        torch.manual_seed(77)
+        cfg_48 = Qwen2Config(
+            vocab_size=128,
+            hidden_size=48,
+            intermediate_size=96,
+            num_hidden_layers=1,
+            num_attention_heads=3,
+            num_key_value_heads=1,
+            max_position_embeddings=256,
+            tie_word_embeddings=True,
+        )
+        m48 = Qwen2ForCausalLM(cfg_48).to(torch.float32).eval()
+        out_48 = tmp_path / "qwen2_h48_tied"
+        quantize_hf_model(m48, out_48, mode="nvfp4", device="cpu", dtype=torch.float32, verbose=False)
+        loaded_48 = load_frank_model(out_48, device="cpu", dtype=torch.float32, verify_sha256=True)
+        with torch.no_grad():
+            out48 = loaded_48(torch.tensor([[1, 2, 3]], dtype=torch.long)).logits
+        assert torch.isfinite(out48).all()
+
+        # 3. Verify Path B Full Calibration (Schur Replay + Qronos + row_fisher + +0 B Forward-KL polish)
+        out_full = tmp_path / "qwen2_nvfp4_full"
+        calib_ids = torch.randint(0, 256, (3, 24), dtype=torch.long)
+        rep_full = quantize_hf_model(
+            model,
+            out_full,
+            mode="nvfp4",
+            calib_mode="full",
+            calib_input_ids=calib_ids,
+            polish_steps=12,
+            device="cpu",
+            dtype=torch.float32,
+            verbose=False,
+        )
+        assert rep_full.polish_result is not None
+        assert rep_full.polish_result.extra_bytes_added == 0
+        assert rep_full.polish_result.final_loss <= rep_full.polish_result.initial_loss + 1e-5
+        loaded_full = load_frank_model(out_full, device="cpu", dtype=torch.float32, verify_sha256=True)
+        with torch.no_grad():
+            out_l = loaded_full(inp).logits
+        assert torch.isfinite(out_l).all()
+
+    @pytest.mark.parametrize("mode", ["int4", "mxfp4", "mxfp6"])
+    def test_llama_modes_end_to_end_streaming_load(self, tmp_path: Path, mode: str):
+        model = _make_tiny_llama(seed=202, tie_word_embeddings=False)
+        out_dir = tmp_path / f"llama_{mode}"
+        rep = quantize_hf_model(
+            model,
+            out_dir,
+            mode=mode,
+            calib_mode="online",
+            device="cpu",
+            dtype=torch.float32,
+            verbose=False,
+        )
+        assert rep.byte_report.total_counted_bytes > 0
+        loaded = load_frank_model(out_dir, device="cpu", dtype=torch.float32, verify_sha256=True)
+        inp = torch.tensor([[3, 12, 55, 9]], dtype=torch.long)
+        with torch.no_grad():
+            ref_logits = model(inp).logits
+            q_logits = loaded(inp).logits
+        assert torch.isfinite(q_logits).all()
+        cos = torch.nn.functional.cosine_similarity(
+            ref_logits.reshape(-1, 256), q_logits.reshape(-1, 256), dim=-1
+        ).mean().item()
+        assert cos > 0.90
+
+    def test_qwen3_qk_norm_nonstandard_head_dim_and_absorb_rv(self, tmp_path: Path):
+        from transformers import Qwen3Config, Qwen3ForCausalLM
+
+        torch.manual_seed(303)
+        cfg = Qwen3Config(
+            vocab_size=256,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,  # 4 * 32 = 128 != hidden_size (64), matching real Qwen3-0.6B!
+            max_position_embeddings=512,
+            tie_word_embeddings=True,
+        )
+        model = Qwen3ForCausalLM(cfg).to(torch.float32).eval()
+        out_dir = tmp_path / "qwen3_nvfp4_rv"
+        rep = quantize_hf_model(
+            model,
+            out_dir,
+            mode="nvfp4",
+            calib_mode="online",
+            absorb_manifold_kv=True,
+            device="cpu",
+            dtype=torch.float32,
+            verbose=False,
+        )
+        assert rep.absorbed_manifold_rv["enabled"] is True
+        assert rep.absorbed_manifold_rv["head_dim"] == 32
+        assert len(rep.absorbed_manifold_rv["layers"]) == 2
+        load_dev = "cuda" if torch.cuda.is_available() else "cpu"
+        loaded = load_frank_model(out_dir, device=load_dev, dtype=torch.float32, verify_sha256=True)
+        inp = torch.tensor([[1, 5, 19, 44]], dtype=torch.long)
+        with torch.no_grad():
+            ref_logits = model(inp).logits
+            q_logits = loaded(inp.to(load_dev)).logits.cpu()
+        assert torch.isfinite(q_logits).all()
+        cos = torch.nn.functional.cosine_similarity(
+            ref_logits.reshape(-1, 256), q_logits.reshape(-1, 256), dim=-1
+        ).mean().item()
+        assert cos > 0.90
+        gen = loaded.generate(inp.to(load_dev), max_new_tokens=4, do_sample=False)
+        assert gen.shape == (1, 8)
+
+    def test_hybrid_moe_gdn_law2_law5_and_feed_calib(self, tmp_path: Path):
+        torch.manual_seed(99)
+        model = _TinyHybridMoEModel(vocab_size=128, hidden=64)
+        arch = detect_hf_architecture(model)
+        assert arch.is_moe is True
+        assert arch.is_hybrid_gdn is True
+        assert "model.layers.0.block_sparse_moe.gate" in arch.moe_routers
+        assert len(arch.gdn_protected_modules) == 2
+
+        out_dir = tmp_path / "hybrid_moe"
+        calib_ids = torch.randint(0, 128, (3, 20), dtype=torch.long)
+        rep = quantize_hf_model(
+            model,
+            out_dir,
+            mode="nvfp4",
+            calib_mode="full",
+            calib_input_ids=calib_ids,
+            allow_cold_mode_c=True,
+            hot_expert_fraction=0.5,
+            max_batch_m=16,
+            polish_steps=5,
+            device="cpu",
+            dtype=torch.float32,
+            verbose=False,
+        )
+        assert rep.feed_reports_count >= 1
+
+        # Inspect FRK1 tensor records directly: verify router=FP32, GDN>=FP8, cold experts=MODE_C_SLAB
+        header, _, _ = read_frk1_header(out_dir / "model.frk1", verify_sha256=True)
+        by_name = {t["name"]: t for t in header["tensors"]}
+        assert by_name["model.layers.0.block_sparse_moe.gate.weight"]["extra_meta"]["role"] == "fp32_router"
+        assert by_name["model.layers.0.block_sparse_moe.gate.weight"]["blobs"][0]["dtype"] == "float32"
+        assert by_name["model.layers.0.linear_attn.ssm_out.weight"]["mode"] == int(FrankMode.FP8_BLK128)
+        assert by_name["model.layers.0.linear_attn.ssm_out.weight"]["extra_meta"]["role"] == "gdn_fp8_ef"
+        # Experts 0,1 hot -> NVFP4; experts 2,3 cold -> MODE_C_SLAB (Law 2)
+        assert by_name["model.layers.0.block_sparse_moe.experts.0.gate_proj.weight"]["mode"] == int(FrankMode.MODE_N_NVFP4)
+        assert by_name["model.layers.0.block_sparse_moe.experts.3.gate_proj.weight"]["mode"] == int(FrankMode.MODE_C_SLAB)
+
+    def test_frk1_tamper_rejected_by_loader_and_inspect(self, tmp_path: Path):
+        model = _make_tiny_qwen2(seed=7)
+        out_dir = tmp_path / "tamper_test"
+        quantize_hf_model(model, out_dir, mode="int4", calib_mode="online", device="cpu", verbose=False)
+
+        frk1_path = out_dir / "model.frk1"
+        raw = bytearray(frk1_path.read_bytes())
+        raw[-17] ^= 0xFF
+        frk1_path.write_bytes(bytes(raw))
+
+        with pytest.raises(FRK1IntegrityError):
+            load_frank_model(out_dir, device="cpu", verify_sha256=True)
+        assert frank_cli_main(["inspect", str(out_dir)]) == 1
+
+    def test_unispec_hot_vocab_file_formats_and_edge_cases(self, tmp_path: Path):
+        txt_p = tmp_path / "ids.txt"
+        txt_p.write_text("# comment\n5\n-1\n5\n9999\n12\n", encoding="utf-8")
+        assert load_unispec_hot_vocab_ids(txt_p, vocab_size=256) == [5, 12]
+
+        pt_p = tmp_path / "ids.pt"
+        torch.save(torch.tensor([3, 8, 3, 500]), pt_p)
+        assert load_unispec_hot_vocab_ids(pt_p, vocab_size=256) == [3, 8]
+
+        with pytest.raises(FileNotFoundError):
+            load_unispec_hot_vocab_ids(tmp_path / "missing.json", vocab_size=256)
+
+
+class TestVLLMPluginAndCLI:
+    def test_vllm_quant_config_and_linear_method_graceful_without_vllm(self):
+        reset_registration()
+        res = register_vllm_quant()
+        assert res.method_name == "frank"
+        # Whether vLLM is installed or not, register() MUST NOT raise!
+        assert isinstance(res.vllm_available, bool)
+
+        cfg = FrankQuantizationConfig.from_config(
+            {
+                "quantization_config": {
+                    "quant_method": "frank",
+                    "mode": "MODE_N_NVFP4",
+                    "absorbed_manifold_rv": True,
+                }
+            }
+        )
+        assert cfg.get_name() == "frank"
+        assert cfg.mode == FrankMode.MODE_N_NVFP4
+        assert cfg.absorbed_manifold_rv is True
+        assert "frank_manifest.json" in cfg.get_config_filenames()
+
+        # Law 5 protection: router & lm_head must NOT get quantized
+        lin_router = nn.Linear(64, 8, bias=False)
+        lin_proj = nn.Linear(64, 32, bias=False)
+        assert not isinstance(cfg.get_quant_method(lin_router, "model.layers.0.mlp.router"), FrankLinearMethod)
+        assert not isinstance(cfg.get_quant_method(lin_proj, "lm_head"), FrankLinearMethod)
+
+        method = cfg.get_quant_method(lin_proj, "model.layers.0.self_attn.q_proj")
+        assert isinstance(method, FrankLinearMethod)
+
+        # Full lifecycle: create_weights -> load BF16 -> process_weights_after_loading -> apply (M=1, M=8, M=24)
+        holder = nn.Module()
+        method.create_weights(
+            holder,
+            input_size_per_partition=64,
+            output_partition_sizes=[32],
+            input_size=64,
+            output_size=32,
+            params_dtype=torch.bfloat16,
+        )
+        with torch.no_grad():
+            holder.weight.copy_(torch.randn(32, 64, dtype=torch.bfloat16) * 0.2)
+        method.process_weights_after_loading(holder)
+        assert not hasattr(holder, "weight")  # BF16 freed!
+        assert hasattr(holder, "frank_w_packed")
+
+        x = torch.randn(24, 64, dtype=torch.bfloat16)
+        y1 = method.apply(holder, x[0:1])
+        y8 = method.apply(holder, x[0:8])
+        y24 = method.apply(holder, x)
+        assert (y1[0] - y8[0]).abs().max().item() == 0.0  # Law 6 bit-consistent verify!
+        assert (y1[0].float() - y24[0].float()).abs().max().item() < 1e-2
+
+    def test_cli_quantize_inspect_and_frank_serve_dry_run(self, tmp_path: Path, capsys):
+        # Save a tiny HF model to disk so `frank quantize <path>` runs end-to-end
+        src_dir = tmp_path / "tiny_qwen2_hf"
+        model = _make_tiny_qwen2(seed=33)
+        model.save_pretrained(src_dir)
+
+        out_dir = tmp_path / "tiny_qwen2_frk1"
+        rc = frank_cli_main(
+            [
+                "quantize",
+                str(src_dir),
+                "--out",
+                str(out_dir),
+                "--mode-n",
+                "nvfp4",
+                "--calib-mode",
+                "online",
+                "--absorb-manifold-kv",
+                "--device",
+                "cpu",
+            ]
+        )
+        assert rc == 0
+
+        # `frank inspect --json` verifies SHA-256, all 6 laws, R141, and B=16/32/64 @ 128K..900K
+        rc_i = frank_cli_main(["inspect", str(out_dir), "--json"])
+        assert rc_i == 0
+        out_txt = capsys.readouterr().out
+        # Last JSON blob from inspect
+        json_start = out_txt.find("{")
+        info = json.loads(out_txt[json_start:])
+        assert info["sha256_verified"] is True
+        assert info["all_6_laws_verified"] is True
+        assert info["r141_verified"] is True
+        assert info["absorbed_manifold_rv"]["enabled"] is True
+        combos = {(r["batch_size"], r["context_len"]) for r in info["unified_vram_budgets"]}
+        assert combos == {(16, 131072), (16, 900000), (32, 131072), (32, 900000), (64, 131072), (64, 900000)}
+
+        # `frank-serve --profile agent-parallel-longctx --dry-run` wires all 3 layers!
+        env_vars, vllm_argv, summary = build_serve_plan(
+            str(out_dir),
+            profile="agent-parallel-longctx",
+            extra_vllm_args=["--port", "8088"],
+        )
+        assert "--quantization" in vllm_argv and "frank" in vllm_argv
+        assert "--kv-cache-dtype" in vllm_argv and "manifold_4b_s4d2b" in vllm_argv
+        assert env_vars["MANIFOLD_KV"] == "manifold_4b_s4d2b"
+        assert env_vars["MANIFOLD_KV_PROFILE"] == "agent-parallel-longctx"
+        assert env_vars["MANIFOLD_KV_ABSORBED_RV"] == "1"
+        assert env_vars["UNISPEC_PROFILE"] == "agent-parallel"
+        assert "--port" in vllm_argv and "8088" in vllm_argv
+
+        rc_s = frank_serve_main([str(out_dir), "--profile", "agent-parallel-longctx", "--dry-run"])
+        assert rc_s == 0
+        serve_line = capsys.readouterr().out
+        assert "MANIFOLD_KV_ABSORBED_RV=1" in serve_line
+        assert "UNISPEC_PROFILE=agent-parallel" in serve_line
+        assert "--quantization frank" in serve_line
+
+        # Without absorption, MANIFOLD_KV_ABSORBED_RV must NOT be set
+        out_no_abs = tmp_path / "tiny_qwen2_no_abs"
+        quantize_hf_model(model, out_no_abs, mode="int4", absorb_manifold_kv=False, device="cpu", verbose=False)
+        env2, _, _ = build_serve_plan(str(out_no_abs), profile="agent-parallel-longctx")
+        assert "MANIFOLD_KV_ABSORBED_RV" not in env2
+
+
+class TestRealModelBenchmarkHarness:
+    def test_benchmark_real_model_on_tiny_qwen2_all_methods(self, tmp_path: Path):
+        model = _make_tiny_qwen2(seed=55)
+        rep = benchmark_real_model(
+            model,
+            methods=(
+                "frank_lossless_max",
+                "frank_near_lossless",
+                "frank_int4",
+                "frank_nvfp4",
+                "frank_mxfp4",
+                "rtn_int4",
+                "rtn_nvfp4",
+                "fp8",
+            ),
+            calib_mode="online",
+            num_turns=10,
+            tokens_per_turn=6,
+            decode_steps=4,
+            device="cpu",
+            dtype=torch.float32,
+            work_dir=tmp_path / "bench_work",
+        )
+        assert rep["num_turns"] == 10
+        by_m = {r["method"]: r for r in rep["results"]}
+        assert set(by_m.keys()) == {
+            "bf16_ref",
+            "frank_lossless_max",
+            "frank_near_lossless",
+            "frank_int4",
+            "frank_nvfp4",
+            "frank_mxfp4",
+            "rtn_int4",
+            "rtn_nvfp4",
+            "fp8",
+        }
+        for name, r in by_m.items():
+            assert r["disk_bytes"] > 0
+            assert r["vram_bytes"] > 0
+            assert r["decode_tok_s"] > 0
+            assert "decode_cuda_graph_tok_s" in r
+            assert 0.0 <= r["top1_match_rate"] <= 1.0
+            assert 0.0 <= r["tool_arg_flip_rate"] <= 1.0
+            assert r["mean_kl"] >= 0.0
+            assert 0.0 <= r["mean_tv"] <= r["cvar_10pct_tv"] <= r["cvar_1pct_tv"] <= 1.0
+            assert r["answer_nats"] >= 0.0 and 0.0 < r["survival_prob"] <= 1.0
+            assert 0.0 <= r["confident_flip_rate"] <= 1.0
+            assert 0.0 <= r["preserved_continuations"] <= 1.0
+            assert r["geomean_ldd"] is not None and r["geomean_ldd"] >= 0.0
+            assert r["frac_ldd_lt_1"] is not None and 0.0 <= r["frac_ldd_lt_1"] <= 1.0
+            assert isinstance(r["bootstrap_se"], dict) and "mean_tv" in r["bootstrap_se"]
+        assert "bf16_batch_vs_decode_noise_floor" in rep
+        nf = rep["bf16_batch_vs_decode_noise_floor"]
+        assert nf["num_positions"] > 0 and 0.0 <= nf["mean_tv"] <= 1.0
+        # Frank NVFP4 (4/6 + +/-2 ULP + protected lm_head) should beat or match naive RTN NVFP4 on KL
+        assert by_m["frank_nvfp4"]["mean_kl"] <= by_m["rtn_nvfp4"]["mean_kl"] + 0.05
+        # lossless-max should achieve lower or equal KL than naive RTN INT4
+        assert by_m["frank_lossless_max"]["mean_kl"] <= by_m["rtn_int4"]["mean_kl"] + 0.05
+
+        # Auto-discovery helper should run safely without raising
+        found = discover_local_hf_model()
+        assert found is None or isinstance(found, Path)
+
+
+class TestKIndexEmpiricalGuardsAndEngramMmap:
+    def test_w4a4_ptq_cliff_blocked_and_gated_to_native_qat(self, tmp_path: Path):
+        from frank import NonCompositionLawError
+
+        model = _make_tiny_qwen2(seed=71)
+        # PTQ W4A4 (nvfp4/mxfp4 activations without native_qat=True) MUST be rejected!
+        with pytest.raises(NonCompositionLawError) as exc_info:
+            quantize_hf_model(
+                model,
+                tmp_path / "bad_w4a4",
+                mode="nvfp4",
+                act_quant="nvfp4",
+                native_qat=False,
+                device="cpu",
+                verbose=False,
+            )
+        assert exc_info.value.law_id == 6
+
+        # Native QAT checkpoint explicitly unlocks W4A4
+        rep = quantize_hf_model(
+            model,
+            tmp_path / "ok_qat_w4a4",
+            mode="nvfp4",
+            act_quant="nvfp4",
+            native_qat=True,
+            device="cpu",
+            verbose=False,
+        )
+        assert rep.manifest["act_quant"] == "nvfp4"
+        assert rep.manifest["native_qat"] is True
+
+    def test_attention_precision_elevation_mxfp6_and_fp8(self, tmp_path: Path):
+        model = _make_tiny_qwen2(seed=72)
+        out_elev = tmp_path / "attn_elev"
+        quantize_hf_model(
+            model,
+            out_elev,
+            mode="nvfp4",
+            attn_precision="elevated",
+            device="cpu",
+            verbose=False,
+        )
+        loaded = load_frank_model(out_elev, device="cpu", dtype=torch.float32)
+        # Attention q/k/v/o elevated to MXFP6 (6.25 bpw), MLP stays Mode-N NVFP4 (4.50 bpw)!
+        assert loaded.model.layers[0].self_attn.q_proj.mode == FrankMode.MODE_M_MXFP6_H32
+        assert loaded.model.layers[0].self_attn.o_proj.mode == FrankMode.MODE_M_MXFP6_H32
+        assert loaded.model.layers[0].mlp.gate_proj.mode == FrankMode.MODE_N_NVFP4
+        assert loaded.model.layers[0].mlp.down_proj.mode == FrankMode.MODE_N_NVFP4
+
+        # FP8 elevation option
+        out_fp8 = tmp_path / "attn_fp8"
+        quantize_hf_model(
+            model,
+            out_fp8,
+            mode="int4",
+            attn_precision="fp8",
+            device="cpu",
+            verbose=False,
+        )
+        loaded_fp8 = load_frank_model(out_fp8, device="cpu", dtype=torch.float32)
+        assert loaded_fp8.model.layers[0].self_attn.q_proj.mode == FrankMode.FP8_BLK128
+        assert loaded_fp8.model.layers[0].mlp.gate_proj.mode == FrankMode.MODE_N_INT4_G128
+
+    def test_engram_ple_4bit_quantize_and_zero_vram_host_mmap(self, tmp_path: Path):
+        from frank import FrankHostMmapEmbedding
+
+        torch.manual_seed(73)
+        model = _make_tiny_qwen2(seed=73)
+        # Attach a realistic Engram/PLE lookup table to the HF model
+        engram_tbl = nn.Embedding(512, 64)
+        model.model.engram_tables = engram_tbl
+
+        arch = detect_hf_architecture(model)
+        assert "model.engram_tables" in arch.engram_ple_modules
+
+        out_dir = tmp_path / "qwen2_engram"
+        rep = quantize_hf_model(model, out_dir, mode="nvfp4", device="cpu", verbose=False)
+        assert "model.engram_tables.weight" in rep.manifest["engram_ple_tables"]
+
+        # Verify FRK1 stored Engram as 4-bit (~3.5x smaller than BF16) with 4 KiB alignment
+        header, payload_start, _ = read_frk1_header(out_dir / "model.frk1", verify_sha256=True)
+        engram_rec = next(t for t in header["tensors"] if t["name"] == "model.engram_tables.weight")
+        assert engram_rec["extra_meta"]["role"] == "engram_ple_4bit_mmap"
+        assert engram_rec["extra_meta"]["policy"] == "gaterq_x2_non_zipf"
+        assert engram_rec["extra_meta"]["zipf_tiering_forbidden"] is True
+        assert engram_rec["extra_meta"]["host_mmap_eligible"] is True
+        assert rep.manifest["post_weight_quant_kv_calib_required"] is True
+        assert rep.manifest["a8_activation_policy"] == {"dense": "dynamic_group_128", "moe": "dynamic_token"}
+        wp_blob = next(b for b in engram_rec["blobs"] if b["name"] == "w_packed")
+        ws_blob = next(b for b in engram_rec["blobs"] if b["name"] == "w_scales")
+        assert (payload_start + wp_blob["rel_offset"]) % 4096 == 0
+        bf16_engram_bytes = 512 * 64 * 2
+        quant_engram_bytes = wp_blob["nbytes"] + ws_blob["nbytes"]
+        assert bf16_engram_bytes / quant_engram_bytes >= 3.4
+
+        # Mount via FrankHostMmapEmbedding directly from FRK1 -> 0 GPU bytes, accurate row lookup!
+        mmap_mod = FrankHostMmapEmbedding(
+            frk1_path=out_dir / "model.frk1",
+            w_packed_abs_offset=payload_start + wp_blob["rel_offset"],
+            w_packed_nbytes=wp_blob["nbytes"],
+            w_scales_abs_offset=payload_start + ws_blob["rel_offset"],
+            w_scales_nbytes=ws_blob["nbytes"],
+            num_embeddings=512,
+            embedding_dim=64,
+            group_size=engram_rec["group_size"],
+            dtype=torch.float32,
+        )
+        try:
+            assert sum(p.numel() for p in mmap_mod.parameters()) == 0
+            assert sum(b.numel() for b in mmap_mod.buffers()) == 0
+            q_ids = torch.tensor([[0, 17, 255, 511]], dtype=torch.long)
+            if torch.cuda.is_available():
+                q_ids = q_ids.cuda()
+            got = mmap_mod(q_ids)
+            assert got.device == q_ids.device
+            ref = engram_tbl(q_ids.cpu())
+            cos = torch.nn.functional.cosine_similarity(got.cpu().reshape(-1, 64), ref.reshape(-1, 64), dim=-1).mean().item()
+            assert cos > 0.99
+        finally:
+            mmap_mod.close()
+
+
+class TestQualityPresets:
+    @pytest.mark.parametrize("arch_kind", ["qwen2", "qwen3"])
+    def test_preset_bpw_and_kl_mse_ordering_cpu(self, tmp_path: Path, arch_kind: str):
+        """Verify strict bpw & near-lossless MSE/KL ordering: lossless-max < near-lossless < balanced < max-compress."""
+        import torch.nn.functional as F
+        from transformers import Qwen3Config, Qwen3ForCausalLM
+
+        torch.manual_seed(808 if arch_kind == "qwen2" else 909)
+        if arch_kind == "qwen2":
+            cfg = Qwen2Config(
+                vocab_size=256,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=4,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                max_position_embeddings=256,
+                tie_word_embeddings=True,
+            )
+            model = Qwen2ForCausalLM(cfg).to(torch.float32).eval()
+        else:
+            cfg = Qwen3Config(
+                vocab_size=256,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=4,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=32,
+                max_position_embeddings=256,
+                tie_word_embeddings=True,
+            )
+            model = Qwen3ForCausalLM(cfg).to(torch.float32).eval()
+
+        eval_ids = torch.randint(0, 256, (2, 16), dtype=torch.long)
+        with torch.no_grad():
+            ref_logits = model(eval_ids).logits
+            ref_log_p = F.log_softmax(ref_logits, dim=-1)
+            ref_p = ref_log_p.exp()
+
+        presets = ("lossless-max", "near-lossless", "balanced", "max-compress")
+        stats = {}
+        for p_name in presets:
+            out_p = tmp_path / f"{arch_kind}_{p_name}"
+            rep = quantize_hf_model(
+                model,
+                out_p,
+                preset=p_name,
+                calib_input_ids=eval_ids,
+                polish_steps=10,
+                device="cpu",
+                dtype=torch.float32,
+                verbose=False,
+            )
+            loaded = load_frank_model(out_p, device="cpu", dtype=torch.float32, verify_sha256=True)
+            with torch.no_grad():
+                q_logits = loaded(eval_ids).logits
+                q_log_p = F.log_softmax(q_logits, dim=-1)
+            mse = float((ref_logits - q_logits).pow(2).mean().item())
+            kl = float((ref_p * (ref_log_p - q_log_p)).sum(dim=-1).mean().clamp(min=0.0).item())
+            stats[p_name] = {
+                "bpw": rep.byte_report.payload_plus_scales_bpw,
+                "eff_bpw": rep.byte_report.effective_bpw,
+                "bytes": rep.byte_report.total_counted_bytes,
+                "mse": mse,
+                "kl": kl,
+                "loaded": loaded,
+                "rep": rep,
+            }
+
+        # Exact bpw / size ordering: lossless-max > near-lossless > balanced > max-compress
+        assert stats["lossless-max"]["bpw"] > stats["near-lossless"]["bpw"]
+        assert stats["near-lossless"]["bpw"] > stats["balanced"]["bpw"]
+        assert stats["balanced"]["bpw"] > stats["max-compress"]["bpw"]
+
+        # Exact near-lossless MSE & KL ordering: lossless-max < near-lossless < balanced < max-compress
+        assert stats["lossless-max"]["mse"] < stats["near-lossless"]["mse"]
+        assert stats["near-lossless"]["mse"] < stats["balanced"]["mse"]
+        assert stats["balanced"]["mse"] < stats["max-compress"]["mse"]
+
+        assert stats["lossless-max"]["kl"] < stats["near-lossless"]["kl"]
+        assert stats["near-lossless"]["kl"] < stats["balanced"]["kl"]
+        assert stats["balanced"]["kl"] < stats["max-compress"]["kl"]
+
+        # Verify exact per-layer mode contracts for lossless-max & near-lossless
+        lm_max = stats["lossless-max"]["loaded"]
+        assert lm_max.model.layers[0].self_attn.q_proj.mode == FrankMode.FP8_BLK128
+        assert lm_max.model.layers[1].mlp.gate_proj.mode == FrankMode.MODE_M_MXFP6_H32
+        assert lm_max.lm_head.n_tier0 == 256 and lm_max.lm_head.n_tier1 == 0 and lm_max.lm_head.n_tier2 == 0
+
+        nl = stats["near-lossless"]["loaded"]
+        assert nl.model.layers[0].self_attn.q_proj.mode == FrankMode.MODE_M_MXFP6_H32
+        # L0 & last layer (L3) MLP elevated to MXFP6; interior L1/L2 gate_proj stay Mode-N NVFP4
+        assert nl.model.layers[0].mlp.gate_proj.mode == FrankMode.MODE_M_MXFP6_H32
+        assert nl.model.layers[3].mlp.gate_proj.mode == FrankMode.MODE_M_MXFP6_H32
+        assert nl.model.layers[1].mlp.gate_proj.mode == FrankMode.MODE_N_NVFP4
+        assert nl.model.layers[2].mlp.gate_proj.mode == FrankMode.MODE_N_NVFP4
+        # At least one interior down_proj elevated to MXFP6 via Fisher-top selection
+        mid_down_modes = {nl.model.layers[1].mlp.down_proj.mode, nl.model.layers[2].mlp.down_proj.mode}
+        assert FrankMode.MODE_M_MXFP6_H32 in mid_down_modes
+        # Zero Mode-C tail in lm_head + Path B +0 B Forward-KL polish executed
+        assert nl.lm_head.n_tier2 == 0
+        assert stats["near-lossless"]["rep"].polish_result is not None
+        assert stats["near-lossless"]["rep"].polish_result.extra_bytes_added == 0
+
+        mc = stats["max-compress"]["loaded"]
+        assert mc.model.layers[0].self_attn.q_proj.mode == FrankMode.MODE_M_MXFP4_H32
+        assert mc.model.layers[1].mlp.gate_proj.mode == FrankMode.MODE_M_MXFP4_H32
+
+    def test_presets_moe_cold_expert_routing_and_cli(self, tmp_path: Path, capsys):
+        torch.manual_seed(42)
+        moe = _TinyHybridMoEModel(vocab_size=128, hidden=64, num_layers=2)
+        calib_ids = torch.randint(0, 128, (2, 12), dtype=torch.long)
+
+        # lossless-max:
+        #   - ICE5 spine protected: shared_expert >= FP8, hyper_conn/block_attn_res >= BF16/FP8,
+        #     linear_attn >= FP8, Layer-0 MoE gate_proj/up_proj elevated (MXFP6, never 4b/Mode-C)!
+        #   - Deeper Layer-1 cold MoE experts -> NVFP4 (never Mode-C), hot experts -> MXFP6
+        out_lm = tmp_path / "moe_lossless_max"
+        quantize_hf_model(moe, out_lm, preset="lossless-max", device="cpu", verbose=False)
+        h_lm, _, _ = read_frk1_header(out_lm / "model.frk1", verify_sha256=True)
+        m_lm = {t["name"]: t["mode"] for t in h_lm["tensors"]}
+        roles_lm = {t["name"]: t.get("extra_meta", {}).get("role", "") for t in h_lm["tensors"]}
+        assert m_lm["model.layers.0.block_sparse_moe.shared_expert.gate_proj.weight"] == int(FrankMode.FP8_BLK128)
+        assert roles_lm["model.layers.0.hyper_conn.weight"] == "hyper_conn_bf16_protected"
+        assert roles_lm["model.layers.0.block_attn_res.weight"] == "hyper_conn_bf16_protected"
+        assert m_lm["model.layers.0.linear_attn.in_proj_qkvz.weight"] == int(FrankMode.FP8_BLK128)
+        assert m_lm["model.layers.0.block_sparse_moe.experts.0.gate_proj.weight"] == int(FrankMode.MODE_M_MXFP6_H32)
+        assert m_lm["model.layers.0.block_sparse_moe.experts.3.gate_proj.weight"] == int(FrankMode.MODE_M_MXFP6_H32)
+        assert m_lm["model.layers.0.block_sparse_moe.experts.3.up_proj.weight"] == int(FrankMode.MODE_M_MXFP6_H32)
+        assert m_lm["model.layers.1.block_sparse_moe.experts.0.gate_proj.weight"] == int(FrankMode.MODE_M_MXFP6_H32)
+        assert m_lm["model.layers.1.block_sparse_moe.experts.3.gate_proj.weight"] == int(FrankMode.MODE_N_NVFP4)
+
+        # near-lossless: Layer-0 MoE gate/up elevated (MXFP6), shared_expert FP8, Layer-1 cold MoE -> MXFP4
+        out_nl = tmp_path / "moe_near_lossless"
+        quantize_hf_model(moe, out_nl, preset="near-lossless", calib_input_ids=calib_ids, polish_steps=4, device="cpu", verbose=False)
+        h_nl, _, _ = read_frk1_header(out_nl / "model.frk1", verify_sha256=True)
+        m_nl = {t["name"]: t["mode"] for t in h_nl["tensors"]}
+        assert m_nl["model.layers.0.block_sparse_moe.shared_expert.gate_proj.weight"] == int(FrankMode.FP8_BLK128)
+        assert m_nl["model.layers.0.block_sparse_moe.experts.3.gate_proj.weight"] == int(FrankMode.MODE_M_MXFP6_H32)
+        assert m_nl["model.layers.0.block_sparse_moe.experts.3.up_proj.weight"] == int(FrankMode.MODE_M_MXFP6_H32)
+        assert m_nl["model.layers.1.block_sparse_moe.experts.3.gate_proj.weight"] == int(FrankMode.MODE_M_MXFP4_H32)
+
+        # max-compress: Layer-1 cold MoE experts -> Mode-C 0x3600 slab; shared_expert never Mode-C!
+        out_mc = tmp_path / "moe_max_compress"
+        quantize_hf_model(moe, out_mc, preset="max-compress", device="cpu", verbose=False)
+        h_mc, _, _ = read_frk1_header(out_mc / "model.frk1", verify_sha256=True)
+        m_mc = {t["name"]: t["mode"] for t in h_mc["tensors"]}
+        assert m_mc["model.layers.1.block_sparse_moe.experts.3.gate_proj.weight"] == int(FrankMode.MODE_C_SLAB)
+        assert m_mc["model.layers.0.block_sparse_moe.shared_expert.gate_proj.weight"] == int(FrankMode.MODE_M_MXFP6_H32)
+
+        # CLI `frank quantize --preset near-lossless --calib-data <traces.jsonl>` + online warning check
+        src_dir = tmp_path / "qwen2_cli_src"
+        _make_tiny_qwen2(seed=11).save_pretrained(src_dir)
+        calib_jsonl = tmp_path / "reasoning_traces.jsonl"
+        calib_jsonl.write_text(
+            json.dumps({"text": '{"tool":"read_file","arguments":{"path":"/src/app.py","readonly":true}}'}) + "\n"
+            + json.dumps({"messages": [{"role": "user", "content": "Solve step by step"}, {"role": "assistant", "content": "Step 1: verify invariants."}]}) + "\n",
+            encoding="utf-8",
+        )
+        calib_txt = tmp_path / "reasoning_traces.txt"
+        calib_txt.write_text("Trace one: inspect invariants.\n\nTrace two: verify tool arguments.\n", encoding="utf-8")
+
+        from frank import load_calib_texts_from_file
+
+        assert len(load_calib_texts_from_file(calib_jsonl)) == 2
+        assert len(load_calib_texts_from_file(calib_txt)) == 2
+
+        out_cli = tmp_path / "qwen2_cli_nl"
+        rc = frank_cli_main(
+            [
+                "quantize",
+                str(src_dir),
+                "--out",
+                str(out_cli),
+                "--preset",
+                "near-lossless",
+                "--calib-data",
+                str(calib_jsonl),
+                "--calib-samples",
+                "2",
+                "--calib-seq-len",
+                "16",
+                "--polish-steps",
+                "5",
+                "--device",
+                "cpu",
+            ]
+        )
+        assert rc == 0
+        rc_i = frank_cli_main(["inspect", str(out_cli), "--json"])
+        assert rc_i == 0
+        out_txt = capsys.readouterr().out
+        info = json.loads(out_txt[out_txt.find("{") :])
+        assert info["preset"] == "near-lossless"
+        assert info["calib_mode"] == "full"
+        assert info["sha256_verified"] is True
+        assert info["all_6_laws_verified"] is True
+
+        # Online mode (no calibration/imatrix) must emit an explicit UserWarning for long-horizon reasoning
+        with pytest.warns(UserWarning, match="zero-calibration '--calib-mode online'"):
+            quantize_hf_model(
+                _make_tiny_qwen2(seed=12),
+                tmp_path / "online_warn_check",
+                mode="int4",
+                calib_mode="online",
+                device="cpu",
+                verbose=False,
+            )
+
+
+class TestNativeQuantizedCheckpoints:
+    @staticmethod
+    def _quantize_to_block_fp8(w: torch.Tensor, blk: tuple[int, int] = (32, 32)):
+        n, k = w.shape
+        bn, bk = blk
+        nb = (n + bn - 1) // bn
+        kb = (k + bk - 1) // bk
+        wf = w.detach().to(torch.float32)
+        scales = torch.empty((nb, kb), dtype=torch.float32)
+        out_fp8 = torch.empty((n, k), dtype=torch.float8_e4m3fn)
+        for i in range(nb):
+            r0, r1 = i * bn, min((i + 1) * bn, n)
+            for j in range(kb):
+                c0, c1 = j * bk, min((j + 1) * bk, k)
+                sub = wf[r0:r1, c0:c1]
+                sc = float(sub.abs().max().item()) / 448.0
+                sc = max(sc, 1e-8)
+                scales[i, j] = sc
+                out_fp8[r0:r1, c0:c1] = (sub / sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        return out_fp8, scales
+
+    def test_detect_and_dequant_native_fp8_block_and_passthrough(self, tmp_path: Path):
+        from frank import dequantize_native_fp8_block, detect_native_quantization
+
+        # 1. Non-divisible arbitrary block_size (64, 128) exactness check
+        torch.manual_seed(17)
+        w_arb = torch.randn(130, 192, dtype=torch.float32) * 0.5
+        w_fp8_arb, sc_arb = self._quantize_to_block_fp8(w_arb, blk=(64, 128))
+        w_deq = dequantize_native_fp8_block(w_fp8_arb, sc_arb, block_size=(64, 128))
+        assert w_deq.shape == (130, 192)
+        assert (w_deq - w_arb).abs().max().item() < 0.08
+
+        # 2. Build a native Block-FP8 Qwen2 model (with float8_e4m3fn weights + weight_scale_inv)
+        model = _make_tiny_qwen2(seed=44, tie_word_embeddings=True, inject_k_bias=True)
+        model.config.quantization_config = {
+            "quant_method": "fp8",
+            "fmt": "e4m3",
+            "weight_block_size": [32, 32],
+        }
+        orig_attn_deq = {}
+        for mod_name, mod in list(model.named_modules()):
+            if isinstance(mod, nn.Linear) and mod_name != "lm_head":
+                wf8, sc_inv = self._quantize_to_block_fp8(mod.weight.data, blk=(32, 32))
+                if mod_name.endswith(("q_proj", "k_proj", "v_proj", "o_proj")):
+                    orig_attn_deq[mod_name] = dequantize_native_fp8_block(wf8, sc_inv, block_size=(32, 32))
+                mod.weight = nn.Parameter(wf8, requires_grad=False)
+                mod.register_buffer("weight_scale_inv", sc_inv)
+
+        info = detect_native_quantization(model)
+        assert info.kind == "native_fp8_block"
+        assert info.is_native_fp8 is True
+        assert info.is_native_fp4_qat is False
+        assert info.weight_block_size == (32, 32)
+        assert len(info.native_fp8_weights) == 14  # 2 layers x 7 linears
+
+        # 3. Quantize native FP8 model with `near-lossless` (online for speed):
+        #    Attention q/k/v/o MUST pass through bit-exact (0.0 diff, ZERO double-quant!)
+        #    while MLP is cleanly dequantized on-the-fly and compressed to Frank!
+        out_dir = tmp_path / "native_fp8_to_frank"
+        rep = quantize_hf_model(
+            model,
+            out_dir,
+            preset="near-lossless",
+            calib_mode="online",
+            device="cpu",
+            dtype=torch.float32,
+            verbose=False,
+        )
+        assert rep.skipped is False
+        assert rep.native_quantization["kind"] == "native_fp8_block"
+
+        header, _, _ = read_frk1_header(out_dir / "model.frk1", verify_sha256=True)
+        by_name = {t["name"]: t for t in header["tensors"]}
+        assert by_name["model.layers.0.self_attn.q_proj.weight"]["extra_meta"]["storage"] == "fp8_block"
+        assert by_name["model.layers.0.self_attn.q_proj.weight"]["extra_meta"]["passthrough"] is True
+        assert by_name["model.layers.1.mlp.gate_proj.weight"]["mode"] == int(FrankMode.MODE_N_NVFP4)
+        # Ensure stray weight_scale_inv tensors were NOT duplicated as raw records
+        assert not any(k.endswith("weight_scale_inv") for k in by_name)
+
+        # Load back & verify 0.0 exact diff on pass-through FP8 attention weights + live generate()
+        loaded = load_frank_model(out_dir, device="cpu", dtype=torch.float32, verify_sha256=True)
+        q0_mod = loaded.model.layers[0].self_attn.q_proj
+        assert isinstance(q0_mod, FrankLinear)
+        assert q0_mod.fp8_storage == "fp8_block"
+        assert (q0_mod.dequantize_weight(torch.float32) - orig_attn_deq["model.layers.0.self_attn.q_proj"]).abs().max().item() == 0.0
+
+        inp = torch.tensor([[1, 5, 11, 23]], dtype=torch.long)
+        with torch.no_grad():
+            logits = loaded(inp).logits
+        assert torch.isfinite(logits).all()
+        gen = loaded.generate(inp, max_new_tokens=3, do_sample=False)
+        assert gen.shape == (1, 7)
+
+    def test_native_fp4_qat_skip_guard_and_force_requant(self, tmp_path: Path):
+        from frank import detect_native_quantization
+
+        # 1. Detect native NVFP4+MXFP8 QAT from config dict (e.g. Inkling-2-Mini)
+        cfg_dict = {
+            "quantization_config": {
+                "quant_method": "modelopt",
+                "quant_algo": "NVFP4",
+                "kv_cache_quant_algo": "FP8",
+            }
+        }
+        info = detect_native_quantization(cfg_dict)
+        assert info.kind == "native_fp4_qat"
+        assert info.is_native_fp4_qat is True
+        assert info.is_native_qat_checkpoint is True
+
+        # 2. Live model annotated as native FP4-QAT: skip guard warns & skips without --force-requant
+        model = _make_tiny_qwen2(seed=88)
+        model.config.quantization_config = {"quant_method": "nvfp4", "is_qat": True}
+
+        out_skip = tmp_path / "fp4_qat_skip"
+        with pytest.warns(UserWarning, match="already native FP4-QAT"):
+            rep_skip = quantize_hf_model(
+                model,
+                out_skip,
+                preset="balanced",
+                device="cpu",
+                dtype=torch.float32,
+                verbose=False,
+            )
+        assert rep_skip.skipped is True
+        assert not (out_skip / "model.frk1").exists()
+        saved_manifest = json.loads((out_skip / "frank_manifest.json").read_text(encoding="utf-8"))
+        assert saved_manifest["skipped"] is True
+        assert saved_manifest["is_native_qat_checkpoint"] is True
+
+        # 3. With force_requant=True: auto-enables is_native_qat_checkpoint=True (unlocking W4A4!)
+        out_force = tmp_path / "fp4_qat_force"
+        rep_force = quantize_hf_model(
+            model,
+            out_force,
+            mode="nvfp4",
+            act_quant="nvfp4",  # would fail Law 6 without auto-detected is_native_qat_checkpoint=True!
+            force_requant=True,
+            device="cpu",
+            dtype=torch.float32,
+            verbose=False,
+        )
+        assert rep_force.skipped is False
+        assert (out_force / "model.frk1").is_file()
+        assert rep_force.manifest["native_qat"] is True
+        assert rep_force.manifest["laws"]["verify_path"]["is_native_qat_checkpoint"] is True
+
+
+class TestCUDAGraphDecodeAndFastKernels:
+    def test_load_time_finite_validation_and_optional_forward_validation(self):
+        from frank import quantize_nvfp4
+
+        w = torch.randn(32, 64, dtype=torch.float32) * 0.2
+        qt = quantize_nvfp4(w)
+        bad_bias = torch.zeros(32, dtype=torch.float32)
+        bad_bias[0] = float("nan")
+        with pytest.raises(ValueError):
+            FrankLinear(qt, bias=bad_bias)
+
+        mod = FrankLinear(qt)
+        with pytest.raises(ValueError):
+            mod.set_bias(bad_bias)
+
+        x_bad = torch.zeros(2, 64, dtype=torch.float32)
+        x_bad[0, 0] = float("inf")
+        with pytest.raises(ValueError):
+            mod(x_bad, validate_inputs=True)
+
+    def test_vllm_frank_linear_torch_compile_fullgraph_and_absorbed_rv_loader(self, tmp_path: Path):
+        """Verify `frank::linear` compiles cleanly with `torch.compile(fullgraph=True)` across M<=16 and M>16."""
+        from types import SimpleNamespace
+        from frank.vllm_quant import FrankModelLoader
+
+        torch.manual_seed(4040)
+        qcfg = FrankQuantizationConfig(mode=FrankMode.MODE_N_NVFP4)
+        lmethod = FrankLinearMethod(qcfg, prefix="model.layers.0.self_attn.q_proj")
+        holder = nn.Module()
+        lmethod.create_weights(holder, 64, [32], 64, 32, torch.bfloat16)
+        with torch.no_grad():
+            holder.weight.copy_(torch.randn(32, 64, dtype=torch.bfloat16) * 0.2)
+        lmethod.process_weights_after_loading(holder)
+        bias = torch.randn(32, dtype=torch.bfloat16) * 0.05
+
+        def fn(x_in: torch.Tensor) -> torch.Tensor:
+            return lmethod.apply(holder, x_in, bias=bias)
+
+        compiled_fn = torch.compile(fn, fullgraph=True, dynamic=True)
+        for m in (1, 4, 24):
+            x = torch.randn(m, 64, dtype=torch.bfloat16)
+            y_eager = fn(x)
+            y_comp = compiled_fn(x)
+            assert (y_eager - y_comp).abs().max().item() == 0.0
+
+        # Verify FrankModelLoader propagates absorbed_manifold_rv automatically
+        model = _make_tiny_qwen2(seed=41)
+        out_dir = tmp_path / "frk1_abs_rv"
+        quantize_hf_model(
+            model, out_dir, mode="int4", absorb_manifold_kv=True, device="cpu", dtype=torch.float32, verbose=False
+        )
+        dummy_model = nn.Module()
+        loaded_names = []
+        dummy_model.load_weights = lambda weights: loaded_names.extend(n for n, _ in weights)
+        loader = FrankModelLoader.__new__(FrankModelLoader)
+        loader.load_weights(dummy_model, SimpleNamespace(model=str(out_dir), dtype=torch.bfloat16))
+        assert dummy_model.absorbed_manifold_rv is True
+        assert len(loaded_names) > 0
+
+    def test_vllm_loader_zero_double_quant_and_preset_spine_preservation(self, tmp_path: Path):
+        """Verify FrankModelLoader + FrankQuantizationConfig preserve FRK1 bit-exact (0.0 diff, zero double-quant)
+        including fused qkv_proj/gate_up_proj, near-lossless FP8 attention, lossless-max BF16 attention, and modern spine."""
+        from types import SimpleNamespace
+        from frank.container import load_frk1
+        from frank.vllm_quant import FrankModelLoader
+
+        # 1. Verify FrankQuantizationConfig honors preset, attn_precision, and modern spine protection
+        cfg_lm_bf16 = FrankQuantizationConfig.from_config(
+            {"quantization_config": {"preset": "lossless-max", "mode": "MODE_M_MXFP6_H32", "attn_precision": "bf16"}}
+        )
+        cfg_nl_fp8 = FrankQuantizationConfig.from_config(
+            {"quantization_config": {"preset": "near-lossless", "mode": "MODE_N_NVFP4", "attn_precision": "fp8"}}
+        )
+        lin = nn.Linear(64, 64, bias=False)
+        # lossless-max with attn_precision="bf16" -> unquantized BF16 attention
+        assert not isinstance(cfg_lm_bf16.get_quant_method(lin, "model.layers.0.self_attn.qkv_proj"), FrankLinearMethod)
+        assert not isinstance(cfg_lm_bf16.get_quant_method(lin, "model.layers.0.self_attn.o_proj"), FrankLinearMethod)
+        # near-lossless with attn_precision="fp8" -> FP8_BLK128 (fp8_row) attention
+        qm_qkv = cfg_nl_fp8.get_quant_method(lin, "model.layers.0.self_attn.qkv_proj")
+        assert isinstance(qm_qkv, FrankLinearMethod) and qm_qkv.layer_mode == FrankMode.FP8_BLK128
+        # Modern spine protection consistent with #105
+        qm_se = cfg_nl_fp8.get_quant_method(lin, "model.layers.0.block_sparse_moe.shared_expert.gate_proj")
+        assert isinstance(qm_se, FrankLinearMethod) and qm_se.layer_mode == FrankMode.FP8_BLK128
+        for protected_name in (
+            "model.layers.0.hyper_conn",
+            "model.layers.0.mhc_mixer",
+            "model.layers.0.attn_res",
+            "model.layers.0.block_attn_res",
+            "model.layers.0.linear_attn.in_proj_qkvz",
+            "model.layers.0.gdn.ssm_out",
+            "model.layers.0.block_sparse_moe.router",
+        ):
+            assert not isinstance(cfg_nl_fp8.get_quant_method(lin, protected_name), FrankLinearMethod)
+        # Layer-0 MoE gate/up elevated to MXFP6
+        qm_l0_moe = cfg_nl_fp8.get_quant_method(lin, "model.layers.0.block_sparse_moe.experts.3.gate_proj")
+        assert isinstance(qm_l0_moe, FrankLinearMethod) and qm_l0_moe.layer_mode == FrankMode.MODE_M_MXFP6_H32
+
+        # 2. End-to-end ZERO-double-quant test with fused vLLM `qkv_proj` + `gate_up_proj` + `o_proj` + `down_proj`
+        model = _make_tiny_qwen2(seed=77)
+        out_nl = tmp_path / "qwen2_nl_fp8"
+        quantize_hf_model(
+            model, out_nl, preset="near-lossless", attn_precision="fp8", calib_mode="online", device="cpu", dtype=torch.float32, verbose=False
+        )
+        cfg_saved = json.loads((out_nl / "config.json").read_text(encoding="utf-8"))
+        qcfg_saved = cfg_saved["quantization_config"]
+        assert qcfg_saved["preset"] == "near-lossless"
+        assert qcfg_saved["attn_precision"] == "fp8"
+        assert qcfg_saved["cold_moe_mode"] == "mxfp4"
+
+        vllm_qcfg = FrankQuantizationConfig.from_config(cfg_saved)
+        frk1_tensors, _, _ = load_frk1(out_nl / "model.frk1")
+
+        # Build a minimal vLLM-style fused-layer model matching Qwen2 layer 1 (qkv_proj=64+32+32=128, gate_up_proj=128+128=256)
+        class _FakeVLLMLayer(nn.Module):
+            def __init__(self, prefix: str, in_f: int, out_f: int, qcfg: FrankQuantizationConfig):
+                super().__init__()
+                self.quant_method = qcfg.get_quant_method(nn.Linear(in_f, out_f, bias=False), prefix)
+                if isinstance(self.quant_method, FrankLinearMethod):
+                    self.quant_method.create_weights(self, in_f, [out_f], in_f, out_f, torch.bfloat16)
+                else:
+                    self.weight = nn.Parameter(torch.empty(out_f, in_f, dtype=torch.bfloat16), requires_grad=False)
+
+        vllm_shell = nn.Module()
+        vllm_shell.model = nn.Module()
+        vllm_shell.model.layers = nn.ModuleList([nn.Module(), nn.Module()])
+        l1 = vllm_shell.model.layers[1]
+        l1.self_attn = nn.Module()
+        l1.self_attn.qkv_proj = _FakeVLLMLayer("model.layers.1.self_attn.qkv_proj", 64, 128, vllm_qcfg)
+        l1.self_attn.o_proj = _FakeVLLMLayer("model.layers.1.self_attn.o_proj", 64, 64, vllm_qcfg)
+        l1.mlp = nn.Module()
+        l1.mlp.gate_up_proj = _FakeVLLMLayer("model.layers.1.mlp.gate_up_proj", 64, 256, vllm_qcfg)
+        l1.mlp.down_proj = _FakeVLLMLayer("model.layers.1.mlp.down_proj", 128, 64, vllm_qcfg)
+
+        remaining_seen = []
+        vllm_shell.load_weights = lambda weights: remaining_seen.extend(n for n, _ in weights)
+
+        loader = FrankModelLoader.__new__(FrankModelLoader)
+        loader.load_weights(vllm_shell, SimpleNamespace(model=str(out_nl), dtype=torch.bfloat16))
+        for mod in (l1.self_attn.qkv_proj, l1.self_attn.o_proj, l1.mlp.gate_up_proj, l1.mlp.down_proj):
+            mod.quant_method.process_weights_after_loading(mod)
+
+        # Verify ZERO double-quant: exact bit-identical packed bytes & scales vs model.frk1!
+        assert l1.self_attn.qkv_proj._frank_preloaded_frk1 is True
+        assert l1.self_attn.qkv_proj._frank_mode == FrankMode.FP8_BLK128
+        expected_qkv_p = torch.cat(
+            [
+                {b.name: b.tensor for b in frk1_tensors[f"model.layers.1.self_attn.{p}_proj.weight"].blobs}["w_fp8"]
+                for p in ("q", "k", "v")
+            ],
+            dim=0,
+        )
+        assert torch.equal(l1.self_attn.qkv_proj.frank_w_packed, expected_qkv_p)
+
+        assert l1.mlp.gate_up_proj._frank_preloaded_frk1 is True
+        assert l1.mlp.gate_up_proj._frank_mode == FrankMode.MODE_N_NVFP4
+        expected_gu_p = torch.cat(
+            [
+                frk1_tensors["model.layers.1.mlp.gate_proj.weight"].w_packed,
+                frk1_tensors["model.layers.1.mlp.up_proj.weight"].w_packed,
+            ],
+            dim=0,
+        )
+        assert torch.equal(l1.mlp.gate_up_proj.frank_w_packed, expected_gu_p)
+        # Forward parity: fused vLLM FP8 qkv_proj & NVFP4 gate_up_proj execute cleanly with 0.0 diff vs FRK1!
+        x = torch.randn(4, 64, dtype=torch.bfloat16)
+        y_qkv = l1.self_attn.qkv_proj.quant_method.apply(l1.self_attn.qkv_proj, x)
+        y_qkv_ref = torch.cat(
+            [FrankLinear(frk1_tensors[f"model.layers.1.self_attn.{p}_proj.weight"])(x) for p in ("q", "k", "v")],
+            dim=-1,
+        )
+        assert (y_qkv.float() - y_qkv_ref.float()).abs().max().item() < 1e-4
+        y_gu = l1.mlp.gate_up_proj.quant_method.apply(l1.mlp.gate_up_proj, x)
+        y_gu_ref = torch.cat(
+            [FrankLinear(frk1_tensors[f"model.layers.1.mlp.{p}_proj.weight"])(x) for p in ("gate", "up")],
+            dim=-1,
+        )
+        assert (y_gu - y_gu_ref).abs().max().item() == 0.0
+
+        # 3. Verify lossless-max with attn_precision="bf16" preserves attention as unquantized BF16!
+        out_lm = tmp_path / "qwen2_lm_bf16"
+        quantize_hf_model(
+            model, out_lm, preset="lossless-max", attn_precision="bf16", calib_mode="online", device="cpu", dtype=torch.bfloat16, verbose=False
+        )
+        cfg_lm = json.loads((out_lm / "config.json").read_text(encoding="utf-8"))
+        assert cfg_lm["quantization_config"]["preset"] == "lossless-max"
+        assert cfg_lm["quantization_config"]["attn_precision"] == "bf16"
+        vllm_qcfg_lm = FrankQuantizationConfig.from_config(cfg_lm)
+        assert not isinstance(vllm_qcfg_lm.get_quant_method(lin, "model.layers.0.self_attn.qkv_proj"), FrankLinearMethod)
+        assert vllm_qcfg_lm.get_quant_method(lin, "model.layers.0.mlp.gate_up_proj").layer_mode == FrankMode.MODE_M_MXFP6_H32
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_cuda_graph_capture_replay_frank_linear_zipf_and_vllm_method(self):
+        from frank import (
+            FrankZipfEmbedding,
+            quantize_int4_uint4b8,
+            quantize_mode_c,
+            quantize_mxfp4,
+            quantize_mxfp6,
+            quantize_nvfp4,
+            quantize_zipf_mckp_vocab,
+        )
+        from frank.container import make_fp8_block_frk1_record, make_fp8_row_frk1_record
+        from frank.zipf_mckp import _quantize_signed_e4m3_rows
+
+        device = torch.device("cuda")
+        torch.manual_seed(2026)
+
+        # 1. All FrankLinear modes: zero host syncs + exact CUDA-graph replay + Law 6 M=1..16 == 0.0
+        n, k = 128, 128
+        w = torch.randn(n, k, device=device, dtype=torch.float32) * 0.2
+        bias = torch.randn(n, device=device, dtype=torch.bfloat16) * 0.05
+        fp8_p, fp8_s = _quantize_signed_e4m3_rows(w.cpu())
+        fp8_row_rec = make_fp8_row_frk1_record("fp8_row", fp8_p, fp8_s)
+        wf8_b = (w.cpu() / (w.cpu().abs().max().clamp(min=1e-6) / 448.0)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        sc_b = torch.full((2, 2), float(w.cpu().abs().max().item() / 448.0), dtype=torch.float32)
+        fp8_blk_rec = make_fp8_block_frk1_record("fp8_blk", wf8_b, sc_b, block_size=(64, 64))
+
+        linears = [
+            FrankLinear(quantize_nvfp4(w), bias=bias).to(device),
+            FrankLinear(quantize_int4_uint4b8(w, group_size=128), bias=bias).to(device),
+            FrankLinear(quantize_mxfp4(w, rot_seed=19), bias=bias).to(device),
+            FrankLinear(quantize_mxfp6(w, rot_seed=19), bias=bias).to(device),
+            FrankLinear(fp8_row_rec, bias=bias).to(device),
+            FrankLinear(fp8_blk_rec, bias=bias).to(device),
+            FrankLinear(quantize_mode_c(w, n16=48), bias=bias).to(device),
+            FrankLinear(quantize_mode_c(w, n16=44), bias=bias).to(device),
+        ]
+
+        # 2. ZipfMCKPLMHead (3-tier: FP8 + NVFP4 + Mode-C n48) + tied FrankZipfEmbedding
+        v = 256
+        wv = torch.randn(v, k, dtype=torch.float32) * 0.15
+        bv = torch.randn(v, dtype=torch.bfloat16) * 0.05
+        qv = quantize_zipf_mckp_vocab(wv, tier0_size=32, tier1_size=64, tier0_dtype="fp8", tier1_mode="nvfp4", tier2_n16=48)
+        lm_head = ZipfMCKPLMHead(qv, bias=bv).to(device)
+        tied_emb = FrankZipfEmbedding(lm_head, dtype=torch.bfloat16)
+
+        # 3. vLLM FrankLinearMethod across NVFP4, INT4, MXFP4, MXFP6
+        vllm_pairs = []
+        for mode in (
+            FrankMode.MODE_N_NVFP4,
+            FrankMode.MODE_N_INT4_G128,
+            FrankMode.MODE_M_MXFP4_H32,
+            FrankMode.MODE_M_MXFP6_H32,
+        ):
+            qcfg = FrankQuantizationConfig(mode=mode, rot_seed=23)
+            lmethod = FrankLinearMethod(qcfg, prefix=f"test.{mode.name}")
+            holder = nn.Module()
+            lmethod.create_weights(holder, k, [n], k, n, torch.bfloat16)
+            with torch.no_grad():
+                holder.weight.copy_(w.to(torch.bfloat16))
+            holder.to(device)
+            lmethod.process_weights_after_loading(holder)
+            vllm_pairs.append((lmethod, holder))
+
+        static_x = torch.randn(4, k, device=device, dtype=torch.bfloat16)
+        static_ids = torch.tensor([[0, 17, 100, 255]], device=device, dtype=torch.long)
+
+        def _run_all(x_in: torch.Tensor, ids_in: torch.Tensor):
+            outs = [mod(x_in) for mod in linears]
+            outs.append(lm_head(x_in))
+            outs.append(tied_emb(ids_in))
+            for lmethod, holder in vllm_pairs:
+                outs.append(lmethod.apply(holder, x_in, bias=bias))
+            return outs
+
+        # Warmup on side stream (compiles all Triton kernels)
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s), torch.no_grad():
+            for _ in range(2):
+                _ = _run_all(static_x, static_ids)
+        torch.cuda.current_stream().wait_stream(s)
+
+        # Pre-stage mutated inputs on GPU BEFORE enabling strict zero-sync enforcement
+        new_x = torch.randn(4, k, device=device, dtype=torch.bfloat16)
+        new_ids = torch.tensor([[5, 42, 180, 250]], device=device, dtype=torch.long)
+
+        # Enforce ZERO host syncs during capture AND replay via PyTorch sync debug mode!
+        prev_sync_mode = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g), torch.no_grad():
+                static_outs = _run_all(static_x, static_ids)
+
+            # Mutate inputs in-place and replay graph (strictly zero host syncs!)
+            static_x.copy_(new_x)
+            static_ids.copy_(new_ids)
+            g.replay()
+
+            with torch.no_grad():
+                eager_outs = _run_all(new_x, new_ids)
+        finally:
+            torch.cuda.set_sync_debug_mode(prev_sync_mode)
+
+        torch.cuda.synchronize(device)
+        assert len(static_outs) == len(eager_outs)
+        for idx, (o_cg, o_eg) in enumerate(zip(static_outs, eager_outs)):
+            diff = (o_cg - o_eg).abs().max().item()
+            assert diff == 0.0, f"CUDA-graph replay mismatch on module #{idx}: {diff}"
+
+        # Law 6 bit-exact M=1 vs M=4 check for vLLM FrankLinearMethod
+        with torch.no_grad():
+            for lmethod, holder in vllm_pairs:
+                y1 = lmethod.apply(holder, new_x[0:1], bias=bias)
+                y4 = lmethod.apply(holder, new_x, bias=bias)
+                assert (y1[0] - y4[0]).abs().max().item() == 0.0
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_cuda_graph_decode_runner_exact_parity_and_bench_presets_cuda(self, tmp_path: Path):
+        from transformers import Qwen3Config, Qwen3ForCausalLM, StaticCache
+        from frank import CUDAGraphDecodeRunner, enable_cuda_graph_decode
+
+        device = torch.device("cuda")
+        torch.manual_seed(3030)
+        cfg = Qwen3Config(
+            vocab_size=256,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+            max_position_embeddings=128,
+            tie_word_embeddings=True,
+        )
+        base = Qwen3ForCausalLM(cfg).to(torch.bfloat16).eval()
+
+        # Verify CUDAGraphDecodeRunner bit-exact replay parity on real FRK1 model (3-tier Zipf + tied embed)
+        out_dir = tmp_path / "qwen3_cg_int4"
+        quantize_hf_model(
+            base, out_dir, mode="int4", calib_mode="online", device="cuda", dtype=torch.bfloat16, verbose=False
+        )
+        q_model = load_frank_model(out_dir, device="cuda", dtype=torch.bfloat16, verify_sha256=True)
+
+        runner = enable_cuda_graph_decode(q_model, max_cache_len=64, dtype=torch.bfloat16)
+        assert isinstance(q_model.cuda_graph_runner, CUDAGraphDecodeRunner)
+        assert runner.is_captured is True
+
+        prompt = torch.tensor([[1, 7, 19, 42]], device=device, dtype=torch.long)
+        prefill_logits = runner.prefill(prompt)
+        tok0 = prefill_logits[:, -1, :].argmax(dim=-1, keepdim=True)
+
+        # Eager reference using StaticCache on the exact same quantized model
+        sc_ref = StaticCache(config=q_model.config, max_cache_len=64)
+        with torch.no_grad():
+            o_ref0 = q_model(input_ids=prompt, cache=sc_ref, use_cache=True).logits
+            assert (prefill_logits - o_ref0).abs().max().item() == 0.0
+
+            cur_tok = tok0.clone()
+            for step_idx in range(4):
+                pos = 4 + step_idx
+                pid = torch.tensor([[pos]], device=device, dtype=torch.long)
+                mask = torch.full((1, 1, 1, 64), float("-inf"), device=device, dtype=torch.bfloat16)
+                mask[..., : pos + 1] = 0.0
+                ref_l = q_model(
+                    input_ids=cur_tok, position_ids=pid, attention_mask=mask, cache=sc_ref, use_cache=True
+                ).logits
+                cg_l = runner.step(cur_tok)
+                assert (cg_l - ref_l).abs().max().item() == 0.0
+                cur_tok = cg_l[:, -1, :].argmax(dim=-1, keepdim=True)
+
+        # Verify runner.close() deterministically resets CUDA graph & detaches from model
+        runner.close()
+        assert runner.is_captured is False
+        assert runner._graph is None
+        assert runner.cache is None
+        assert getattr(q_model, "cuda_graph_runner", None) is None
+
+        # Verify bench_real_model CUDA-graph timing on lossless-max & near-lossless arms!
+        rep = benchmark_real_model(
+            base,
+            methods=("frank_lossless_max", "frank_near_lossless", "rtn_nvfp4", "fp8"),
+            calib_mode="online",
+            num_turns=4,
+            tokens_per_turn=6,
+            decode_steps=6,
+            device="cuda",
+            dtype=torch.bfloat16,
+            work_dir=tmp_path / "bench_cg",
+            measure_cuda_graph=True,
+        )
+        by_m = {r["method"]: r for r in rep["results"]}
+        assert set(by_m.keys()) == {"bf16_ref", "frank_lossless_max", "frank_near_lossless", "rtn_nvfp4", "fp8"}
+        for mname, r in by_m.items():
+            assert r["decode_tok_s"] > 0.0
+            assert r["decode_cuda_graph_tok_s"] is not None and r["decode_cuda_graph_tok_s"] > 0.0
+
+    def test_streaming_multishard_bit_exact_parity_and_o1_layer_residency(self, tmp_path: Path):
+        """Verify multi-shard safetensors streaming matches non-streaming bit-for-bit (0.0 diff),
+        keeps peak tensor residency O(1 layer), and supports Path-B block-to-block calibration."""
+        from transformers import Qwen2Config, Qwen2ForCausalLM, Qwen3Config, Qwen3ForCausalLM
+        from frank.container import load_frk1
+        from frank.hf_quantize import quantize_hf_model_streaming
+        from frank.zipf_mckp import ZipfMCKPVocab
+
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+
+        # 1. Build a 4-layer Qwen2 model and save across >= 3 safetensors shards
+        torch.manual_seed(4242)
+        cfg2 = Qwen2Config(
+            vocab_size=256,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=128,
+            tie_word_embeddings=True,
+        )
+        m2 = Qwen2ForCausalLM(cfg2).to(torch.bfloat16).eval()
+        with torch.no_grad():
+            for li, lyr in enumerate(m2.model.layers):
+                lyr.self_attn.k_proj.bias.fill_(0.0)
+                lyr.self_attn.k_proj.bias[0] = 15.0 + float(li)
+
+        src_q2 = tmp_path / "qwen2_multishard"
+        m2.save_pretrained(str(src_q2), safe_serialization=True, max_shard_size="120KB")
+        assert (src_q2 / "model.safetensors.index.json").is_file()
+        shard_files = sorted(src_q2.glob("model-*.safetensors"))
+        assert len(shard_files) >= 3, f"Expected >=3 shards, got {len(shard_files)}"
+
+        # 2. Quantize both non-streaming and streaming (near-lossless online + absorb_manifold_kv)
+        out_nonstream = tmp_path / "q2_nonstream"
+        out_stream = tmp_path / "q2_stream"
+        peak_info: dict = {}
+
+        rep_ns = quantize_hf_model(
+            src_q2,
+            out_nonstream,
+            preset="near-lossless",
+            calib_mode="online",
+            absorb_manifold_kv=True,
+            device=dev,
+            dtype=torch.bfloat16,
+            streaming=False,
+            verbose=False,
+        )
+        rep_st = quantize_hf_model_streaming(
+            src_q2,
+            out_stream,
+            preset="near-lossless",
+            calib_mode="online",
+            absorb_manifold_kv=True,
+            device=dev,
+            dtype=torch.bfloat16,
+            verbose=False,
+            _peak_tracker=peak_info,
+        )
+
+        # Verify O(1 layer) peak tensor residency (strictly < 50% of full 4-layer model weights!)
+        assert peak_info["num_shards"] == len(shard_files)
+        assert peak_info["peak_loaded_weight_bytes"] > 0
+        assert peak_info["peak_loaded_weight_bytes"] < 0.50 * peak_info["total_checkpoint_param_bytes"], (
+            f"Peak residency exceeded O(1 layer): {peak_info}"
+        )
+        assert rep_st.manifest["streaming_telemetry"]["streaming"] is True
+        assert rep_st.bf16_baseline_bytes == rep_ns.bf16_baseline_bytes
+
+        # 3. Verify BIT-EXACT (0.0 diff) parity across every tensor in model.frk1!
+        t_ns, meta_ns, _ = load_frk1(out_nonstream / "model.frk1", reconstruct_typed=True)
+        t_st, meta_st, _ = load_frk1(out_stream / "model.frk1", reconstruct_typed=True)
+        assert set(t_ns.keys()) == set(t_st.keys()), f"Key mismatch: {set(t_ns.keys()) ^ set(t_st.keys())}"
+
+        for k in sorted(t_ns.keys()):
+            a, b = t_ns[k], t_st[k]
+            assert type(a) is type(b), f"Type mismatch on {k}: {type(a)} vs {type(b)}"
+            if isinstance(a, ZipfMCKPVocab):
+                assert torch.equal(a.tier0_weight, b.tier0_weight), f"{k} tier0_weight diff"
+                assert torch.equal(a.allocation.perm, b.allocation.perm), f"{k} perm diff"
+                if a.tier0_scales is not None:
+                    assert torch.equal(a.tier0_scales, b.tier0_scales), f"{k} tier0_scales diff"
+                if a.tier1_weight is not None:
+                    assert torch.equal(a.tier1_weight.w_packed, b.tier1_weight.w_packed), f"{k} tier1 w_packed diff"
+                    assert torch.equal(a.tier1_weight.w_scales, b.tier1_weight.w_scales), f"{k} tier1 w_scales diff"
+                    assert float(getattr(a.tier1_weight, "s_global", 1.0)) == float(getattr(b.tier1_weight, "s_global", 1.0))
+            elif hasattr(a, "w_packed"):
+                assert torch.equal(a.w_packed, b.w_packed), f"{k} w_packed diff"
+                assert torch.equal(a.w_scales, b.w_scales), f"{k} w_scales diff"
+                assert float(getattr(a, "s_global", 1.0)) == float(getattr(b, "s_global", 1.0)), f"{k} s_global diff"
+            elif hasattr(a, "blobs"):
+                assert len(a.blobs) == len(b.blobs)
+                for ba, bb in zip(a.blobs, b.blobs):
+                    assert ba.name == bb.name
+                    assert torch.equal(ba.tensor, bb.tensor), f"{k}.{ba.name} diff"
+
+        # Verify loaded model logits are 0.0 bit-identical!
+        lm_ns = load_frank_model(out_nonstream, device="cpu", dtype=torch.float32, verify_sha256=True)
+        lm_st = load_frank_model(out_stream, device="cpu", dtype=torch.float32, verify_sha256=True)
+        test_ids = torch.tensor([[1, 9, 17, 42, 77, 105]], dtype=torch.long)
+        with torch.no_grad():
+            logits_ns = lm_ns(input_ids=test_ids).logits
+            logits_st = lm_st(input_ids=test_ids).logits
+        assert (logits_ns - logits_st).abs().max().item() == 0.0
+
+        # 4. Verify Path-B streaming block-to-block calibration on multi-shard Qwen3 + CLI `--streaming`
+        torch.manual_seed(4343)
+        cfg3 = Qwen3Config(
+            vocab_size=256,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=3,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            max_position_embeddings=128,
+            tie_word_embeddings=True,
+        )
+        m3 = Qwen3ForCausalLM(cfg3).to(torch.bfloat16).eval()
+        src_q3 = tmp_path / "qwen3_multishard"
+        m3.save_pretrained(str(src_q3), safe_serialization=True, max_shard_size="90KB")
+        assert (src_q3 / "model.safetensors.index.json").is_file()
+
+        out_q3_full = tmp_path / "q3_stream_full"
+        peak_q3: dict = {}
+        calib_ids = torch.randint(0, 256, (3, 24), dtype=torch.long)
+        rep_q3 = quantize_hf_model_streaming(
+            src_q3,
+            out_q3_full,
+            preset="near-lossless",
+            calib_mode="full",
+            calib_input_ids=calib_ids,
+            polish_steps=8,
+            absorb_manifold_kv=True,
+            device=dev,
+            dtype=torch.bfloat16,
+            verbose=False,
+            _peak_tracker=peak_q3,
+        )
+        assert rep_q3.polish_result is not None
+        assert peak_q3["peak_loaded_weight_bytes"] < 0.60 * peak_q3["total_checkpoint_param_bytes"]
+        q3_loaded = load_frank_model(out_q3_full, device="cpu", dtype=torch.float32, verify_sha256=True)
+        with torch.no_grad():
+            q3_logits = q3_loaded(input_ids=test_ids).logits
+        assert torch.isfinite(q3_logits).all()
+
+        # 5. CLI `--streaming --max-ram-gib` wiring check
+        out_cli = tmp_path / "q2_cli_stream"
+        rc = frank_cli_main(
+            [
+                "quantize",
+                str(src_q2),
+                "--out",
+                str(out_cli),
+                "--mode-n",
+                "int4",
+                "--calib-mode",
+                "online",
+                "--streaming",
+                "--max-ram-gib",
+                "1.0",
+                "--device",
+                dev,
+            ]
+        )
+        assert rc == 0
+        m_cli = json.loads((out_cli / "frank_manifest.json").read_text(encoding="utf-8"))
+        assert m_cli["streaming_telemetry"]["streaming"] is True
+        assert inspect_frank_dir(out_cli)["sha256_verified"] is True
+
+
+
+
+

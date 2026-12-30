@@ -1,0 +1,1560 @@
+"""Frank FRK1 Binary Container Format.
+
+Implements the bit-exact FRK1 wire format:
+  - 88-byte fixed preamble:
+      magic (8B: b"FRK1\\x00\\x01\\x00\\x00")
+      header_json_len (u64)
+      manifest_sha256 (32B)
+      payload_sha256 (32B)
+      total_file_bytes (u64)
+  - Canonical UTF-8 JSON header (sorted keys, compact separators) describing every
+    tensor, its FrankMode, fusion_group, rot_seed, s_global, logical_shape, nested
+    group geometry (G=16 inside G=32), alignment, and exact byte offsets/lengths.
+  - Aligned binary payload region:
+      * 128-byte alignment for standard tensors (TMA / Level-Zero block I/O).
+      * 4096-byte (4 KiB) alignment for Mode-C slabs (zero-pad O_DIRECT NVMe).
+  - Enforces Law 1 (Mode-N rot_seed == 0) and Law 4 (identical s_global across
+    fusion_group > 0) on both write and read.
+  - Provides strict counted-byte accounting with zero hidden/uncounted bytes.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+import hashlib
+import json
+import math
+import shutil
+import struct
+import torch
+
+from .laws import (
+    LayerQuantSpec,
+    NonCompositionLawError,
+    FrankMode,
+    assert_nested_group_geometry,
+    validate_law_1_rotation,
+    validate_law_4_fused_global_scales,
+)
+from .mode_c import MODE_C_MAGIC, SLAB_ALIGNMENT_BYTES, ModeCSlabTensor
+from .mode_m import MXTensor
+from .mode_n import INT4Uint4b8Tensor, NVFP4Tensor
+
+FRK1_MAGIC = b"FRK1\x00\x01\x00\x00"
+PREAMBLE_FMT = "<8sQ32s32sQ"
+PREAMBLE_SIZE = struct.calcsize(PREAMBLE_FMT)  # 88 bytes
+DEFAULT_ALIGNMENT = 128
+
+
+class FRK1IntegrityError(ValueError):
+    """Raised when a FRK1 container fails magic, length, alignment, or SHA-256 checks."""
+
+
+_DTYPE_TO_STR: Dict[torch.dtype, str] = {
+    torch.uint8: "uint8",
+    torch.int8: "int8",
+    torch.int16: "int16",
+    torch.int32: "int32",
+    torch.int64: "int64",
+    torch.float16: "float16",
+    torch.bfloat16: "bfloat16",
+    torch.float32: "float32",
+}
+_STR_TO_DTYPE: Dict[str, torch.dtype] = {v: k for k, v in _DTYPE_TO_STR.items()}
+
+
+def _tensor_to_bytes(t: torch.Tensor) -> bytes:
+    """Serialize any contiguous tensor to raw little-endian bytes safely (including bfloat16)."""
+    tc = t.detach().to("cpu").contiguous()
+    if tc.dtype == torch.bfloat16:
+        return tc.view(torch.uint16).numpy().tobytes()
+    return tc.numpy().tobytes()
+
+
+def _bytes_to_tensor(raw: memoryview, dtype_str: str, shape: Sequence[int]) -> torch.Tensor:
+    import numpy as np
+
+    dtype = _STR_TO_DTYPE[dtype_str]
+    if dtype == torch.bfloat16:
+        arr = np.frombuffer(raw, dtype=np.uint16).copy()
+        return torch.from_numpy(arr).view(torch.bfloat16).reshape(tuple(shape))
+    np_dtype_map = {
+        torch.uint8: np.uint8,
+        torch.int8: np.int8,
+        torch.int16: np.int16,
+        torch.int32: np.int32,
+        torch.int64: np.int64,
+        torch.float16: np.float16,
+        torch.float32: np.float32,
+    }
+    arr = np.frombuffer(raw, dtype=np_dtype_map[dtype]).copy()
+    return torch.from_numpy(arr).reshape(tuple(shape))
+
+
+def _align_up(offset: int, alignment: int) -> int:
+    return ((offset + alignment - 1) // alignment) * alignment
+
+
+@dataclass
+class FRK1BlobSpec:
+    """Raw binary blob inside a FRK1 tensor entry."""
+
+    name: str
+    tensor: torch.Tensor
+    kind: str  # "weight" | "scale" | "meta"
+    alignment: int = DEFAULT_ALIGNMENT
+
+
+@dataclass
+class FRK1TensorRecord:
+    """Generic FRK1 tensor descriptor holding mode metadata and binary blobs."""
+
+    name: str
+    mode: FrankMode
+    logical_shape: Tuple[int, ...]
+    blobs: List[FRK1BlobSpec]
+    fusion_group: int = 0
+    rot_seed: int = 0
+    s_global: float = 1.0
+    group_size: int = 16
+    superblock_size: int = 32
+    extra_meta: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class TensorByteBreakdown:
+    name: str
+    mode: str
+    logical_params: int
+    weight_bytes: int
+    scale_bytes: int
+    meta_blob_bytes: int
+    padding_bytes: int
+    effective_bpw: float
+
+
+@dataclass(frozen=True)
+class ByteAccountingReport:
+    """Strict counted-byte breakdown for a FRK1 container (zero uncounted bytes)."""
+
+    preamble_bytes: int
+    header_json_bytes: int
+    header_padding_bytes: int
+    weight_payload_bytes: int
+    scale_bytes: int
+    meta_blob_bytes: int
+    blob_alignment_padding_bytes: int
+    total_counted_bytes: int
+    logical_params: int
+    effective_bpw: float
+    payload_plus_scales_bpw: float
+    per_tensor: Tuple[TensorByteBreakdown, ...]
+
+
+def to_frk1_record(name: str, obj: Any) -> FRK1TensorRecord:
+    """Convert any Frank quantized tensor (or FRK1TensorRecord) into a FRK1TensorRecord."""
+    if isinstance(obj, FRK1TensorRecord):
+        return obj
+    if isinstance(obj, NVFP4Tensor):
+        assert_nested_group_geometry(obj.shape[-1], group_size=16, superblock_size=32)
+        return FRK1TensorRecord(
+            name=name,
+            mode=FrankMode.MODE_N_NVFP4,
+            logical_shape=tuple(obj.shape),
+            blobs=[
+                FRK1BlobSpec("w_packed", obj.w_packed, "weight", DEFAULT_ALIGNMENT),
+                FRK1BlobSpec("w_scales", obj.w_scales, "scale", DEFAULT_ALIGNMENT),
+            ],
+            fusion_group=obj.fusion_group,
+            rot_seed=0,
+            s_global=float(obj.s_global),
+            group_size=16,
+            superblock_size=32,
+        )
+    if isinstance(obj, INT4Uint4b8Tensor):
+        assert_nested_group_geometry(obj.shape[-1], group_size=16, superblock_size=32)
+        return FRK1TensorRecord(
+            name=name,
+            mode=FrankMode.MODE_N_INT4_G128,
+            logical_shape=tuple(obj.shape),
+            blobs=[
+                FRK1BlobSpec("w_packed", obj.w_packed, "weight", DEFAULT_ALIGNMENT),
+                FRK1BlobSpec("w_scales", obj.w_scales, "scale", DEFAULT_ALIGNMENT),
+            ],
+            fusion_group=obj.fusion_group,
+            rot_seed=0,
+            s_global=1.0,
+            group_size=obj.group_size,
+            superblock_size=32,
+        )
+    if isinstance(obj, MXTensor):
+        assert_nested_group_geometry(obj.shape[-1], group_size=16, superblock_size=32)
+        return FRK1TensorRecord(
+            name=name,
+            mode=obj.mode,
+            logical_shape=tuple(obj.shape),
+            blobs=[
+                FRK1BlobSpec("w_packed", obj.w_packed, "weight", DEFAULT_ALIGNMENT),
+                FRK1BlobSpec("w_scales", obj.w_scales, "scale", DEFAULT_ALIGNMENT),
+            ],
+            fusion_group=obj.fusion_group,
+            rot_seed=int(obj.rot_seed),
+            s_global=1.0,
+            group_size=32,
+            superblock_size=32,
+            extra_meta={"bits": int(obj.bits)},
+        )
+    if isinstance(obj, ModeCSlabTensor):
+        assert_nested_group_geometry(obj.shape[-1], group_size=16, superblock_size=32)
+        return FRK1TensorRecord(
+            name=name,
+            mode=FrankMode.MODE_C_SLAB,
+            logical_shape=tuple(obj.shape),
+            blobs=[
+                FRK1BlobSpec("slab_payload", obj.slab_payload, "weight", SLAB_ALIGNMENT_BYTES),
+                FRK1BlobSpec("row_scales", obj.row_scales, "scale", DEFAULT_ALIGNMENT),
+            ],
+            fusion_group=0,
+            rot_seed=0,
+            s_global=1.0,
+            group_size=16,
+            superblock_size=32,
+            extra_meta={
+                "n16": int(obj.n16),
+                "magic": int(obj.magic),
+                "unpadded_expert_bytes": int(obj.unpadded_expert_bytes),
+                "slab_stride_bytes": int(obj.slab_stride_bytes),
+            },
+        )
+    # Handle ZipfMCKPVocab without circular import via duck typing
+    if hasattr(obj, "to_frk1_record"):
+        return obj.to_frk1_record(name)
+    raise TypeError(f"Unsupported tensor type for FRK1 serialization: {type(obj).__name__}")
+
+
+def from_frk1_record(rec: FRK1TensorRecord) -> Any:
+    """Reconstruct typed Frank tensor object from a FRK1TensorRecord."""
+    if rec.extra_meta.get("storage") == "nonlinear_compensator":
+        from .compensator import FrankNonlinearCompensator
+
+        return FrankNonlinearCompensator.from_frk1_record(rec)
+    blob_map = {b.name: b.tensor for b in rec.blobs}
+    if rec.mode == FrankMode.MODE_N_NVFP4:
+        return NVFP4Tensor(
+            w_packed=blob_map["w_packed"],
+            w_scales=blob_map["w_scales"],
+            s_global=float(rec.s_global),
+            shape=(int(rec.logical_shape[0]), int(rec.logical_shape[1])),
+            fusion_group=int(rec.fusion_group),
+            group_size=int(rec.group_size),
+            superblock_size=int(rec.superblock_size),
+        )
+    if rec.mode == FrankMode.MODE_N_INT4_G128:
+        return INT4Uint4b8Tensor(
+            w_packed=blob_map["w_packed"],
+            w_scales=blob_map["w_scales"],
+            shape=(int(rec.logical_shape[0]), int(rec.logical_shape[1])),
+            group_size=int(rec.group_size),
+            fusion_group=int(rec.fusion_group),
+        )
+    if rec.mode in (FrankMode.MODE_M_MXFP4_H32, FrankMode.MODE_M_MXFP6_H32):
+        bits = int(rec.extra_meta.get("bits", 4 if rec.mode == FrankMode.MODE_M_MXFP4_H32 else 6))
+        return MXTensor(
+            w_packed=blob_map["w_packed"],
+            w_scales=blob_map["w_scales"],
+            shape=(int(rec.logical_shape[0]), int(rec.logical_shape[1])),
+            rot_seed=int(rec.rot_seed),
+            bits=bits,
+            group_size=int(rec.group_size),
+            fusion_group=int(rec.fusion_group),
+            mode=rec.mode,
+        )
+    if rec.mode == FrankMode.MODE_C_SLAB:
+        return ModeCSlabTensor(
+            slab_payload=blob_map["slab_payload"],
+            row_scales=blob_map["row_scales"],
+            shape=tuple(int(d) for d in rec.logical_shape),
+            n16=int(rec.extra_meta["n16"]),
+            magic=int(rec.extra_meta.get("magic", MODE_C_MAGIC)),
+            unpadded_expert_bytes=int(rec.extra_meta["unpadded_expert_bytes"]),
+            slab_stride_bytes=int(rec.extra_meta["slab_stride_bytes"]),
+        )
+    if rec.mode == FrankMode.ZIPF_MCKP_VOCAB:
+        from .zipf_mckp import ZipfMCKPAllocation, ZipfMCKPVocab
+
+        v, h = int(rec.logical_shape[0]), int(rec.logical_shape[1])
+        offsets = tuple(int(x) for x in rec.extra_meta["tier_offsets"])
+        o0, o1, o2, o3 = offsets
+        perm = blob_map["perm"].to(torch.int64)
+        inv_perm = blob_map["inv_perm"].to(torch.int64)
+        tiers = torch.full((v,), 2, dtype=torch.int8)
+        tiers[perm[o0:o1]] = 0
+        tiers[perm[o1:o2]] = 1
+        alloc = ZipfMCKPAllocation(
+            tier_assignments=tiers,
+            perm=perm,
+            inv_perm=inv_perm,
+            tier_offsets=offsets,
+            estimated_bytes=sum(b.tensor.numel() * b.tensor.element_size() for b in rec.blobs),
+            bf16_baseline_bytes=v * h * 2,
+        )
+        t1_obj: Optional[Any] = None
+        if o2 > o1:
+            t1_mode = rec.extra_meta.get("tier1_mode", "nvfp4")
+            if t1_mode == "nvfp4":
+                t1_obj = NVFP4Tensor(
+                    w_packed=blob_map["tier1_packed"],
+                    w_scales=blob_map["tier1_scales"],
+                    s_global=float(rec.s_global),
+                    shape=(o2 - o1, h),
+                )
+            else:
+                t1_obj = INT4Uint4b8Tensor(
+                    w_packed=blob_map["tier1_packed"],
+                    w_scales=blob_map["tier1_scales"],
+                    shape=(o2 - o1, h),
+                    group_size=int(rec.extra_meta.get("tier1_group_size", 128)),
+                )
+        t2_obj: Optional[ModeCSlabTensor] = None
+        if o3 > o2:
+            t2_obj = ModeCSlabTensor(
+                slab_payload=blob_map["tier2_slab"],
+                row_scales=blob_map["tier2_scales"],
+                shape=(o3 - o2, h),
+                n16=int(rec.extra_meta.get("tier2_n16", 48)),
+                unpadded_expert_bytes=int(rec.extra_meta.get("tier2_unpadded_bytes", 0)),
+                slab_stride_bytes=int(rec.extra_meta.get("tier2_slab_stride", 0)),
+            )
+        return ZipfMCKPVocab(
+            shape=(v, h),
+            allocation=alloc,
+            tier0_dtype=str(rec.extra_meta.get("tier0_dtype", "fp8")),
+            tier0_weight=blob_map["tier0_weight"],
+            tier0_scales=blob_map.get("tier0_scales"),
+            tier1_weight=t1_obj,
+            tier2_weight=t2_obj,
+        )
+    return rec
+
+
+def _validate_records_laws(records: Sequence[FRK1TensorRecord]) -> None:
+    """Enforce FRK1 container laws (Law 1 & Law 4) and geometry invariants."""
+    layer_specs: List[LayerQuantSpec] = []
+    for rec in records:
+        if not math.isfinite(rec.s_global) or rec.s_global <= 0.0:
+            raise NonCompositionLawError(
+                4,
+                "SHARED_S_GLOBAL_ACROSS_FUSED_GEMMS",
+                f"Tensor {rec.name!r} has invalid s_global={rec.s_global}",
+            )
+        if rec.mode in (
+            FrankMode.MODE_N_NVFP4,
+            FrankMode.MODE_N_INT4_G128,
+            FrankMode.MODE_M_MXFP4_H32,
+            FrankMode.MODE_M_MXFP6_H32,
+            FrankMode.MODE_C_SLAB,
+        ):
+            assert_nested_group_geometry(rec.logical_shape[-1], group_size=16, superblock_size=32)
+
+        rot_kind = "none"
+        rot_blk = 1
+        if rec.mode in (FrankMode.MODE_M_MXFP4_H32, FrankMode.MODE_M_MXFP6_H32) and rec.rot_seed != 0:
+            rot_kind = "block_local_h32"
+            rot_blk = 32
+        spec = LayerQuantSpec(
+            name=rec.name,
+            mode=rec.mode,
+            fusion_group=int(rec.fusion_group),
+            s_global=float(rec.s_global),
+            rotation_kind=rot_kind,
+            rotation_block_size=rot_blk,
+            rot_seed=int(rec.rot_seed),
+            is_cold_moe_expert=(rec.mode == FrankMode.MODE_C_SLAB),
+            max_batch_m=1,
+        )
+        validate_law_1_rotation(spec)
+        layer_specs.append(spec)
+    validate_law_4_fused_global_scales(layer_specs)
+
+
+def serialize_frk1(
+    tensors: Mapping[str, Any],
+    metadata: Optional[Mapping[str, Any]] = None,
+) -> Tuple[bytes, ByteAccountingReport]:
+    """Serialize a mapping of Frank tensors to a bit-exact FRK1 byte buffer + byte report."""
+    records = [to_frk1_record(name, obj) for name, obj in tensors.items()]
+    _validate_records_laws(records)
+
+    # First pass: determine blob layout relative to payload region start
+    # Note: payload region starts at a 4096-aligned offset if any blob needs 4096 alignment,
+    # else 128-aligned, so every file-relative offset is guaranteed aligned!
+    max_align = DEFAULT_ALIGNMENT
+    for rec in records:
+        for b in rec.blobs:
+            if b.alignment > max_align:
+                max_align = b.alignment
+
+    # Build payload bytes & relative descriptors
+    payload_chunks: List[bytes] = []
+    rel_cursor = 0
+    tensor_manifests: List[Dict[str, Any]] = []
+    per_tensor_stats: List[Tuple[str, str, int, int, int, int, int]] = []
+
+    total_w_bytes = 0
+    total_s_bytes = 0
+    total_m_bytes = 0
+    total_blob_pad = 0
+    total_logical_params = 0
+
+    for rec in records:
+        blob_descs = []
+        t_w = 0
+        t_s = 0
+        t_m = 0
+        t_pad = 0
+        for b in rec.blobs:
+            if b.alignment <= 0 or (b.alignment & (b.alignment - 1)) != 0:
+                raise ValueError(f"Blob alignment must be power of 2, got {b.alignment}")
+            raw = _tensor_to_bytes(b.tensor)
+            aligned = _align_up(rel_cursor, b.alignment)
+            pad = aligned - rel_cursor
+            if pad > 0:
+                payload_chunks.append(b"\x00" * pad)
+                rel_cursor = aligned
+                t_pad += pad
+                total_blob_pad += pad
+
+            blob_descs.append({
+                "name": b.name,
+                "kind": b.kind,
+                "dtype": _DTYPE_TO_STR[b.tensor.dtype],
+                "shape": [int(d) for d in b.tensor.shape],
+                "alignment": int(b.alignment),
+                "rel_offset": int(rel_cursor),
+                "nbytes": int(len(raw)),
+            })
+            payload_chunks.append(raw)
+            rel_cursor += len(raw)
+
+            if b.kind == "weight":
+                t_w += len(raw)
+                total_w_bytes += len(raw)
+            elif b.kind == "scale":
+                t_s += len(raw)
+                total_s_bytes += len(raw)
+            else:
+                t_m += len(raw)
+                total_m_bytes += len(raw)
+
+        l_params = 1
+        for d in rec.logical_shape:
+            l_params *= int(d)
+        total_logical_params += l_params
+
+        tensor_manifests.append({
+            "name": rec.name,
+            "mode": int(rec.mode),
+            "mode_name": rec.mode.name,
+            "fusion_group": int(rec.fusion_group),
+            "rot_seed": int(rec.rot_seed),
+            "s_global": float(rec.s_global),
+            "logical_shape": [int(d) for d in rec.logical_shape],
+            "group_size": int(rec.group_size),
+            "superblock_size": int(rec.superblock_size),
+            "extra_meta": rec.extra_meta,
+            "blobs": blob_descs,
+        })
+        per_tensor_stats.append((rec.name, rec.mode.name, l_params, t_w, t_s, t_m, t_pad))
+
+    payload_bytes = b"".join(payload_chunks)
+    payload_sha256 = hashlib.sha256(payload_bytes).digest()
+
+    header_obj = {
+        "format": "FRK1",
+        "version": 1,
+        "payload_alignment": int(max_align),
+        "metadata": dict(metadata) if metadata else {},
+        "tensors": tensor_manifests,
+    }
+    header_json = json.dumps(header_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    manifest_sha256 = hashlib.sha256(header_json).digest()
+
+    unaligned_payload_start = PREAMBLE_SIZE + len(header_json)
+    payload_start = _align_up(unaligned_payload_start, max_align)
+    header_pad_bytes = payload_start - unaligned_payload_start
+
+    total_file_bytes = payload_start + len(payload_bytes)
+    preamble = struct.pack(
+        PREAMBLE_FMT,
+        FRK1_MAGIC,
+        len(header_json),
+        manifest_sha256,
+        payload_sha256,
+        total_file_bytes,
+    )
+
+    out = preamble + header_json + (b"\x00" * header_pad_bytes) + payload_bytes
+    assert len(out) == total_file_bytes
+
+    per_tensor_reports = tuple(
+        TensorByteBreakdown(
+            name=n,
+            mode=m,
+            logical_params=lp,
+            weight_bytes=wb,
+            scale_bytes=sb,
+            meta_blob_bytes=mb,
+            padding_bytes=pb,
+            effective_bpw=8.0 * (wb + sb + mb + pb) / float(lp) if lp > 0 else 0.0,
+        )
+        for (n, m, lp, wb, sb, mb, pb) in per_tensor_stats
+    )
+
+    counted_sum = (
+        PREAMBLE_SIZE
+        + len(header_json)
+        + header_pad_bytes
+        + total_w_bytes
+        + total_s_bytes
+        + total_m_bytes
+        + total_blob_pad
+    )
+    assert counted_sum == total_file_bytes
+
+    report = ByteAccountingReport(
+        preamble_bytes=PREAMBLE_SIZE,
+        header_json_bytes=len(header_json),
+        header_padding_bytes=header_pad_bytes,
+        weight_payload_bytes=total_w_bytes,
+        scale_bytes=total_s_bytes,
+        meta_blob_bytes=total_m_bytes,
+        blob_alignment_padding_bytes=total_blob_pad,
+        total_counted_bytes=counted_sum,
+        logical_params=total_logical_params,
+        effective_bpw=8.0 * counted_sum / float(total_logical_params) if total_logical_params > 0 else 0.0,
+        payload_plus_scales_bpw=(
+            8.0 * (total_w_bytes + total_s_bytes) / float(total_logical_params)
+            if total_logical_params > 0
+            else 0.0
+        ),
+        per_tensor=per_tensor_reports,
+    )
+    return out, report
+
+
+def deserialize_frk1(
+    data: Union[bytes, bytearray, memoryview],
+    reconstruct_typed: bool = True,
+) -> Tuple[Dict[str, Any], Dict[str, Any], ByteAccountingReport]:
+    """Deserialize and verify a FRK1 byte stream (SHA-256, alignments, laws, counted bytes)."""
+    mv = memoryview(data)
+    if len(mv) < PREAMBLE_SIZE:
+        raise FRK1IntegrityError(f"FRK1 buffer too short: {len(mv)} < {PREAMBLE_SIZE} bytes")
+
+    magic, header_len, exp_manifest_sha, exp_payload_sha, exp_total = struct.unpack(
+        PREAMBLE_FMT, mv[:PREAMBLE_SIZE]
+    )
+    if magic != FRK1_MAGIC:
+        raise FRK1IntegrityError(f"Invalid FRK1 magic: {magic!r}")
+    if exp_total != len(mv):
+        raise FRK1IntegrityError(
+            f"FRK1 total_file_bytes mismatch: header claims {exp_total}, actual {len(mv)}"
+        )
+    if PREAMBLE_SIZE + header_len > len(mv):
+        raise FRK1IntegrityError("FRK1 header_json_len exceeds file size")
+
+    header_raw = bytes(mv[PREAMBLE_SIZE : PREAMBLE_SIZE + header_len])
+    if hashlib.sha256(header_raw).digest() != exp_manifest_sha:
+        raise FRK1IntegrityError("FRK1 manifest SHA-256 verification failed (header tampered)")
+
+    try:
+        header_obj = json.loads(header_raw.decode("utf-8"))
+    except Exception as exc:
+        raise FRK1IntegrityError(f"FRK1 header JSON parse error: {exc}") from exc
+
+    if not isinstance(header_obj, dict) or not isinstance(header_obj.get("tensors"), list):
+        raise FRK1IntegrityError("FRK1 header JSON must be an object containing a 'tensors' list")
+
+    raw_payload_align = header_obj.get("payload_alignment", DEFAULT_ALIGNMENT)
+    if (
+        isinstance(raw_payload_align, bool)
+        or not isinstance(raw_payload_align, int)
+        or raw_payload_align <= 0
+        or (raw_payload_align & (raw_payload_align - 1)) != 0
+    ):
+        raise FRK1IntegrityError(
+            f"FRK1 invalid payload_alignment={raw_payload_align!r}; must be a positive power of two"
+        )
+    payload_align = raw_payload_align
+    payload_start = _align_up(PREAMBLE_SIZE + header_len, payload_align)
+    if payload_start > len(mv):
+        raise FRK1IntegrityError("FRK1 payload_start exceeds file size")
+    header_pad_bytes = payload_start - (PREAMBLE_SIZE + header_len)
+
+    payload_mv = mv[payload_start:]
+    if hashlib.sha256(payload_mv).digest() != exp_payload_sha:
+        raise FRK1IntegrityError("FRK1 payload SHA-256 verification failed (payload tampered)")
+
+    _DTYPE_ITEMSIZE: Dict[str, int] = {
+        "uint8": 1,
+        "int8": 1,
+        "int16": 2,
+        "float16": 2,
+        "bfloat16": 2,
+        "int32": 4,
+        "float32": 4,
+        "int64": 8,
+    }
+
+    records: List[FRK1TensorRecord] = []
+    per_tensor_reports: List[TensorByteBreakdown] = []
+    total_w = 0
+    total_s = 0
+    total_m = 0
+    total_pad = 0
+    total_params = 0
+    prev_end = 0
+
+    for tm in header_obj["tensors"]:
+        if not isinstance(tm, dict):
+            raise FRK1IntegrityError("FRK1 tensor manifest entry must be a JSON object")
+        try:
+            mode = FrankMode(int(tm["mode"]))
+            t_name = str(tm["name"])
+            raw_blobs = tm["blobs"]
+            if not isinstance(raw_blobs, list):
+                raise FRK1IntegrityError(f"Tensor {t_name!r} blobs must be a list")
+        except FRK1IntegrityError:
+            raise
+        except Exception as exc:
+            raise FRK1IntegrityError(f"FRK1 malformed tensor manifest entry: {exc}") from exc
+
+        blobs: List[FRK1BlobSpec] = []
+        tw = ts = tmb = tpad = 0
+        for bd in raw_blobs:
+            if not isinstance(bd, dict):
+                raise FRK1IntegrityError(f"Tensor {t_name!r} blob descriptor must be a JSON object")
+            try:
+                b_name = str(bd["name"])
+                rel_off = bd["rel_offset"]
+                nbytes = bd["nbytes"]
+                align = bd["alignment"]
+                dtype_str = bd["dtype"]
+                b_shape = bd["shape"]
+                kind = str(bd["kind"])
+            except KeyError as exc:
+                raise FRK1IntegrityError(f"FRK1 blob descriptor missing key: {exc}") from exc
+
+            if (
+                isinstance(align, bool)
+                or not isinstance(align, int)
+                or align <= 0
+                or (align & (align - 1)) != 0
+            ):
+                raise FRK1IntegrityError(
+                    f"Blob {t_name}.{b_name} invalid alignment={align!r}; must be a positive power of two"
+                )
+            if (
+                isinstance(rel_off, bool)
+                or not isinstance(rel_off, int)
+                or isinstance(nbytes, bool)
+                or not isinstance(nbytes, int)
+                or rel_off < 0
+                or nbytes < 0
+            ):
+                raise FRK1IntegrityError(
+                    f"Blob {t_name}.{b_name} invalid rel_offset={rel_off!r} or nbytes={nbytes!r}"
+                )
+            if not isinstance(dtype_str, str) or dtype_str not in _STR_TO_DTYPE:
+                raise FRK1IntegrityError(f"Blob {t_name}.{b_name} unknown dtype={dtype_str!r}")
+            if not isinstance(b_shape, list) or any(
+                isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in b_shape
+            ):
+                raise FRK1IntegrityError(f"Blob {t_name}.{b_name} invalid shape={b_shape!r}")
+
+            expected_elems = 1
+            for d in b_shape:
+                expected_elems *= d
+            expected_nbytes = expected_elems * _DTYPE_ITEMSIZE[dtype_str]
+            if expected_nbytes != nbytes:
+                raise FRK1IntegrityError(
+                    f"Blob {t_name}.{b_name} shape/dtype byte mismatch: "
+                    f"prod({b_shape}) * {_DTYPE_ITEMSIZE[dtype_str]} = {expected_nbytes} != nbytes={nbytes}"
+                )
+
+            abs_off = payload_start + rel_off
+            if abs_off % align != 0:
+                raise FRK1IntegrityError(
+                    f"Blob {t_name}.{b_name} offset {abs_off} violates alignment {align}"
+                )
+            if rel_off < prev_end or rel_off + nbytes > len(payload_mv):
+                raise FRK1IntegrityError(
+                    f"Blob {t_name}.{b_name} out of bounds or overlapping"
+                )
+            pad = rel_off - prev_end
+            tpad += pad
+            total_pad += pad
+            prev_end = rel_off + nbytes
+
+            tensor = _bytes_to_tensor(payload_mv[rel_off : rel_off + nbytes], dtype_str, b_shape)
+            blobs.append(FRK1BlobSpec(b_name, tensor, kind, align))
+            if kind == "weight":
+                tw += nbytes
+                total_w += nbytes
+            elif kind == "scale":
+                ts += nbytes
+                total_s += nbytes
+            else:
+                tmb += nbytes
+                total_m += nbytes
+
+        lshape = tuple(int(d) for d in tm["logical_shape"])
+        rec = FRK1TensorRecord(
+            name=str(tm["name"]),
+            mode=mode,
+            logical_shape=lshape,
+            blobs=blobs,
+            fusion_group=int(tm["fusion_group"]),
+            rot_seed=int(tm["rot_seed"]),
+            s_global=float(tm["s_global"]),
+            group_size=int(tm["group_size"]),
+            superblock_size=int(tm["superblock_size"]),
+            extra_meta=dict(tm.get("extra_meta", {})),
+        )
+        records.append(rec)
+
+        lp = 1
+        for d in lshape:
+            lp *= d
+        total_params += lp
+        per_tensor_reports.append(
+            TensorByteBreakdown(
+                name=rec.name,
+                mode=rec.mode.name,
+                logical_params=lp,
+                weight_bytes=tw,
+                scale_bytes=ts,
+                meta_blob_bytes=tmb,
+                padding_bytes=tpad,
+                effective_bpw=8.0 * (tw + ts + tmb + tpad) / float(lp) if lp > 0 else 0.0,
+            )
+        )
+
+    # Trailing bytes beyond last blob count as padding if any
+    trailing = len(payload_mv) - prev_end
+    if trailing < 0:
+        raise FRK1IntegrityError("Negative trailing payload length")
+    total_pad += trailing
+
+    _validate_records_laws(records)
+
+    counted = PREAMBLE_SIZE + header_len + header_pad_bytes + total_w + total_s + total_m + total_pad
+    if counted != len(mv):
+        raise FRK1IntegrityError(f"Counted-byte accounting mismatch: {counted} != {len(mv)}")
+
+    report = ByteAccountingReport(
+        preamble_bytes=PREAMBLE_SIZE,
+        header_json_bytes=header_len,
+        header_padding_bytes=header_pad_bytes,
+        weight_payload_bytes=total_w,
+        scale_bytes=total_s,
+        meta_blob_bytes=total_m,
+        blob_alignment_padding_bytes=total_pad,
+        total_counted_bytes=counted,
+        logical_params=total_params,
+        effective_bpw=8.0 * counted / float(total_params) if total_params > 0 else 0.0,
+        payload_plus_scales_bpw=(
+            8.0 * (total_w + total_s) / float(total_params) if total_params > 0 else 0.0
+        ),
+        per_tensor=tuple(per_tensor_reports),
+    )
+
+    out_tensors: Dict[str, Any] = {}
+    for rec in records:
+        out_tensors[rec.name] = from_frk1_record(rec) if reconstruct_typed else rec
+    return out_tensors, dict(header_obj.get("metadata", {})), report
+
+
+def save_frk1(
+    path: Union[str, Path],
+    tensors: Mapping[str, Any],
+    metadata: Optional[Mapping[str, Any]] = None,
+) -> ByteAccountingReport:
+    """Write a FRK1 container to disk (streaming, bit-exact) and return ByteAccountingReport."""
+    records = [to_frk1_record(name, obj) for name, obj in tensors.items()]
+    _validate_records_laws(records)
+
+    max_align = DEFAULT_ALIGNMENT
+    for rec in records:
+        for b in rec.blobs:
+            if b.alignment <= 0 or (b.alignment & (b.alignment - 1)) != 0:
+                raise ValueError(f"Blob alignment must be power of 2, got {b.alignment}")
+            if b.alignment > max_align:
+                max_align = b.alignment
+
+    # Pass 1: plan offsets & compute streaming payload SHA-256 without concatenating whole payload
+    payload_hasher = hashlib.sha256()
+    rel_cursor = 0
+    tensor_manifests: List[Dict[str, Any]] = []
+    per_tensor_stats: List[Tuple[str, str, int, int, int, int, int]] = []
+
+    total_w_bytes = 0
+    total_s_bytes = 0
+    total_m_bytes = 0
+    total_blob_pad = 0
+    total_logical_params = 0
+
+    for rec in records:
+        blob_descs = []
+        t_w = t_s = t_m = t_pad = 0
+        for b in rec.blobs:
+            aligned = _align_up(rel_cursor, b.alignment)
+            pad = aligned - rel_cursor
+            if pad > 0:
+                payload_hasher.update(b"\x00" * pad)
+                rel_cursor = aligned
+                t_pad += pad
+                total_blob_pad += pad
+
+            raw = _tensor_to_bytes(b.tensor)
+            payload_hasher.update(raw)
+            blob_descs.append({
+                "name": b.name,
+                "kind": b.kind,
+                "dtype": _DTYPE_TO_STR[b.tensor.dtype],
+                "shape": [int(d) for d in b.tensor.shape],
+                "alignment": int(b.alignment),
+                "rel_offset": int(rel_cursor),
+                "nbytes": int(len(raw)),
+            })
+            rel_cursor += len(raw)
+            if b.kind == "weight":
+                t_w += len(raw)
+                total_w_bytes += len(raw)
+            elif b.kind == "scale":
+                t_s += len(raw)
+                total_s_bytes += len(raw)
+            else:
+                t_m += len(raw)
+                total_m_bytes += len(raw)
+
+        l_params = 1
+        for d in rec.logical_shape:
+            l_params *= int(d)
+        total_logical_params += l_params
+
+        tensor_manifests.append({
+            "name": rec.name,
+            "mode": int(rec.mode),
+            "mode_name": rec.mode.name,
+            "fusion_group": int(rec.fusion_group),
+            "rot_seed": int(rec.rot_seed),
+            "s_global": float(rec.s_global),
+            "logical_shape": [int(d) for d in rec.logical_shape],
+            "group_size": int(rec.group_size),
+            "superblock_size": int(rec.superblock_size),
+            "extra_meta": rec.extra_meta,
+            "blobs": blob_descs,
+        })
+        per_tensor_stats.append((rec.name, rec.mode.name, l_params, t_w, t_s, t_m, t_pad))
+
+    payload_len = rel_cursor
+    payload_sha256 = payload_hasher.digest()
+
+    header_obj = {
+        "format": "FRK1",
+        "version": 1,
+        "payload_alignment": int(max_align),
+        "metadata": dict(metadata) if metadata else {},
+        "tensors": tensor_manifests,
+    }
+    header_json = json.dumps(header_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    manifest_sha256 = hashlib.sha256(header_json).digest()
+
+    unaligned_payload_start = PREAMBLE_SIZE + len(header_json)
+    payload_start = _align_up(unaligned_payload_start, max_align)
+    header_pad_bytes = payload_start - unaligned_payload_start
+    total_file_bytes = payload_start + payload_len
+
+    preamble = struct.pack(
+        PREAMBLE_FMT,
+        FRK1_MAGIC,
+        len(header_json),
+        manifest_sha256,
+        payload_sha256,
+        total_file_bytes,
+    )
+
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("wb") as fh:
+        fh.write(preamble)
+        fh.write(header_json)
+        if header_pad_bytes > 0:
+            fh.write(b"\x00" * header_pad_bytes)
+        cur = 0
+        for rec in records:
+            for b in rec.blobs:
+                aligned = _align_up(cur, b.alignment)
+                pad = aligned - cur
+                if pad > 0:
+                    fh.write(b"\x00" * pad)
+                    cur = aligned
+                raw = _tensor_to_bytes(b.tensor)
+                fh.write(raw)
+                cur += len(raw)
+        assert cur == payload_len
+
+    per_tensor_reports = tuple(
+        TensorByteBreakdown(
+            name=n,
+            mode=m,
+            logical_params=lp,
+            weight_bytes=wb,
+            scale_bytes=sb,
+            meta_blob_bytes=mb,
+            padding_bytes=pb,
+            effective_bpw=8.0 * (wb + sb + mb + pb) / float(lp) if lp > 0 else 0.0,
+        )
+        for (n, m, lp, wb, sb, mb, pb) in per_tensor_stats
+    )
+
+    counted_sum = (
+        PREAMBLE_SIZE
+        + len(header_json)
+        + header_pad_bytes
+        + total_w_bytes
+        + total_s_bytes
+        + total_m_bytes
+        + total_blob_pad
+    )
+    assert counted_sum == total_file_bytes
+
+    return ByteAccountingReport(
+        preamble_bytes=PREAMBLE_SIZE,
+        header_json_bytes=len(header_json),
+        header_padding_bytes=header_pad_bytes,
+        weight_payload_bytes=total_w_bytes,
+        scale_bytes=total_s_bytes,
+        meta_blob_bytes=total_m_bytes,
+        blob_alignment_padding_bytes=total_blob_pad,
+        total_counted_bytes=counted_sum,
+        logical_params=total_logical_params,
+        effective_bpw=8.0 * counted_sum / float(total_logical_params) if total_logical_params > 0 else 0.0,
+        payload_plus_scales_bpw=(
+            8.0 * (total_w_bytes + total_s_bytes) / float(total_logical_params)
+            if total_logical_params > 0
+            else 0.0
+        ),
+        per_tensor=per_tensor_reports,
+    )
+
+
+class StreamingFRK1Writer:
+    """True O(1 tensor) RAM streaming FRK1 container writer.
+
+    Streams aligned tensor payloads directly into a temporary staging file while
+    computing SHA-256 on the fly, then assembles the final FRK1 file (preamble +
+    canonical JSON header + padding + copied payload) without ever holding more
+    than a single tensor or an 8 MiB copy buffer in RAM.
+    """
+
+    def __init__(self, path: Union[str, Path]) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._tmp_path = self.path.with_name(self.path.name + ".payload.tmp")
+        self._fh = self._tmp_path.open("wb")
+        self._payload_hasher = hashlib.sha256()
+        self._rel_cursor = 0
+        self._max_align = DEFAULT_ALIGNMENT
+        self._tensor_manifests: List[Dict[str, Any]] = []
+        self._records_meta: List[FRK1TensorRecord] = []
+        self._per_tensor_stats: List[Tuple[str, str, int, int, int, int, int]] = []
+        self._total_w_bytes = 0
+        self._total_s_bytes = 0
+        self._total_m_bytes = 0
+        self._total_blob_pad = 0
+        self._total_logical_params = 0
+        self._closed = False
+        self._finalized = False
+
+    def __enter__(self) -> "StreamingFRK1Writer":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if not self._closed:
+            try:
+                self._fh.close()
+            finally:
+                self._closed = True
+        if not self._finalized and self._tmp_path.exists():
+            try:
+                self._tmp_path.unlink()
+            except OSError:
+                pass
+
+    def add_tensor(self, name: str, obj: Any) -> None:
+        """Append one tensor/quantized object directly to the staged payload file."""
+        if self._closed or self._finalized:
+            raise RuntimeError("StreamingFRK1Writer is already closed or finalized")
+        rec = to_frk1_record(name, obj)
+        blob_descs = []
+        t_w = t_s = t_m = t_pad = 0
+        for b in rec.blobs:
+            if b.alignment <= 0 or (b.alignment & (b.alignment - 1)) != 0:
+                raise ValueError(f"Blob alignment must be power of 2, got {b.alignment}")
+            if b.alignment > self._max_align:
+                self._max_align = b.alignment
+
+            aligned = _align_up(self._rel_cursor, b.alignment)
+            pad = aligned - self._rel_cursor
+            if pad > 0:
+                zeros = b"\x00" * pad
+                self._fh.write(zeros)
+                self._payload_hasher.update(zeros)
+                self._rel_cursor = aligned
+                t_pad += pad
+                self._total_blob_pad += pad
+
+            raw = _tensor_to_bytes(b.tensor)
+            self._fh.write(raw)
+            self._payload_hasher.update(raw)
+            blob_descs.append({
+                "name": b.name,
+                "kind": b.kind,
+                "dtype": _DTYPE_TO_STR[b.tensor.dtype],
+                "shape": [int(d) for d in b.tensor.shape],
+                "alignment": int(b.alignment),
+                "rel_offset": int(self._rel_cursor),
+                "nbytes": int(len(raw)),
+            })
+            self._rel_cursor += len(raw)
+            if b.kind == "weight":
+                t_w += len(raw)
+                self._total_w_bytes += len(raw)
+            elif b.kind == "scale":
+                t_s += len(raw)
+                self._total_s_bytes += len(raw)
+            else:
+                t_m += len(raw)
+                self._total_m_bytes += len(raw)
+
+        l_params = 1
+        for d in rec.logical_shape:
+            l_params *= int(d)
+        self._total_logical_params += l_params
+
+        self._tensor_manifests.append({
+            "name": rec.name,
+            "mode": int(rec.mode),
+            "mode_name": rec.mode.name,
+            "fusion_group": int(rec.fusion_group),
+            "rot_seed": int(rec.rot_seed),
+            "s_global": float(rec.s_global),
+            "logical_shape": [int(d) for d in rec.logical_shape],
+            "group_size": int(rec.group_size),
+            "superblock_size": int(rec.superblock_size),
+            "extra_meta": rec.extra_meta,
+            "blobs": blob_descs,
+        })
+        self._records_meta.append(
+            FRK1TensorRecord(
+                name=rec.name,
+                mode=rec.mode,
+                logical_shape=rec.logical_shape,
+                blobs=[],
+                fusion_group=rec.fusion_group,
+                rot_seed=rec.rot_seed,
+                s_global=rec.s_global,
+                group_size=rec.group_size,
+                superblock_size=rec.superblock_size,
+                extra_meta=rec.extra_meta,
+            )
+        )
+        self._per_tensor_stats.append((rec.name, rec.mode.name, l_params, t_w, t_s, t_m, t_pad))
+
+    def finalize(self, metadata: Optional[Mapping[str, Any]] = None) -> ByteAccountingReport:
+        """Validate laws, write preamble + header + staged payload to `self.path`, and clean up."""
+        if self._finalized:
+            raise RuntimeError("StreamingFRK1Writer.finalize() already called")
+        try:
+            self._fh.flush()
+            self._fh.close()
+            self._closed = True
+
+            _validate_records_laws(self._records_meta)
+
+            payload_len = self._rel_cursor
+            payload_sha256 = self._payload_hasher.digest()
+
+            header_obj = {
+                "format": "FRK1",
+                "version": 1,
+                "payload_alignment": int(self._max_align),
+                "metadata": dict(metadata) if metadata else {},
+                "tensors": self._tensor_manifests,
+            }
+            header_json = json.dumps(header_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            manifest_sha256 = hashlib.sha256(header_json).digest()
+
+            unaligned_payload_start = PREAMBLE_SIZE + len(header_json)
+            payload_start = _align_up(unaligned_payload_start, self._max_align)
+            header_pad_bytes = payload_start - unaligned_payload_start
+            total_file_bytes = payload_start + payload_len
+
+            preamble = struct.pack(
+                PREAMBLE_FMT,
+                FRK1_MAGIC,
+                len(header_json),
+                manifest_sha256,
+                payload_sha256,
+                total_file_bytes,
+            )
+
+            with self.path.open("wb") as out_fh, self._tmp_path.open("rb") as src_fh:
+                out_fh.write(preamble)
+                out_fh.write(header_json)
+                if header_pad_bytes > 0:
+                    out_fh.write(b"\x00" * header_pad_bytes)
+                shutil.copyfileobj(src_fh, out_fh, length=8 * 1024 * 1024)
+
+            self._finalized = True
+        finally:
+            if self._tmp_path.exists():
+                try:
+                    self._tmp_path.unlink()
+                except OSError:
+                    pass
+
+        per_tensor_reports = tuple(
+            TensorByteBreakdown(
+                name=n,
+                mode=m,
+                logical_params=lp,
+                weight_bytes=wb,
+                scale_bytes=sb,
+                meta_blob_bytes=mb,
+                padding_bytes=pb,
+                effective_bpw=8.0 * (wb + sb + mb + pb) / float(lp) if lp > 0 else 0.0,
+            )
+            for (n, m, lp, wb, sb, mb, pb) in self._per_tensor_stats
+        )
+
+        counted_sum = (
+            PREAMBLE_SIZE
+            + len(header_json)
+            + header_pad_bytes
+            + self._total_w_bytes
+            + self._total_s_bytes
+            + self._total_m_bytes
+            + self._total_blob_pad
+        )
+        assert counted_sum == total_file_bytes
+
+        return ByteAccountingReport(
+            preamble_bytes=PREAMBLE_SIZE,
+            header_json_bytes=len(header_json),
+            header_padding_bytes=header_pad_bytes,
+            weight_payload_bytes=self._total_w_bytes,
+            scale_bytes=self._total_s_bytes,
+            meta_blob_bytes=self._total_m_bytes,
+            blob_alignment_padding_bytes=self._total_blob_pad,
+            total_counted_bytes=counted_sum,
+            logical_params=self._total_logical_params,
+            effective_bpw=(
+                8.0 * counted_sum / float(self._total_logical_params)
+                if self._total_logical_params > 0
+                else 0.0
+            ),
+            payload_plus_scales_bpw=(
+                8.0 * (self._total_w_bytes + self._total_s_bytes) / float(self._total_logical_params)
+                if self._total_logical_params > 0
+                else 0.0
+            ),
+            per_tensor=per_tensor_reports,
+        )
+
+
+def load_frk1(
+    path: Union[str, Path],
+    reconstruct_typed: bool = True,
+) -> Tuple[Dict[str, Any], Dict[str, Any], ByteAccountingReport]:
+    """Load and SHA-256 verify a FRK1 container from disk."""
+    raw = Path(path).read_bytes()
+    return deserialize_frk1(raw, reconstruct_typed=reconstruct_typed)
+
+
+def make_raw_frk1_record(
+    name: str,
+    tensor: torch.Tensor,
+    role: str = "raw",
+    extra_meta: Optional[Mapping[str, Any]] = None,
+) -> FRK1TensorRecord:
+    """Wrap an unquantized protected tensor (norm, bias, FP32 router, GDN param) in FRK1."""
+    t_cpu = tensor.detach().to("cpu").contiguous()
+    if t_cpu.dtype not in _DTYPE_TO_STR:
+        t_cpu = t_cpu.to(torch.float32)
+    meta = {
+        "storage": "raw",
+        "role": str(role),
+        "dtype": _DTYPE_TO_STR[t_cpu.dtype],
+    }
+    if extra_meta:
+        meta.update(dict(extra_meta))
+    return FRK1TensorRecord(
+        name=name,
+        mode=FrankMode.FP8_BLK128,
+        logical_shape=tuple(int(d) for d in t_cpu.shape),
+        blobs=[FRK1BlobSpec("data", t_cpu, "weight", DEFAULT_ALIGNMENT)],
+        fusion_group=0,
+        rot_seed=0,
+        s_global=1.0,
+        group_size=1,
+        superblock_size=1,
+        extra_meta=meta,
+    )
+
+
+def make_fp8_row_frk1_record(
+    name: str,
+    weight: torch.Tensor,
+    role: str = "fp8_protected",
+    extra_meta: Optional[Mapping[str, Any]] = None,
+) -> FRK1TensorRecord:
+    """Store a 2D weight in portable signed E4M3FN FP8 + FP32 row scales (Law 5 >=FP8)."""
+    from .zipf_mckp import _quantize_signed_e4m3_rows
+
+    if weight.ndim != 2:
+        return make_raw_frk1_record(name, weight, role=role, extra_meta=extra_meta)
+    w_fp8, row_scales = _quantize_signed_e4m3_rows(weight.detach())
+    w_fp8 = w_fp8.to("cpu").contiguous()
+    row_scales = row_scales.to("cpu").contiguous()
+    meta = {
+        "storage": "fp8_row",
+        "role": str(role),
+    }
+    if extra_meta:
+        meta.update(dict(extra_meta))
+    return FRK1TensorRecord(
+        name=name,
+        mode=FrankMode.FP8_BLK128,
+        logical_shape=(int(weight.shape[0]), int(weight.shape[1])),
+        blobs=[
+            FRK1BlobSpec("w_fp8", w_fp8, "weight", DEFAULT_ALIGNMENT),
+            FRK1BlobSpec("w_scales", row_scales, "scale", DEFAULT_ALIGNMENT),
+        ],
+        fusion_group=0,
+        rot_seed=0,
+        s_global=1.0,
+        group_size=128,
+        superblock_size=128,
+        extra_meta=meta,
+    )
+
+
+def make_fp8_block_frk1_record(
+    name: str,
+    w_fp8: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    block_size: Tuple[int, int] = (128, 128),
+    role: str = "native_fp8_passthrough",
+    fusion_group: int = 0,
+    extra_meta: Optional[Mapping[str, Any]] = None,
+) -> FRK1TensorRecord:
+    """Bit-exact pass-through FRK1 record for native Block128 (or arbitrary block) FP8 E4M3FN weights.
+
+    Stores raw FP8 E4M3FN bit patterns as uint8 plus exact FP32 `weight_scale_inv` so
+    native FP8 weights are NEVER double-quantized.
+    """
+    w_cpu = w_fp8.detach().to("cpu").contiguous()
+    if w_cpu.dtype == torch.float8_e4m3fn:
+        w_u8 = w_cpu.view(torch.uint8).contiguous()
+        fp8_fmt = "float8_e4m3fn"
+    elif w_cpu.dtype == torch.uint8:
+        w_u8 = w_cpu
+        fp8_fmt = "float8_e4m3fn"
+    else:
+        w_u8 = w_cpu.to(torch.float8_e4m3fn).view(torch.uint8).contiguous()
+        fp8_fmt = "float8_e4m3fn"
+    sc_cpu = weight_scale_inv.detach().to("cpu", dtype=torch.float32).contiguous()
+    meta: Dict[str, Any] = {
+        "storage": "fp8_block",
+        "fp8_format": fp8_fmt,
+        "block_size": [int(block_size[0]), int(block_size[1])],
+        "role": str(role),
+        "passthrough": True,
+    }
+    if extra_meta:
+        meta.update(dict(extra_meta))
+    return FRK1TensorRecord(
+        name=name,
+        mode=FrankMode.FP8_BLK128,
+        logical_shape=tuple(int(d) for d in w_u8.shape),
+        blobs=[
+            FRK1BlobSpec("w_fp8", w_u8, "weight", DEFAULT_ALIGNMENT),
+            FRK1BlobSpec("weight_scale_inv", sc_cpu, "scale", DEFAULT_ALIGNMENT),
+        ],
+        fusion_group=int(fusion_group),
+        rot_seed=0,
+        s_global=1.0,
+        group_size=int(block_size[1]),
+        superblock_size=int(block_size[1]),
+        extra_meta=meta,
+    )
+
+
+def read_frk1_header(
+    path: Union[str, Path],
+    verify_sha256: bool = True,
+) -> Tuple[Dict[str, Any], int, ByteAccountingReport]:
+    """Read, validate, and SHA-256 verify a FRK1 file header (streaming payload hash, zero RAM spike)."""
+    p = Path(path)
+    file_size = p.stat().st_size
+    if file_size < PREAMBLE_SIZE:
+        raise FRK1IntegrityError(f"FRK1 file too short: {file_size} < {PREAMBLE_SIZE} bytes")
+
+    with p.open("rb") as fh:
+        preamble = fh.read(PREAMBLE_SIZE)
+        magic, header_len, exp_manifest_sha, exp_payload_sha, exp_total = struct.unpack(
+            PREAMBLE_FMT, preamble
+        )
+        if magic != FRK1_MAGIC:
+            raise FRK1IntegrityError(f"Invalid FRK1 magic: {magic!r}")
+        if exp_total != file_size:
+            raise FRK1IntegrityError(
+                f"FRK1 total_file_bytes mismatch: header claims {exp_total}, actual {file_size}"
+            )
+        if PREAMBLE_SIZE + header_len > file_size:
+            raise FRK1IntegrityError("FRK1 header_json_len exceeds file size")
+
+        header_raw = fh.read(header_len)
+        if hashlib.sha256(header_raw).digest() != exp_manifest_sha:
+            raise FRK1IntegrityError("FRK1 manifest SHA-256 verification failed (header tampered)")
+
+        try:
+            header_obj = json.loads(header_raw.decode("utf-8"))
+        except Exception as exc:
+            raise FRK1IntegrityError(f"FRK1 header JSON parse error: {exc}") from exc
+
+        if not isinstance(header_obj, dict) or not isinstance(header_obj.get("tensors"), list):
+            raise FRK1IntegrityError("FRK1 header JSON must be an object containing a 'tensors' list")
+
+        raw_payload_align = header_obj.get("payload_alignment", DEFAULT_ALIGNMENT)
+        if (
+            isinstance(raw_payload_align, bool)
+            or not isinstance(raw_payload_align, int)
+            or raw_payload_align <= 0
+            or (raw_payload_align & (raw_payload_align - 1)) != 0
+        ):
+            raise FRK1IntegrityError(
+                f"FRK1 invalid payload_alignment={raw_payload_align!r}; must be a positive power of two"
+            )
+        payload_start = _align_up(PREAMBLE_SIZE + header_len, raw_payload_align)
+        if payload_start > file_size:
+            raise FRK1IntegrityError("FRK1 payload_start exceeds file size")
+        header_pad_bytes = payload_start - (PREAMBLE_SIZE + header_len)
+        payload_size = file_size - payload_start
+
+        if verify_sha256:
+            fh.seek(payload_start)
+            h = hashlib.sha256()
+            chunk_sz = 4 * 1024 * 1024
+            remaining = payload_size
+            while remaining > 0:
+                chunk = fh.read(min(chunk_sz, remaining))
+                if not chunk:
+                    break
+                h.update(chunk)
+                remaining -= len(chunk)
+            if h.digest() != exp_payload_sha:
+                raise FRK1IntegrityError("FRK1 payload SHA-256 verification failed (payload tampered)")
+
+    _DTYPE_ITEMSIZE: Dict[str, int] = {
+        "uint8": 1,
+        "int8": 1,
+        "int16": 2,
+        "float16": 2,
+        "bfloat16": 2,
+        "int32": 4,
+        "float32": 4,
+        "int64": 8,
+    }
+
+    records_meta: List[FRK1TensorRecord] = []
+    per_tensor_reports: List[TensorByteBreakdown] = []
+    total_w = total_s = total_m = total_pad = total_params = 0
+    prev_end = 0
+
+    for tm in header_obj["tensors"]:
+        if not isinstance(tm, dict):
+            raise FRK1IntegrityError("FRK1 tensor manifest entry must be a JSON object")
+        try:
+            mode = FrankMode(int(tm["mode"]))
+            t_name = str(tm["name"])
+            raw_blobs = tm["blobs"]
+            if not isinstance(raw_blobs, list):
+                raise FRK1IntegrityError(f"Tensor {t_name!r} blobs must be a list")
+        except FRK1IntegrityError:
+            raise
+        except Exception as exc:
+            raise FRK1IntegrityError(f"FRK1 malformed tensor manifest entry: {exc}") from exc
+
+        tw = ts = tmb = tpad = 0
+        for bd in raw_blobs:
+            b_name = str(bd["name"])
+            rel_off = bd["rel_offset"]
+            nbytes = bd["nbytes"]
+            align = bd["alignment"]
+            dtype_str = bd["dtype"]
+            b_shape = bd["shape"]
+            kind = str(bd["kind"])
+
+            if (
+                isinstance(align, bool)
+                or not isinstance(align, int)
+                or align <= 0
+                or (align & (align - 1)) != 0
+            ):
+                raise FRK1IntegrityError(f"Blob {t_name}.{b_name} invalid alignment={align!r}")
+            if (
+                isinstance(rel_off, bool)
+                or not isinstance(rel_off, int)
+                or isinstance(nbytes, bool)
+                or not isinstance(nbytes, int)
+                or rel_off < 0
+                or nbytes < 0
+            ):
+                raise FRK1IntegrityError(f"Blob {t_name}.{b_name} invalid rel_offset or nbytes")
+            if dtype_str not in _STR_TO_DTYPE:
+                raise FRK1IntegrityError(f"Blob {t_name}.{b_name} unknown dtype={dtype_str!r}")
+            expected_elems = 1
+            for d in b_shape:
+                expected_elems *= int(d)
+            if expected_elems * _DTYPE_ITEMSIZE[dtype_str] != nbytes:
+                raise FRK1IntegrityError(f"Blob {t_name}.{b_name} byte size mismatch")
+            abs_off = payload_start + rel_off
+            if abs_off % align != 0:
+                raise FRK1IntegrityError(f"Blob {t_name}.{b_name} violates alignment {align}")
+            if rel_off < prev_end or rel_off + nbytes > payload_size:
+                raise FRK1IntegrityError(f"Blob {t_name}.{b_name} out of bounds or overlapping")
+
+            pad = rel_off - prev_end
+            tpad += pad
+            total_pad += pad
+            prev_end = rel_off + nbytes
+
+            if kind == "weight":
+                tw += nbytes
+                total_w += nbytes
+            elif kind == "scale":
+                ts += nbytes
+                total_s += nbytes
+            else:
+                tmb += nbytes
+                total_m += nbytes
+
+        lshape = tuple(int(d) for d in tm["logical_shape"])
+        records_meta.append(
+            FRK1TensorRecord(
+                name=t_name,
+                mode=mode,
+                logical_shape=lshape,
+                blobs=[],
+                fusion_group=int(tm["fusion_group"]),
+                rot_seed=int(tm["rot_seed"]),
+                s_global=float(tm["s_global"]),
+                group_size=int(tm["group_size"]),
+                superblock_size=int(tm["superblock_size"]),
+                extra_meta=dict(tm.get("extra_meta", {})),
+            )
+        )
+        lp = 1
+        for d in lshape:
+            lp *= d
+        total_params += lp
+        per_tensor_reports.append(
+            TensorByteBreakdown(
+                name=t_name,
+                mode=mode.name,
+                logical_params=lp,
+                weight_bytes=tw,
+                scale_bytes=ts,
+                meta_blob_bytes=tmb,
+                padding_bytes=tpad,
+                effective_bpw=8.0 * (tw + ts + tmb + tpad) / float(lp) if lp > 0 else 0.0,
+            )
+        )
+
+    trailing = payload_size - prev_end
+    if trailing < 0:
+        raise FRK1IntegrityError("Negative trailing payload length")
+    total_pad += trailing
+
+    _validate_records_laws(records_meta)
+
+    counted = PREAMBLE_SIZE + header_len + header_pad_bytes + total_w + total_s + total_m + total_pad
+    if counted != file_size:
+        raise FRK1IntegrityError(f"Counted-byte accounting mismatch: {counted} != {file_size}")
+
+    report = ByteAccountingReport(
+        preamble_bytes=PREAMBLE_SIZE,
+        header_json_bytes=header_len,
+        header_padding_bytes=header_pad_bytes,
+        weight_payload_bytes=total_w,
+        scale_bytes=total_s,
+        meta_blob_bytes=total_m,
+        blob_alignment_padding_bytes=total_pad,
+        total_counted_bytes=counted,
+        logical_params=total_params,
+        effective_bpw=8.0 * counted / float(total_params) if total_params > 0 else 0.0,
+        payload_plus_scales_bpw=(
+            8.0 * (total_w + total_s) / float(total_params) if total_params > 0 else 0.0
+        ),
+        per_tensor=tuple(per_tensor_reports),
+    )
+    return header_obj, payload_start, report
+
+
+def iter_frk1_tensors(
+    path: Union[str, Path],
+    verify_sha256: bool = True,
+    reconstruct_typed: bool = True,
+    skip_names: Optional[Iterable[str]] = None,
+):
+    """Stream tensors one-by-one from a FRK1 file (zero full-file RAM buffer)."""
+    header_obj, payload_start, _report = read_frk1_header(path, verify_sha256=verify_sha256)
+    skip_set = set(skip_names) if skip_names else set()
+    p = Path(path)
+    with p.open("rb") as fh:
+        for tm in header_obj["tensors"]:
+            tname = str(tm["name"])
+            if tname in skip_set:
+                continue
+            mode = FrankMode(int(tm["mode"]))
+            blobs: List[FRK1BlobSpec] = []
+            for bd in tm["blobs"]:
+                abs_off = payload_start + int(bd["rel_offset"])
+                nbytes = int(bd["nbytes"])
+                fh.seek(abs_off)
+                raw = fh.read(nbytes)
+                if len(raw) != nbytes:
+                    raise FRK1IntegrityError(f"Short read for {tm['name']}.{bd['name']}")
+                t = _bytes_to_tensor(memoryview(raw), str(bd["dtype"]), bd["shape"])
+                blobs.append(FRK1BlobSpec(str(bd["name"]), t, str(bd["kind"]), int(bd["alignment"])))
+            rec = FRK1TensorRecord(
+                name=str(tm["name"]),
+                mode=mode,
+                logical_shape=tuple(int(d) for d in tm["logical_shape"]),
+                blobs=blobs,
+                fusion_group=int(tm["fusion_group"]),
+                rot_seed=int(tm["rot_seed"]),
+                s_global=float(tm["s_global"]),
+                group_size=int(tm["group_size"]),
+                superblock_size=int(tm["superblock_size"]),
+                extra_meta=dict(tm.get("extra_meta", {})),
+            )
+            yield rec.name, (from_frk1_record(rec) if reconstruct_typed else rec)

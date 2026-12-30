@@ -1,0 +1,217 @@
+"""Frank Optional kaiPTQ-Style Low-Rank Nonlinear BF16 Residual MoE Compensator.
+
+Adds a tiny low-rank nonlinear BF16 residual MLP branch:
+    y += B @ silu(A @ x^T)^T   (A: [rank, in_features], B: [out_features, rank])
+completely orthogonal to stock Mode-N / Mode-M / Mode-C MMA weight layouts
+(~0.005-0.02 bpw on MoE models, 0 host syncs, 100% CUDA-graph capture safe).
+"""
+from __future__ import annotations
+
+from typing import Dict, Tuple
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .container import DEFAULT_ALIGNMENT, FRK1BlobSpec, FRK1TensorRecord
+from .laws import FrankMode, assert_finite_weight
+
+
+class FrankNonlinearCompensator(nn.Module):
+    """Low-rank nonlinear BF16 residual compensator `y += (F.silu(x @ A.T) @ B.T) * scale`.
+
+    100% CUDA-graph capture safe (zero host syncs, zero dynamic control flow) and
+    serializable directly into FRK1 containers (`storage="nonlinear_compensator"`).
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        rank: int = 64,
+        scale: float = 1.0,
+        a_weight: torch.Tensor | None = None,
+        b_weight: torch.Tensor | None = None,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        super().__init__()
+        if in_features <= 0 or out_features <= 0 or rank <= 0:
+            raise ValueError(
+                f"in_features, out_features, rank must be positive, got ({in_features}, {out_features}, {rank})"
+            )
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.rank = int(rank)
+        self.scale = float(scale)
+
+        if a_weight is None:
+            a_t = torch.zeros((self.rank, self.in_features), dtype=dtype)
+        else:
+            assert_finite_weight(a_weight, "a_weight")
+            if tuple(a_weight.shape) != (self.rank, self.in_features):
+                raise ValueError(f"a_weight shape {tuple(a_weight.shape)} != ({self.rank}, {self.in_features})")
+            a_t = a_weight.detach().to(dtype=dtype).contiguous()
+
+        if b_weight is None:
+            b_t = torch.zeros((self.out_features, self.rank), dtype=dtype)
+        else:
+            assert_finite_weight(b_weight, "b_weight")
+            if tuple(b_weight.shape) != (self.out_features, self.rank):
+                raise ValueError(f"b_weight shape {tuple(b_weight.shape)} != ({self.out_features}, {self.rank})")
+            b_t = b_weight.detach().to(dtype=dtype).contiguous()
+
+        self.register_buffer("a_weight", a_t)
+        self.register_buffer("b_weight", b_t)
+
+    def counted_bytes(self) -> int:
+        return int(
+            self.a_weight.numel() * self.a_weight.element_size()
+            + self.b_weight.numel() * self.b_weight.element_size()
+        )
+
+    def effective_bpw(self, base_params: int) -> float:
+        return 8.0 * self.counted_bytes() / float(max(1, int(base_params)))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        a = self.a_weight
+        x_in = x if x.dtype == a.dtype else x.to(a.dtype)
+        h = F.silu(F.linear(x_in, a))
+        out = F.linear(h, self.b_weight)
+        if self.scale != 1.0:
+            out = out * self.scale
+        return out if out.dtype == x.dtype else out.to(x.dtype)
+
+    def to_frk1_record(self, name: str) -> FRK1TensorRecord:
+        return FRK1TensorRecord(
+            name=name,
+            mode=FrankMode.FP8_BLK128,
+            logical_shape=(self.out_features, self.in_features),
+            blobs=[
+                FRK1BlobSpec("a_weight", self.a_weight.detach().cpu().contiguous(), "weight", DEFAULT_ALIGNMENT),
+                FRK1BlobSpec("b_weight", self.b_weight.detach().cpu().contiguous(), "weight", DEFAULT_ALIGNMENT),
+            ],
+            fusion_group=0,
+            rot_seed=0,
+            s_global=float(self.scale),
+            group_size=16,
+            superblock_size=32,
+            extra_meta={
+                "storage": "nonlinear_compensator",
+                "role": "kaiptq_moe_compensator",
+                "rank": int(self.rank),
+                "in_features": int(self.in_features),
+                "out_features": int(self.out_features),
+                "scale": float(self.scale),
+            },
+        )
+
+    @classmethod
+    def from_frk1_record(cls, rec: FRK1TensorRecord) -> "FrankNonlinearCompensator":
+        bmap = {b.name: b.tensor for b in rec.blobs}
+        a_w = bmap["a_weight"]
+        b_w = bmap["b_weight"]
+        rank = int(rec.extra_meta.get("rank", a_w.shape[0]))
+        in_f = int(rec.extra_meta.get("in_features", a_w.shape[1]))
+        out_f = int(rec.extra_meta.get("out_features", b_w.shape[0]))
+        scale = float(rec.extra_meta.get("scale", rec.s_global))
+        return cls(
+            in_features=in_f,
+            out_features=out_f,
+            rank=rank,
+            scale=scale,
+            a_weight=a_w,
+            b_weight=b_w,
+            dtype=a_w.dtype,
+        )
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"rank={self.rank}, scale={self.scale}, bytes={self.counted_bytes()}"
+        )
+
+
+def fit_moe_compensator(
+    h_in: torch.Tensor,
+    residual_out: torch.Tensor,
+    *,
+    rank: int = 64,
+    steps: int = 120,
+    lr: float = 2e-2,
+    dtype: torch.dtype = torch.bfloat16,
+) -> Tuple[FrankNonlinearCompensator, Dict[str, float]]:
+    """Offline fit of low-rank nonlinear compensator `B @ silu(A @ H^T)` to `residual_out = Y_ref - Y_quant`."""
+    assert_finite_weight(h_in, "h_in")
+    assert_finite_weight(residual_out, "residual_out")
+    if h_in.ndim != 2 or residual_out.ndim != 2 or h_in.shape[0] != residual_out.shape[0]:
+        raise ValueError(
+            f"Expected h_in [T, K] and residual_out [T, N] with same T, got {tuple(h_in.shape)} and {tuple(residual_out.shape)}"
+        )
+
+    t_len, in_f = h_in.shape
+    out_f = residual_out.shape[1]
+    eff_rank = max(1, min(int(rank), in_f, out_f, t_len))
+    dev = h_in.device
+
+    x32 = h_in.detach().to(device=dev, dtype=torch.float32)
+    r32 = residual_out.detach().to(device=dev, dtype=torch.float32)
+    init_mse = float(r32.pow(2).mean().item())
+
+    if init_mse == 0.0:
+        comp = FrankNonlinearCompensator(in_f, out_f, rank=eff_rank, dtype=dtype).to(dev)
+        return comp, {"initial_mse": 0.0, "final_mse": 0.0, "rel_reduction": 0.0}
+
+    # SVD-seeded initialization of A from top input covariance directions, closed-form ridge init for B
+    with torch.no_grad():
+        _, _, vh = torch.linalg.svd(x32, full_matrices=False)
+        a_init = vh[:eff_rank].clone()  # [rank, in_f]
+        if a_init.shape[0] < eff_rank:
+            pad = torch.randn((eff_rank - a_init.shape[0], in_f), device=dev, dtype=torch.float32) * 0.02
+            a_init = torch.cat([a_init, pad], dim=0)
+        z0 = F.silu(x32 @ a_init.T)  # [T, rank]
+        gram = z0.T @ z0 + 1e-4 * torch.eye(eff_rank, device=dev, dtype=torch.float32)
+        b_init = torch.linalg.solve(gram, z0.T @ r32).T.contiguous()  # [out_f, rank]
+
+    a_param = nn.Parameter(a_init.clone())
+    b_param = nn.Parameter(b_init.clone())
+    opt = torch.optim.Adam([a_param, b_param], lr=float(lr))
+
+    best_mse = float((r32 - F.silu(x32 @ a_param.T) @ b_param.T).pow(2).mean().item())
+    best_a = a_param.detach().clone()
+    best_b = b_param.detach().clone()
+
+    for _ in range(max(1, int(steps))):
+        opt.zero_grad()
+        pred = F.linear(F.silu(F.linear(x32, a_param)), b_param)
+        loss = (pred - r32).pow(2).mean()
+        loss.backward()
+        opt.step()
+        lv = float(loss.item())
+        if lv < best_mse:
+            best_mse = lv
+            best_a = a_param.detach().clone()
+            best_b = b_param.detach().clone()
+
+    comp = FrankNonlinearCompensator(
+        in_features=in_f,
+        out_features=out_f,
+        rank=eff_rank,
+        scale=1.0,
+        a_weight=best_a.to(dtype=dtype),
+        b_weight=best_b.to(dtype=dtype),
+        dtype=dtype,
+    ).to(dev)
+
+    with torch.no_grad():
+        pred_bf = comp(x32.to(dtype=dtype)).to(torch.float32)
+        final_mse = float((r32 - pred_bf).pow(2).mean().item())
+    # Monotonic guard: if BF16 rounding failed to beat zero compensator, zero out B
+    if final_mse > init_mse:
+        comp.b_weight.zero_()
+        final_mse = init_mse
+
+    rel_red = (init_mse - final_mse) / max(init_mse, 1e-12)
+    return comp, {
+        "initial_mse": init_mse,
+        "final_mse": final_mse,
+        "rel_reduction": rel_red,
+    }

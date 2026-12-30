@@ -1,0 +1,1390 @@
+"""Frank Drop-In PyTorch/Transformers Loader & Quantized Linear Modules.
+
+Provides:
+  - `FrankLinear(nn.Module)`: drop-in `nn.Linear` replacement executing Frank
+    fused Triton GEMV / bit-consistent verify (`M=1..16`, Law 6) and fast
+    dequant+GEMM (`M>16` prefill) across Mode-N (NVFP4 / uint4b8 INT4), Mode-M
+    (MXFP4 / MXFP6 + block-local H_32), Mode-C (0x3600 4 KiB slabs), and FP8.
+  - `ZipfMCKPLMHead(nn.Module)` & `FrankZipfEmbedding(nn.Module)`: tiered
+    vocabulary modules with O(1) Tier-0 UniSpec HotVocabHead fast path and
+    zero-duplicate tied embedding lookup.
+  - `load_frank_model(model_dir, device=..., dtype=...)`: instantiates the HF
+    model skeleton on `meta` device and streams quantized tensors one-by-one
+    from `model.frk1` directly onto target `device` (zero BF16 full-weight peak
+    spike!), exposing `k_proj_biases` and `absorbed_manifold_rv` for ManifoldKV.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Dict, Mapping, Optional, Tuple, Union
+import inspect
+import json
+import mmap
+import time
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .container import (
+    ByteAccountingReport,
+    FRK1TensorRecord,
+    iter_frk1_tensors,
+    read_frk1_header,
+)
+from .kernels import (
+    _deterministic_rowwise_gemv_fp32,
+    fast_block_u32_triton,
+    fast_fp8_block_gemv,
+    fast_fp8_row_embed_lookup,
+    fast_fp8_row_gemv,
+    fast_int4_gemv,
+    fast_mode_c_gemv,
+    fast_mxfp4_gemv,
+    fast_mxfp6_gemv,
+    fast_nvfp4_gemv,
+    fast_zipf_embed_lookup,
+    mode_m_linear,
+    mode_n_linear,
+    spec_verify_linear,
+    triton_available,
+)
+from .laws import NonCompositionLawError, FrankMode, assert_finite_weight
+from .mode_c import ModeCSlabTensor, dequantize_mode_c
+from .mode_m import MXTensor, apply_block_u32, dequantize_mx
+from .mode_n import (
+    INT4Uint4b8Tensor,
+    NVFP4Tensor,
+    dequantize_int4_uint4b8,
+    dequantize_nvfp4,
+)
+from .zipf_mckp import (
+    ZipfMCKPAllocation,
+    ZipfMCKPVocab,
+    _dequantize_signed_e4m3_rows,
+)
+
+
+def _bit_exact_row_gemv(x2d: torch.Tensor, w_f: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """Row-independent M=1..16 GEMV (Law 6: identical kernel per row, zero 3D [M, N, 32] spike)."""
+    xf = x2d.to(torch.float32)
+    m = int(xf.shape[0])
+    if m == 1:
+        y = F.linear(xf, w_f)
+    else:
+        y = torch.cat([F.linear(xf[i : i + 1], w_f) for i in range(m)], dim=0)
+    if bias is not None:
+        y = y + bias.to(device=y.device, dtype=torch.float32)
+    return y
+
+
+class FrankLinear(nn.Module):
+    """Drop-in replacement for `nn.Linear` backed by compact Frank quantized buffers.
+
+    Dispatch contract (Law 6):
+      - `M <= 16` (decode + speculative verify): Frank fused Triton GEMV on CUDA
+        or row-independent FP32-accumulated GEMV (`spec_verify_linear`), bit-exact
+        between M=1 and M=2..16.
+      - `M > 16` (prefill): dequantize + FP32/bf16 GEMM (`F.linear`).
+    """
+
+    def __init__(
+        self,
+        qtensor: Union[NVFP4Tensor, INT4Uint4b8Tensor, MXTensor, ModeCSlabTensor, FRK1TensorRecord],
+        bias: Optional[torch.Tensor] = None,
+        use_triton: Optional[bool] = None,
+        compensator: Optional[nn.Module] = None,
+    ) -> None:
+        super().__init__()
+        self.use_triton = use_triton
+        self.fusion_group: int = 0
+        self.s_global: float = 1.0
+        self.rot_seed: int = 0
+        self.group_size: int = 16
+        self.mx_bits: int = 4
+        self.mode_c_n16: int = 48
+        self.mode_c_unpadded_bytes: int = 0
+        self.mode_c_slab_stride: int = 0
+        self.fp8_storage: str = "fp8_row"
+        self.fp8_block_size: Tuple[int, int] = (128, 128)
+
+        if isinstance(qtensor, NVFP4Tensor):
+            self.mode = FrankMode.MODE_N_NVFP4
+            self.out_features, self.in_features = int(qtensor.shape[0]), int(qtensor.shape[1])
+            self.s_global = float(qtensor.s_global)
+            self.fusion_group = int(qtensor.fusion_group)
+            self.group_size = int(qtensor.group_size)
+            self.register_buffer("w_packed", qtensor.w_packed.contiguous())
+            self.register_buffer("w_scales", qtensor.w_scales.contiguous())
+        elif isinstance(qtensor, INT4Uint4b8Tensor):
+            self.mode = FrankMode.MODE_N_INT4_G128
+            self.out_features, self.in_features = int(qtensor.shape[0]), int(qtensor.shape[1])
+            self.fusion_group = int(qtensor.fusion_group)
+            self.group_size = int(qtensor.group_size)
+            self.register_buffer("w_packed", qtensor.w_packed.contiguous())
+            self.register_buffer("w_scales", qtensor.w_scales.contiguous())
+        elif isinstance(qtensor, MXTensor):
+            self.mode = qtensor.mode
+            self.out_features, self.in_features = int(qtensor.shape[0]), int(qtensor.shape[1])
+            self.fusion_group = int(qtensor.fusion_group)
+            self.rot_seed = int(qtensor.rot_seed)
+            self.group_size = int(qtensor.group_size)
+            self.mx_bits = int(qtensor.bits)
+            self.register_buffer("w_packed", qtensor.w_packed.contiguous())
+            self.register_buffer("w_scales", qtensor.w_scales.contiguous())
+        elif isinstance(qtensor, ModeCSlabTensor):
+            self.mode = FrankMode.MODE_C_SLAB
+            self.out_features, self.in_features = int(qtensor.shape[-2]), int(qtensor.shape[-1])
+            self.mode_c_n16 = int(qtensor.n16)
+            self.mode_c_unpadded_bytes = int(qtensor.unpadded_expert_bytes)
+            self.mode_c_slab_stride = int(qtensor.slab_stride_bytes)
+            self.register_buffer("w_packed", qtensor.slab_payload.contiguous())
+            self.register_buffer("w_scales", qtensor.row_scales.contiguous())
+        elif isinstance(qtensor, FRK1TensorRecord) and qtensor.extra_meta.get("storage") == "fp8_row":
+            self.mode = FrankMode.FP8_BLK128
+            self.fp8_storage = "fp8_row"
+            self.out_features, self.in_features = int(qtensor.logical_shape[0]), int(qtensor.logical_shape[1])
+            self.fusion_group = int(qtensor.fusion_group)
+            bmap = {b.name: b.tensor for b in qtensor.blobs}
+            self.register_buffer("w_packed", bmap["w_fp8"].contiguous())
+            self.register_buffer("w_scales", bmap["w_scales"].contiguous())
+        elif isinstance(qtensor, FRK1TensorRecord) and qtensor.extra_meta.get("storage") == "fp8_block":
+            self.mode = FrankMode.FP8_BLK128
+            self.fp8_storage = "fp8_block"
+            blk = qtensor.extra_meta.get("block_size", [128, 128])
+            self.fp8_block_size = (int(blk[0]), int(blk[1]))
+            self.out_features, self.in_features = int(qtensor.logical_shape[0]), int(qtensor.logical_shape[1])
+            self.fusion_group = int(qtensor.fusion_group)
+            bmap = {b.name: b.tensor for b in qtensor.blobs}
+            self.register_buffer("w_packed", bmap["w_fp8"].contiguous())
+            self.register_buffer("w_scales", bmap["weight_scale_inv"].contiguous())
+        else:
+            raise TypeError(f"Unsupported qtensor for FrankLinear: {type(qtensor).__name__}")
+
+        if bias is not None:
+            b_clean = bias.detach().contiguous()
+            assert_finite_weight(b_clean, "bias")
+            self.register_buffer("bias", b_clean)
+        else:
+            self.register_buffer("bias", None)
+        self.compensator: Optional[nn.Module] = compensator
+
+        # Load-time finite validation for floating-point scale buffers (never on hot forward!)
+        if self.w_scales.is_floating_point():
+            assert_finite_weight(self.w_scales, "w_scales")
+
+        self._mode_int: int = int(self.mode)
+        self._is_cuda_triton: bool = False
+        self._fp8_block_triton_ok: bool = (
+            self.mode == FrankMode.FP8_BLK128
+            and self.fp8_storage == "fp8_block"
+            and (self.fp8_block_size[1] % 16 == 0)
+        )
+        self._refresh_dispatch_flags()
+
+    def _refresh_dispatch_flags(self) -> None:
+        w = self._buffers.get("w_packed", None)
+        if w is None or not w.is_cuda:
+            self._is_cuda_triton = False
+            return
+        want = triton_available(w.device) if self.use_triton is None else (bool(self.use_triton) and triton_available(w.device))
+        self._is_cuda_triton = want
+
+    def _apply(self, fn):
+        res = super()._apply(fn)
+        self._refresh_dispatch_flags()
+        return res
+
+    def _as_typed_weight(self) -> Any:
+        if self.mode == FrankMode.MODE_N_NVFP4:
+            return NVFP4Tensor(
+                w_packed=self.w_packed,
+                w_scales=self.w_scales,
+                s_global=self.s_global,
+                shape=(self.out_features, self.in_features),
+                fusion_group=self.fusion_group,
+                group_size=self.group_size,
+            )
+        if self.mode == FrankMode.MODE_N_INT4_G128:
+            return INT4Uint4b8Tensor(
+                w_packed=self.w_packed,
+                w_scales=self.w_scales,
+                shape=(self.out_features, self.in_features),
+                group_size=self.group_size,
+                fusion_group=self.fusion_group,
+            )
+        if self.mode in (FrankMode.MODE_M_MXFP4_H32, FrankMode.MODE_M_MXFP6_H32):
+            return MXTensor(
+                w_packed=self.w_packed,
+                w_scales=self.w_scales,
+                shape=(self.out_features, self.in_features),
+                rot_seed=self.rot_seed,
+                bits=self.mx_bits,
+                group_size=self.group_size,
+                fusion_group=self.fusion_group,
+                mode=self.mode,
+            )
+        if self.mode == FrankMode.MODE_C_SLAB:
+            return ModeCSlabTensor(
+                slab_payload=self.w_packed,
+                row_scales=self.w_scales,
+                shape=(self.out_features, self.in_features),
+                n16=self.mode_c_n16,
+                unpadded_expert_bytes=self.mode_c_unpadded_bytes,
+                slab_stride_bytes=self.mode_c_slab_stride,
+            )
+        return None
+
+    def set_bias(self, bias: Optional[torch.Tensor]) -> None:
+        if bias is None:
+            self.bias = None
+        else:
+            dev = self.w_packed.device
+            b_clean = bias.detach().to(device=dev).contiguous()
+            assert_finite_weight(b_clean, "bias")
+            self.bias = b_clean
+
+    def counted_bytes(self) -> int:
+        total = self.w_packed.numel() * self.w_packed.element_size()
+        total += self.w_scales.numel() * self.w_scales.element_size()
+        if self.mode == FrankMode.MODE_N_NVFP4:
+            total += 4
+        if self.bias is not None:
+            total += self.bias.numel() * self.bias.element_size()
+        if self.compensator is not None and hasattr(self.compensator, "counted_bytes"):
+            total += int(self.compensator.counted_bytes())
+        return int(total)
+
+    def effective_bpw(self) -> float:
+        return 8.0 * self.counted_bytes() / float(self.out_features * self.in_features)
+
+    def dequantize_weight(self, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        if self.mode == FrankMode.MODE_N_NVFP4:
+            return dequantize_nvfp4(self._as_typed_weight(), dtype=dtype)
+        if self.mode == FrankMode.MODE_N_INT4_G128:
+            return dequantize_int4_uint4b8(self._as_typed_weight(), dtype=dtype)
+        if self.mode in (FrankMode.MODE_M_MXFP4_H32, FrankMode.MODE_M_MXFP6_H32):
+            return dequantize_mx(self._as_typed_weight(), dtype=dtype, undo_rotation=True)
+        if self.mode == FrankMode.MODE_C_SLAB:
+            return dequantize_mode_c(self._as_typed_weight(), dtype=dtype)
+        if self.mode == FrankMode.FP8_BLK128:
+            if self.fp8_storage == "fp8_block":
+                from .hf_quantize import dequantize_native_fp8_block
+
+                w_e4m3 = self.w_packed.view(torch.float8_e4m3fn)
+                return dequantize_native_fp8_block(
+                    w_e4m3, self.w_scales, block_size=self.fp8_block_size, dtype=dtype
+                )
+            return _dequantize_signed_e4m3_rows(self.w_packed, self.w_scales).to(dtype)
+        raise RuntimeError(f"Unexpected FrankLinear mode: {self.mode}")
+
+    def _forward_base(self, x: torch.Tensor, validate_inputs: bool = False) -> torch.Tensor:
+        if validate_inputs:
+            assert_finite_weight(x, "x")
+        is_2d = x.ndim == 2
+        x2d = x if is_2d else x.reshape(-1, self.in_features)
+        m = x2d.shape[0]
+        bias = self.bias
+
+        # Ultra-fast CUDA-graph-safe Triton decode/verify path (M=1..16, Law 6 bit-exact, zero syncs)
+        if self._is_cuda_triton and m <= 16:
+            if not x2d.is_contiguous():
+                x2d = x2d.contiguous()
+            mi = self._mode_int
+            if mi == 1:  # MODE_N_NVFP4
+                y = fast_nvfp4_gemv(
+                    x2d, self.w_packed, self.w_scales, self.s_global, self.out_features, self.in_features, bias=bias
+                )
+                return y if is_2d else y.reshape(*x.shape[:-1], self.out_features)
+            if mi == 2:  # MODE_N_INT4_G128
+                y = fast_int4_gemv(
+                    x2d, self.w_packed, self.w_scales, self.group_size, self.out_features, self.in_features, bias=bias
+                )
+                return y if is_2d else y.reshape(*x.shape[:-1], self.out_features)
+            if mi == 3:  # MODE_M_MXFP4_H32
+                y = fast_mxfp4_gemv(
+                    x2d, self.w_packed, self.w_scales, self.rot_seed, self.out_features, self.in_features, bias=bias
+                )
+                return y if is_2d else y.reshape(*x.shape[:-1], self.out_features)
+            if mi == 4:  # MODE_M_MXFP6_H32
+                y = fast_mxfp6_gemv(
+                    x2d, self.w_packed, self.w_scales, self.rot_seed, self.out_features, self.in_features, bias=bias
+                )
+                return y if is_2d else y.reshape(*x.shape[:-1], self.out_features)
+            if mi == 0:  # FP8_BLK128 (fp8_row or fp8_block)
+                if self.fp8_storage == "fp8_row":
+                    y = fast_fp8_row_gemv(
+                        x2d, self.w_packed, self.w_scales, self.out_features, self.in_features, bias=bias
+                    )
+                    return y if is_2d else y.reshape(*x.shape[:-1], self.out_features)
+                if self._fp8_block_triton_ok:
+                    y = fast_fp8_block_gemv(
+                        x2d,
+                        self.w_packed,
+                        self.w_scales,
+                        self.fp8_block_size[0],
+                        self.fp8_block_size[1],
+                        self.out_features,
+                        self.in_features,
+                        bias=bias,
+                    )
+                    return y if is_2d else y.reshape(*x.shape[:-1], self.out_features)
+            if mi == 5:  # MODE_C_SLAB
+                y = fast_mode_c_gemv(
+                    x2d, self.w_packed, self.w_scales, self.mode_c_n16, self.out_features, self.in_features, bias=bias
+                )
+                return y if is_2d else y.reshape(*x.shape[:-1], self.out_features)
+
+        orig_shape = x.shape
+
+        # Mode-N and Mode-M: CPU / non-Triton M=1..16 bit-consistent verify, or prefill M > 16 GEMM
+        if self.mode in (
+            FrankMode.MODE_N_NVFP4,
+            FrankMode.MODE_N_INT4_G128,
+            FrankMode.MODE_M_MXFP4_H32,
+            FrankMode.MODE_M_MXFP6_H32,
+        ):
+            tw = self._as_typed_weight()
+            if m <= 16:
+                return spec_verify_linear(
+                    x, tw, bias=bias, use_triton=self.use_triton, validate_inputs=validate_inputs
+                )
+            if self.mode in (FrankMode.MODE_M_MXFP4_H32, FrankMode.MODE_M_MXFP6_H32):
+                if self._is_cuda_triton:
+                    x_rot = fast_block_u32_triton(x2d if x2d.is_contiguous() else x2d.contiguous(), self.rot_seed)
+                else:
+                    x_rot = apply_block_u32(x2d.to(torch.float32), rot_seed=self.rot_seed)
+                w_rot = dequantize_mx(tw, dtype=torch.float32, undo_rotation=False, validate=False)
+                y = F.linear(x_rot, w_rot, bias.to(torch.float32) if bias is not None else None)
+            else:
+                w_f = (
+                    dequantize_nvfp4(tw, dtype=x.dtype, validate=False)
+                    if self.mode == FrankMode.MODE_N_NVFP4
+                    else dequantize_int4_uint4b8(tw, dtype=x.dtype)
+                )
+                b_cast = bias.to(x.dtype) if bias is not None else None
+                y = F.linear(x2d, w_f, b_cast)
+            return y.reshape(*orig_shape[:-1], self.out_features).to(x.dtype)
+
+        if self.mode == FrankMode.MODE_C_SLAB:
+            w_f = dequantize_mode_c(self._as_typed_weight(), dtype=torch.float32).to(device=x.device)
+            if m <= 16:
+                y = _bit_exact_row_gemv(x2d, w_f, bias=bias)
+            else:
+                y = F.linear(x2d.to(torch.float32), w_f, bias.to(torch.float32) if bias is not None else None)
+            return y.reshape(*orig_shape[:-1], self.out_features).to(x.dtype)
+
+        if self.mode == FrankMode.FP8_BLK128:
+            w_f = self.dequantize_weight(dtype=torch.float32).to(device=x.device)
+            if m <= 16:
+                y = _bit_exact_row_gemv(x2d, w_f, bias=bias)
+            else:
+                y = F.linear(x2d.to(torch.float32), w_f, bias.to(torch.float32) if bias is not None else None)
+            return y.reshape(*orig_shape[:-1], self.out_features).to(x.dtype)
+
+        raise RuntimeError(f"Unsupported FrankLinear mode: {self.mode}")
+
+    def forward(self, x: torch.Tensor, validate_inputs: bool = False) -> torch.Tensor:
+        y = self._forward_base(x, validate_inputs=validate_inputs)
+        if self.compensator is not None:
+            y = y + self.compensator(x)
+        return y
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"mode={self.mode.name}, fusion_group={self.fusion_group}, "
+            f"bpw={self.effective_bpw():.3f}, bias={self.bias is not None}"
+        )
+
+
+class ZipfMCKPLMHead(nn.Module):
+    """Drop-in tiered `lm_head` backed by `ZipfMCKPVocab` with UniSpec Tier-0 fast path."""
+
+    def __init__(
+        self,
+        vocab: ZipfMCKPVocab,
+        bias: Optional[torch.Tensor] = None,
+        use_triton: Optional[bool] = None,
+    ) -> None:
+        super().__init__()
+        self.vocab_size, self.hidden_size = int(vocab.shape[0]), int(vocab.shape[1])
+        self.out_features = self.vocab_size
+        self.in_features = self.hidden_size
+        self.tier0_dtype = str(vocab.tier0_dtype)
+        self.tier_offsets = tuple(int(x) for x in vocab.allocation.tier_offsets)
+        self.use_triton = use_triton
+
+        self.register_buffer("perm", vocab.allocation.perm.to(torch.int64).contiguous())
+        self.register_buffer("inv_perm", vocab.allocation.inv_perm.to(torch.int64).contiguous())
+        self.register_buffer("tier0_weight", vocab.tier0_weight.contiguous())
+        if vocab.tier0_scales is not None:
+            self.register_buffer("tier0_scales", vocab.tier0_scales.contiguous())
+        else:
+            self.register_buffer("tier0_scales", None)
+
+        if vocab.tier1_weight is not None:
+            self.tier1_linear: Optional[FrankLinear] = FrankLinear(vocab.tier1_weight, use_triton=use_triton)
+        else:
+            self.tier1_linear = None
+
+        if vocab.tier2_weight is not None:
+            self.tier2_linear: Optional[FrankLinear] = FrankLinear(vocab.tier2_weight, use_triton=use_triton)
+        else:
+            self.tier2_linear = None
+
+        if bias is not None:
+            b_clean = bias.detach().contiguous()
+            assert_finite_weight(b_clean, "bias")
+            self.register_buffer("bias", b_clean)
+        else:
+            self.register_buffer("bias", None)
+
+        if self.tier0_weight.is_floating_point() and self.tier0_weight.numel() > 0:
+            assert_finite_weight(self.tier0_weight, "tier0_weight")
+        if self.tier0_scales is not None and self.tier0_scales.numel() > 0:
+            assert_finite_weight(self.tier0_scales, "tier0_scales")
+
+        # Pre-sliced contiguous permutation index views per tier (zero per-token slicing/cat/index_select!)
+        o0, o1, o2, o3 = self.tier_offsets
+        self._o1 = o1
+        self._o2 = o2
+        self._n0 = o1 - o0
+        self._n1 = o2 - o1
+        self._n2 = o3 - o2
+        self.register_buffer("_perm_t0", self.perm[o0:o1].contiguous(), persistent=False)
+        self.register_buffer("_perm_t1", self.perm[o1:o2].contiguous(), persistent=False)
+        self.register_buffer("_perm_t2", self.perm[o2:o3].contiguous(), persistent=False)
+
+        # Pre-cached tier metadata for zero-lookup hot decode & embed_lookup
+        if self.tier1_linear is not None:
+            if self.tier1_linear.mode == FrankMode.MODE_N_NVFP4:
+                self._t1_kind = 1
+            elif self.tier1_linear.mode == FrankMode.MODE_N_INT4_G128:
+                self._t1_kind = 2
+            else:
+                self._t1_kind = 0
+        else:
+            self._t1_kind = 0
+        self._t2_n8 = (self.tier2_linear.mode_c_n16 // 2) if self.tier2_linear is not None else 0
+        self._is_cuda_triton: bool = False
+        self._refresh_dispatch_flags()
+
+    def _refresh_dispatch_flags(self) -> None:
+        p = self._buffers.get("inv_perm", None)
+        if p is None or not p.is_cuda:
+            self._is_cuda_triton = False
+            return
+        want = triton_available(p.device) if self.use_triton is None else (bool(self.use_triton) and triton_available(p.device))
+        self._is_cuda_triton = want
+
+    def _apply(self, fn):
+        res = super()._apply(fn)
+        self._refresh_dispatch_flags()
+        return res
+
+    @property
+    def n_tier0(self) -> int:
+        return self._n0
+
+    @property
+    def n_tier1(self) -> int:
+        return self._n1
+
+    @property
+    def n_tier2(self) -> int:
+        return self._n2
+
+    @property
+    def tier0_vocab_ids(self) -> torch.Tensor:
+        return self._perm_t0
+
+    def set_bias(self, bias: Optional[torch.Tensor]) -> None:
+        if bias is None:
+            self.bias = None
+        else:
+            b_clean = bias.detach().to(device=self.tier0_weight.device).contiguous()
+            assert_finite_weight(b_clean, "bias")
+            self.bias = b_clean
+
+    def counted_bytes(self) -> int:
+        total = self.tier0_weight.numel() * self.tier0_weight.element_size()
+        if self.tier0_scales is not None:
+            total += self.tier0_scales.numel() * self.tier0_scales.element_size()
+        if self.tier1_linear is not None:
+            total += self.tier1_linear.counted_bytes()
+        if self.tier2_linear is not None:
+            total += self.tier2_linear.counted_bytes()
+        total += self.perm.numel() * 4 * 2
+        if self.bias is not None:
+            total += self.bias.numel() * self.bias.element_size()
+        return int(total)
+
+    def _dequant_tier0(self, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        if self._n0 == 0:
+            return torch.empty((0, self.hidden_size), device=self.tier0_weight.device, dtype=dtype)
+        if self.tier0_dtype == "bf16":
+            return self.tier0_weight.to(dtype)
+        assert self.tier0_scales is not None
+        return _dequantize_signed_e4m3_rows(self.tier0_weight, self.tier0_scales).to(dtype)
+
+    def forward_hot_only(self, hidden: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """UniSpec HotVocabHead fast path: compute logits ONLY for lossless Tier-0 rows."""
+        is_2d = hidden.ndim == 2
+        x2d = hidden if is_2d else hidden.reshape(-1, self.hidden_size)
+        if self._is_cuda_triton and x2d.shape[0] <= 16 and self._n0 > 0 and self.tier0_dtype == "fp8":
+            if not x2d.is_contiguous():
+                x2d = x2d.contiguous()
+            logits = fast_fp8_row_gemv(
+                x2d, self.tier0_weight, self.tier0_scales, self._n0, self.hidden_size
+            )
+            return (logits if is_2d else logits.reshape(*hidden.shape[:-1], self._n0)), self._perm_t0
+        orig_shape = hidden.shape
+        w0 = self._dequant_tier0(dtype=torch.float32)
+        if x2d.shape[0] <= 16:
+            logits = _bit_exact_row_gemv(x2d, w0)
+        else:
+            logits = F.linear(x2d.to(torch.float32), w0)
+        return logits.reshape(*orig_shape[:-1], self._n0).to(hidden.dtype), self._perm_t0
+
+    def embed_lookup(self, input_ids: torch.Tensor, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+        """Row-sparse embedding lookup for tied `embed_tokens` (O(seq_len), CUDA-graph safe on GPU)."""
+        orig_shape = input_ids.shape
+        # Fast GPU-branched Triton path: ZERO host syncs (.any()), 100% CUDA-graph capture safe!
+        if self._is_cuda_triton and input_ids.is_cuda and (self.tier1_linear is None or self._t1_kind in (1, 2)):
+            flat_ids = input_ids.reshape(-1)
+            if flat_ids.dtype != torch.int64:
+                flat_ids = flat_ids.to(torch.int64)
+            if not flat_ids.is_contiguous():
+                flat_ids = flat_ids.contiguous()
+            t1 = self.tier1_linear
+            t2 = self.tier2_linear
+            out = fast_zipf_embed_lookup(
+                flat_ids=flat_ids,
+                inv_perm=self.inv_perm,
+                hidden_size=self.hidden_size,
+                o1=self._o1,
+                o2=self._o2,
+                tier0_dtype=self.tier0_dtype,
+                tier0_weight=self.tier0_weight,
+                tier0_scales=self.tier0_scales,
+                t1_kind=self._t1_kind,
+                t1_packed=t1.w_packed if t1 is not None else None,
+                t1_scales=t1.w_scales if t1 is not None else None,
+                t1_s_global=t1.s_global if t1 is not None else 1.0,
+                t1_group_size=t1.group_size if t1 is not None else 16,
+                t2_n8=self._t2_n8,
+                t2_slab=t2.w_packed if t2 is not None else None,
+                t2_scales=t2.w_scales if t2 is not None else None,
+                out_dtype=dtype,
+            )
+            return out.reshape(*orig_shape, self.hidden_size)
+
+        flat_ids = input_ids.reshape(-1).to(device=self.inv_perm.device, dtype=torch.long)
+        pos = self.inv_perm[flat_ids]  # contiguous position in [0, V)
+        o0, o1, o2, _o3 = self.tier_offsets
+
+        out = torch.empty((flat_ids.numel(), self.hidden_size), device=self.tier0_weight.device, dtype=torch.float32)
+
+        m0 = pos < o1
+        if m0.any():
+            idx0 = pos[m0]
+            if self.tier0_dtype == "bf16":
+                out[m0] = self.tier0_weight[idx0].to(torch.float32)
+            else:
+                assert self.tier0_scales is not None
+                out[m0] = _dequantize_signed_e4m3_rows(self.tier0_weight[idx0], self.tier0_scales[idx0])
+
+        m1 = (pos >= o1) & (pos < o2)
+        if m1.any() and self.tier1_linear is not None:
+            idx1 = pos[m1] - o1
+            t1 = self.tier1_linear
+            if t1.mode == FrankMode.MODE_N_NVFP4:
+                sub = NVFP4Tensor(
+                    w_packed=t1.w_packed[idx1],
+                    w_scales=t1.w_scales[idx1],
+                    s_global=t1.s_global,
+                    shape=(int(idx1.numel()), self.hidden_size),
+                    group_size=t1.group_size,
+                )
+                out[m1] = dequantize_nvfp4(sub, dtype=torch.float32)
+            elif t1.mode == FrankMode.MODE_N_INT4_G128:
+                sub = INT4Uint4b8Tensor(
+                    w_packed=t1.w_packed[idx1],
+                    w_scales=t1.w_scales[idx1],
+                    shape=(int(idx1.numel()), self.hidden_size),
+                    group_size=t1.group_size,
+                )
+                out[m1] = dequantize_int4_uint4b8(sub, dtype=torch.float32)
+            else:
+                out[m1] = t1.dequantize_weight(dtype=torch.float32)[idx1]
+
+        m2 = pos >= o2
+        if m2.any() and self.tier2_linear is not None:
+            idx2 = pos[m2] - o2
+            t2 = self.tier2_linear
+            n8 = t2.mode_c_n16 // 2
+            row_bits = (self.hidden_size // 8) * n8
+            if row_bits % 8 == 0:
+                from .mode_c import SLAB_ALIGNMENT_BYTES, pad_to_4kib
+
+                row_bytes = row_bits // 8
+                raw_2d = t2.w_packed[0, : t2.out_features * row_bytes].reshape(t2.out_features, row_bytes)
+                sub_bytes = raw_2d[idx2].reshape(-1)
+                sub_unpadded = int(sub_bytes.numel())
+                sub_stride = pad_to_4kib(sub_unpadded)
+                sub_slab = torch.zeros((1, sub_stride), device=t2.w_packed.device, dtype=torch.uint8)
+                sub_slab[0, :sub_unpadded] = sub_bytes
+                sub_scales = t2.w_scales[:, idx2]
+                sub_mc = ModeCSlabTensor(
+                    slab_payload=sub_slab,
+                    row_scales=sub_scales,
+                    shape=(int(idx2.numel()), self.hidden_size),
+                    n16=t2.mode_c_n16,
+                    unpadded_expert_bytes=sub_unpadded,
+                    slab_stride_bytes=sub_stride,
+                )
+                out[m2] = dequantize_mode_c(sub_mc, dtype=torch.float32)
+            else:
+                out[m2] = t2.dequantize_weight(dtype=torch.float32)[idx2]
+
+        return out.reshape(*orig_shape, self.hidden_size).to(dtype)
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        is_2d = hidden.ndim == 2
+        x2d = hidden if is_2d else hidden.reshape(-1, self.hidden_size)
+        m = x2d.shape[0]
+
+        # Fast CUDA-graph-safe fused direct-scatter decode path (M=1..16):
+        # Zero torch.cat, zero index_select, zero Mode-C dense dequant, zero host syncs!
+        if self._is_cuda_triton and m <= 16:
+            if not x2d.is_contiguous():
+                x2d = x2d.contiguous()
+            out = torch.empty((m, self.vocab_size), device=x2d.device, dtype=x2d.dtype)
+            bias = self.bias
+
+            if self._n0 > 0:
+                if self.tier0_dtype == "fp8":
+                    fast_fp8_row_gemv(
+                        x2d,
+                        self.tier0_weight,
+                        self.tier0_scales,
+                        self._n0,
+                        self.hidden_size,
+                        bias=bias,
+                        out=out,
+                        dest_idx=self._perm_t0,
+                    )
+                else:
+                    w0 = self.tier0_weight
+                    y0 = _bit_exact_row_gemv(x2d, w0.to(torch.float32)).to(x2d.dtype)
+                    if bias is not None:
+                        y0 = y0 + bias.index_select(0, self._perm_t0).to(x2d.dtype)
+                    out.index_copy_(1, self._perm_t0, y0)
+
+            t1 = self.tier1_linear
+            if t1 is not None:
+                if self._t1_kind == 1:
+                    fast_nvfp4_gemv(
+                        x2d,
+                        t1.w_packed,
+                        t1.w_scales,
+                        t1.s_global,
+                        self._n1,
+                        self.hidden_size,
+                        bias=bias,
+                        out=out,
+                        dest_idx=self._perm_t1,
+                    )
+                elif self._t1_kind == 2:
+                    fast_int4_gemv(
+                        x2d,
+                        t1.w_packed,
+                        t1.w_scales,
+                        t1.group_size,
+                        self._n1,
+                        self.hidden_size,
+                        bias=bias,
+                        out=out,
+                        dest_idx=self._perm_t1,
+                    )
+                else:
+                    y1 = t1(x2d).to(x2d.dtype)
+                    if bias is not None:
+                        y1 = y1 + bias.index_select(0, self._perm_t1).to(x2d.dtype)
+                    out.index_copy_(1, self._perm_t1, y1)
+
+            t2 = self.tier2_linear
+            if t2 is not None:
+                fast_mode_c_gemv(
+                    x2d,
+                    t2.w_packed,
+                    t2.w_scales,
+                    t2.mode_c_n16,
+                    self._n2,
+                    self.hidden_size,
+                    bias=bias,
+                    out=out,
+                    dest_idx=self._perm_t2,
+                )
+
+            return out if is_2d else out.reshape(*hidden.shape[:-1], self.vocab_size)
+
+        orig_shape = hidden.shape
+        chunks = []
+        if self._n0 > 0:
+            w0 = self._dequant_tier0(dtype=torch.float32)
+            if m <= 16:
+                chunks.append(_bit_exact_row_gemv(x2d, w0))
+            else:
+                chunks.append(F.linear(x2d.to(torch.float32), w0))
+        if self.tier1_linear is not None:
+            chunks.append(self.tier1_linear(x2d).to(torch.float32))
+        if self.tier2_linear is not None:
+            chunks.append(self.tier2_linear(x2d).to(torch.float32))
+
+        ordered = torch.cat(chunks, dim=-1)
+        logits = ordered.index_select(-1, self.inv_perm)
+        if self.bias is not None:
+            logits = logits + self.bias.to(device=logits.device, dtype=torch.float32)
+        return logits.reshape(*orig_shape[:-1], self.vocab_size).to(hidden.dtype)
+
+    def extra_repr(self) -> str:
+        return (
+            f"vocab_size={self.vocab_size}, hidden_size={self.hidden_size}, "
+            f"tiers=({self.n_tier0}, {self.n_tier1}, {self.n_tier2})"
+        )
+
+
+class FrankZipfEmbedding(nn.Module):
+    """Tied `nn.Embedding` sharing weights directly with `ZipfMCKPLMHead` (zero extra VRAM)."""
+
+    def __init__(self, lm_head: ZipfMCKPLMHead, dtype: torch.dtype = torch.bfloat16) -> None:
+        super().__init__()
+        self._lm_head_ref = [lm_head]  # avoid double-registering buffers in state_dict
+        self.num_embeddings = lm_head.vocab_size
+        self.embedding_dim = lm_head.hidden_size
+        self.out_dtype = dtype
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self._lm_head_ref[0].embed_lookup(input_ids, dtype=self.out_dtype)
+
+    def extra_repr(self) -> str:
+        return f"num_embeddings={self.num_embeddings}, embedding_dim={self.embedding_dim}, tied_to=ZipfMCKPLMHead"
+
+
+class FrankLinearEmbedding(nn.Module):
+    """Tied `nn.Embedding` sharing weights with a `FrankLinear` `lm_head` (e.g. FP8 `--no-zipf-mckp`)."""
+
+    def __init__(self, lm_head: FrankLinear, dtype: torch.dtype = torch.bfloat16) -> None:
+        super().__init__()
+        self._lm_head_ref = [lm_head]  # avoid double-registering buffers
+        self.num_embeddings = lm_head.out_features
+        self.embedding_dim = lm_head.in_features
+        self.out_dtype = dtype
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        lm = self._lm_head_ref[0]
+        orig_shape = input_ids.shape
+        if (
+            lm._is_cuda_triton
+            and input_ids.is_cuda
+            and lm.mode == FrankMode.FP8_BLK128
+            and lm.fp8_storage == "fp8_row"
+        ):
+            flat_ids = input_ids.reshape(-1)
+            if flat_ids.dtype != torch.int64:
+                flat_ids = flat_ids.to(torch.int64)
+            if not flat_ids.is_contiguous():
+                flat_ids = flat_ids.contiguous()
+            rows = fast_fp8_row_embed_lookup(
+                flat_ids, lm.w_packed, lm.w_scales, self.embedding_dim, self.out_dtype
+            )
+            return rows.reshape(*orig_shape, self.embedding_dim)
+        flat_ids = input_ids.reshape(-1).to(device=lm.w_packed.device, dtype=torch.long)
+        if lm.mode == FrankMode.FP8_BLK128:
+            rows = _dequantize_signed_e4m3_rows(lm.w_packed[flat_ids], lm.w_scales[flat_ids])
+        else:
+            rows = lm.dequantize_weight(dtype=torch.float32)[flat_ids]
+        return rows.reshape(*orig_shape, self.embedding_dim).to(device=input_ids.device, dtype=self.out_dtype)
+
+    def extra_repr(self) -> str:
+        return f"num_embeddings={self.num_embeddings}, embedding_dim={self.embedding_dim}, tied_to=FrankLinear"
+
+
+class FrankHostMmapEmbedding(nn.Module):
+    """4-bit row-quantized Engram / PLE lookup table backed by host-OS `mmap` (0 B GPU VRAM).
+
+    Reads only the O(seq_len) queried rows directly from the 4 KiB-aligned FRK1
+    file via `mmap.mmap`, dequantizes on host, and transfers only the tiny active
+    embeddings to `input_ids.device` (cutting 20B Engram tables ~3.5x on disk
+    with 0 bytes resident on GPU VRAM).
+    """
+
+    def __init__(
+        self,
+        frk1_path: Union[str, Path],
+        w_packed_abs_offset: int,
+        w_packed_nbytes: int,
+        w_scales_abs_offset: int,
+        w_scales_nbytes: int,
+        num_embeddings: int,
+        embedding_dim: int,
+        group_size: int = 128,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        super().__init__()
+        self.frk1_path = str(frk1_path)
+        self.num_embeddings = int(num_embeddings)
+        self.embedding_dim = int(embedding_dim)
+        self.group_size = int(group_size)
+        self.out_dtype = dtype
+        self._packed_off = int(w_packed_abs_offset)
+        self._packed_nbytes = int(w_packed_nbytes)
+        self._scales_off = int(w_scales_abs_offset)
+        self._scales_nbytes = int(w_scales_nbytes)
+
+        self._fh = open(self.frk1_path, "rb")
+        self._mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
+        self._packed_view = np.frombuffer(
+            self._mm, dtype=np.uint8, count=self._packed_nbytes, offset=self._packed_off
+        ).reshape(self.num_embeddings, self.embedding_dim // 2)
+        self._scales_view = np.frombuffer(
+            self._mm,
+            dtype=np.float16,
+            count=self._scales_nbytes // 2,
+            offset=self._scales_off,
+        ).reshape(self.num_embeddings, self.embedding_dim // self.group_size)
+
+    def close(self) -> None:
+        if getattr(self, "_mm", None) is not None:
+            self._packed_view = None
+            self._scales_view = None
+            self._mm.close()
+            self._mm = None
+        if getattr(self, "_fh", None) is not None:
+            self._fh.close()
+            self._fh = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        orig_shape = input_ids.shape
+        out_dev = input_ids.device
+        idx_np = input_ids.detach().to("cpu", dtype=torch.int64).reshape(-1).numpy()
+        p_rows = torch.from_numpy(self._packed_view[idx_np].copy())
+        s_rows = torch.from_numpy(self._scales_view[idx_np].copy())
+        sub = INT4Uint4b8Tensor(
+            w_packed=p_rows,
+            w_scales=s_rows,
+            shape=(int(idx_np.shape[0]), self.embedding_dim),
+            group_size=self.group_size,
+        )
+        emb = dequantize_int4_uint4b8(sub, dtype=self.out_dtype)
+        return emb.reshape(*orig_shape, self.embedding_dim).to(device=out_dev)
+
+    def extra_repr(self) -> str:
+        return (
+            f"num_embeddings={self.num_embeddings}, embedding_dim={self.embedding_dim}, "
+            f"group_size={self.group_size}, host_mmap=True, gpu_vram_bytes=0"
+        )
+
+
+def _set_module_by_name(root: nn.Module, qualname: str, new_mod: nn.Module) -> None:
+    parts = qualname.split(".")
+    parent = root
+    for p in parts[:-1]:
+        parent = getattr(parent, p)
+    setattr(parent, parts[-1], new_mod)
+
+
+def _get_module_by_name(root: nn.Module, qualname: str) -> nn.Module:
+    cur = root
+    for p in qualname.split("."):
+        cur = getattr(cur, p)
+    return cur
+
+
+def _reinit_nonpersistent_meta_buffers(model: nn.Module, device: torch.device) -> None:
+    """Re-initialize rotary `inv_freq` and any non-persistent meta buffers on `device`."""
+    for mod in model.modules():
+        has_meta_buf = any(b is not None and b.is_meta for b in mod._buffers.values())
+        if not has_meta_buf:
+            continue
+        # Handle HF RotaryEmbedding modules cleanly
+        if hasattr(mod, "rope_init_fn") and callable(mod.rope_init_fn):
+            try:
+                inv_freq, attn_scaling = mod.rope_init_fn(getattr(mod, "config", None), device=device)
+                if "inv_freq" in mod._buffers:
+                    mod.register_buffer("inv_freq", inv_freq.to(device), persistent=False)
+                if hasattr(mod, "original_inv_freq"):
+                    mod.original_inv_freq = inv_freq.to(device)
+                if hasattr(mod, "attention_scaling"):
+                    mod.attention_scaling = attn_scaling
+                continue
+            except Exception:
+                pass
+        # Fallback: compute standard inv_freq if module has dim/base or zero-init other meta buffers
+        for bname, buf in list(mod._buffers.items()):
+            if buf is None or not buf.is_meta:
+                continue
+            if bname == "inv_freq":
+                dim = int(buf.numel()) * 2
+                base = float(getattr(mod, "base", getattr(mod, "rope_theta", 10000.0)))
+                inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, device=device, dtype=torch.float32) / float(dim)))
+                mod.register_buffer(bname, inv_freq.to(dtype=buf.dtype), persistent=False)
+            else:
+                mod._buffers[bname] = torch.zeros(buf.shape, dtype=buf.dtype, device=device)
+
+
+def load_frank_model(
+    model_dir: Union[str, Path],
+    device: Union[str, torch.device] = "auto",
+    dtype: torch.dtype = torch.bfloat16,
+    verify_sha256: bool = True,
+    use_triton: Optional[bool] = None,
+    enable_cuda_graph: bool = False,
+    cuda_graph_max_cache_len: int = 2048,
+) -> nn.Module:
+    """Stream-load a Frank `.frk1` serving directory into a live HF CausalLM.
+
+    Zero BF16 full-weight peak spike:
+      1. Instantiates HF skeleton on `meta` device from `config.json`.
+      2. Streams tensors one-by-one from `model.frk1` (with streaming SHA-256).
+      3. Replaces quantized linears with `FrankLinear` and `lm_head` with `ZipfMCKPLMHead`
+         directly on `device`.
+      4. Exposes `model.k_proj_biases` and `model.absorbed_manifold_rv` for ManifoldKV.
+    """
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    mdir = Path(model_dir)
+    frk1_path = mdir / "model.frk1"
+    cfg_path = mdir / "config.json"
+    if not frk1_path.exists():
+        raise FileNotFoundError(f"FRK1 container not found: {frk1_path}")
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"HF config.json not found: {cfg_path}")
+
+    target_device = (
+        torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if device == "auto"
+        else torch.device(device)
+    )
+
+    # Read & SHA-256 verify header (streaming payload hash, zero full-file RAM buffer)
+    header_obj, payload_start, byte_report = read_frk1_header(frk1_path, verify_sha256=verify_sha256)
+    metadata = dict(header_obj.get("metadata", {}))
+    engram_mmap_entries: Dict[str, Dict[str, Any]] = {}
+    for tm in header_obj["tensors"]:
+        em = tm.get("extra_meta", {})
+        if em.get("role") == "engram_ple_4bit_mmap" and em.get("host_mmap_eligible"):
+            engram_mmap_entries[str(tm["name"])] = tm
+
+    # Load HF config cleanly without triggering HF's built-in unknown quantization_config error
+    raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw_cfg.pop("quantization_config", None)
+    model_type = raw_cfg.get("model_type")
+    if model_type is not None:
+        hf_config = AutoConfig.for_model(**raw_cfg)
+    else:
+        hf_config = AutoConfig.from_pretrained(str(mdir))
+    # Prevent transformers from trying to tie meta weights before streaming
+    orig_tie = bool(getattr(hf_config, "tie_word_embeddings", False))
+    hf_config.tie_word_embeddings = False
+
+    with torch.device("meta"):
+        model = AutoModelForCausalLM.from_config(hf_config, torch_dtype=dtype)
+
+    pending_biases: Dict[str, torch.Tensor] = {}
+    k_proj_biases_live: Dict[str, Dict[str, Any]] = {}
+    k_bias_meta = dict(metadata.get("k_proj_biases", {}))
+    arch_meta = dict(metadata.get("architecture", {}))
+
+    # Mount host-mmap 4-bit Engram / PLE tables directly (0 B RAM read, 0 B GPU VRAM!)
+    for tname, tm in engram_mmap_entries.items():
+        if not tname.endswith(".weight"):
+            continue
+        b_by_name = {b["name"]: b for b in tm["blobs"]}
+        wp = b_by_name["w_packed"]
+        ws = b_by_name["w_scales"]
+        mod_name = tname[: -len(".weight")]
+        mmap_emb = FrankHostMmapEmbedding(
+            frk1_path=frk1_path,
+            w_packed_abs_offset=payload_start + int(wp["rel_offset"]),
+            w_packed_nbytes=int(wp["nbytes"]),
+            w_scales_abs_offset=payload_start + int(ws["rel_offset"]),
+            w_scales_nbytes=int(ws["nbytes"]),
+            num_embeddings=int(tm["logical_shape"][0]),
+            embedding_dim=int(tm["logical_shape"][1]),
+            group_size=int(tm["group_size"]),
+            dtype=dtype,
+        )
+        _set_module_by_name(model, mod_name, mmap_emb)
+
+    # Stream remaining tensors one-by-one from model.frk1 directly onto target_device
+    for tname, obj in iter_frk1_tensors(
+        frk1_path,
+        verify_sha256=False,
+        reconstruct_typed=True,
+        skip_names=engram_mmap_entries.keys(),
+    ):
+        # Quantized linear weights -> replace nn.Linear with FrankLinear on target_device
+        if isinstance(obj, (NVFP4Tensor, INT4Uint4b8Tensor, MXTensor, ModeCSlabTensor)):
+            if not tname.endswith(".weight"):
+                continue
+            mod_name = tname[: -len(".weight")]
+            bias_t = pending_biases.pop(mod_name, None)
+            q_mod = FrankLinear(obj, bias=bias_t, use_triton=use_triton).to(target_device)
+            _set_module_by_name(model, mod_name, q_mod)
+            continue
+
+        # Zipf-MCKP lm_head -> replace with ZipfMCKPLMHead on target_device
+        if isinstance(obj, ZipfMCKPVocab):
+            mod_name = tname[: -len(".weight")] if tname.endswith(".weight") else tname
+            bias_t = pending_biases.pop(mod_name, None)
+            lm_mod = ZipfMCKPLMHead(obj, bias=bias_t, use_triton=use_triton).to(target_device)
+            _set_module_by_name(model, mod_name, lm_mod)
+            continue
+
+        # FRK1TensorRecord (FP8_row linear OR raw protected norm/bias/router/embed)
+        if isinstance(obj, FRK1TensorRecord):
+            storage = obj.extra_meta.get("storage", "raw")
+            role = obj.extra_meta.get("role", "raw")
+
+            if storage in ("fp8_row", "fp8_block") and tname.endswith(".weight"):
+                mod_name = tname[: -len(".weight")]
+                bias_t = pending_biases.pop(mod_name, None)
+                q_mod = FrankLinear(obj, bias=bias_t, use_triton=use_triton).to(target_device)
+                _set_module_by_name(model, mod_name, q_mod)
+                continue
+
+            raw_t = obj.blobs[0].tensor
+            # Preserve exact FP32 for routers & k_proj.bias (Law 5), else cast floats to target dtype
+            if role in ("fp32_router", "fp32_k_bias"):
+                t_dev = raw_t.to(device=target_device, dtype=torch.float32)
+            elif raw_t.is_floating_point():
+                t_dev = raw_t.to(device=target_device, dtype=dtype)
+            else:
+                t_dev = raw_t.to(device=target_device)
+
+            if tname in k_bias_meta:
+                entry = dict(k_bias_meta[tname])
+                entry["bias_fp32"] = raw_t.to(device=target_device, dtype=torch.float32)
+                k_proj_biases_live[tname] = entry
+
+            mod_name, _, attr_name = tname.rpartition(".")
+            if not mod_name:
+                continue
+            try:
+                mod = _get_module_by_name(model, mod_name)
+            except AttributeError:
+                continue
+
+            if attr_name == "bias":
+                if isinstance(mod, (FrankLinear, ZipfMCKPLMHead)):
+                    mod.set_bias(t_dev)
+                elif isinstance(mod, nn.Linear) and mod.weight.is_meta:
+                    # Bias arrived before quantized weight — hold until FrankLinear is constructed
+                    pending_biases[mod_name] = t_dev
+                else:
+                    mod.bias = nn.Parameter(t_dev, requires_grad=False)
+            elif attr_name == "weight":
+                if isinstance(mod, nn.Linear) and role == "fp32_router":
+                    mod.weight = nn.Parameter(t_dev, requires_grad=False)
+                else:
+                    mod.weight = nn.Parameter(t_dev, requires_grad=False)
+            else:
+                if attr_name in mod._parameters:
+                    mod._parameters[attr_name] = nn.Parameter(t_dev, requires_grad=False)
+                else:
+                    mod.register_buffer(attr_name, t_dev)
+
+    # Flush any remaining pending biases for unquantized linears (e.g. FP32 routers)
+    for mod_name, bias_t in pending_biases.items():
+        mod = _get_module_by_name(model, mod_name)
+        if isinstance(mod, (FrankLinear, ZipfMCKPLMHead)):
+            mod.set_bias(bias_t)
+        elif hasattr(mod, "bias"):
+            mod.bias = nn.Parameter(bias_t.to(target_device), requires_grad=False)
+
+    # Wire tied embed_tokens directly to lm_head (ZipfMCKPLMHead, FrankLinear FP8, or nn.Linear)
+    tied_src = arch_meta.get("tied_embed_tokens_source")
+    embed_name = arch_meta.get("embed_tokens_name")
+    lm_head_name = arch_meta.get("lm_head_name")
+    if tied_src and embed_name and lm_head_name:
+        lm_mod = _get_module_by_name(model, lm_head_name)
+        if isinstance(lm_mod, ZipfMCKPLMHead):
+            _set_module_by_name(model, embed_name, FrankZipfEmbedding(lm_mod, dtype=dtype))
+        elif isinstance(lm_mod, FrankLinear):
+            _set_module_by_name(model, embed_name, FrankLinearEmbedding(lm_mod, dtype=dtype))
+        elif hasattr(lm_mod, "weight") and lm_mod.weight is not None and not lm_mod.weight.is_meta:
+            emb_mod = _get_module_by_name(model, embed_name)
+            emb_mod.weight = nn.Parameter(lm_mod.weight.detach().to(device=target_device, dtype=dtype), requires_grad=False)
+
+    # Materialize any non-persistent meta buffers (e.g., rotary_emb.inv_freq)
+    _reinit_nonpersistent_meta_buffers(model, target_device)
+
+    # Ensure zero remaining meta parameters
+    leftover_meta = [n for n, p in model.named_parameters() if p.is_meta]
+    if leftover_meta:
+        raise RuntimeError(f"Unmaterialized meta parameters after loading {frk1_path}: {leftover_meta[:10]}")
+
+    hf_config.tie_word_embeddings = orig_tie
+    model.eval()
+
+    # Expose ManifoldKV & UniSpec co-design contracts on the live model instance
+    model.frank_metadata = metadata
+    model.frank_byte_report = byte_report
+    model.k_proj_biases = k_proj_biases_live
+    model.absorbed_manifold_rv = dict(metadata.get("absorbed_manifold_rv", {"enabled": False}))
+    model.frank_hot_vocab_ids = list(metadata.get("unispec_hot_vocab_ids", []))
+    if enable_cuda_graph and target_device.type == "cuda":
+        enable_cuda_graph_decode(model, max_cache_len=cuda_graph_max_cache_len, dtype=dtype)
+    return model
+
+
+class CUDAGraphDecodeRunner:
+    """Zero-overhead CUDA-graph 1-token decode runner backed by HF `StaticCache`.
+
+    Captures the full single-token forward pass (tied/untied embedding -> all
+    `FrankLinear` Triton GEMVs + in-place `StaticCache` KV update -> `ZipfMCKPLMHead`)
+    into one `torch.cuda.CUDAGraph` with zero host syncs and exact replay parity
+    against eager `StaticCache` decode.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        max_cache_len: int = 2048,
+        batch_size: int = 1,
+        device: Optional[Union[str, torch.device]] = None,
+        dtype: Optional[torch.dtype] = None,
+        warmup_steps: int = 3,
+    ) -> None:
+        self.model = model
+        self.max_cache_len = int(max_cache_len)
+        self.batch_size = int(batch_size)
+        self.warmup_steps = max(1, int(warmup_steps))
+
+        if device is None:
+            p = next((t for t in list(model.parameters()) + list(model.buffers()) if t is not None and not t.is_meta), None)
+            self.device = p.device if p is not None else torch.device("cuda")
+        else:
+            self.device = torch.device(device)
+        if self.device.type != "cuda":
+            raise ValueError(f"CUDAGraphDecodeRunner requires a CUDA device, got {self.device}")
+
+        if dtype is None:
+            fp = next(
+                (t.dtype for t in list(model.parameters()) + list(model.buffers()) if t is not None and t.is_floating_point()),
+                torch.bfloat16,
+            )
+            self.dtype = fp
+        else:
+            self.dtype = dtype
+
+        # Detect whether model.forward uses HF 5.x `cache=` or legacy `past_key_values=`
+        sig_params = inspect.signature(model.forward).parameters
+        self._cache_kwarg = "cache" if "cache" in sig_params else "past_key_values"
+
+        self.cache: Any = None
+        self._graph: Optional[torch.cuda.CUDAGraph] = None
+        self._static_input_ids: Optional[torch.Tensor] = None
+        self._static_position_ids: Optional[torch.Tensor] = None
+        self._static_attn_mask: Optional[torch.Tensor] = None
+        self._static_logits: Optional[torch.Tensor] = None
+        self._cur_pos: int = 0
+        self._captured: bool = False
+
+    @property
+    def is_captured(self) -> bool:
+        return self._captured
+
+    @property
+    def cur_pos(self) -> int:
+        return self._cur_pos
+
+    def _reset_static_cache_counters(self, zero_kv: bool = False) -> None:
+        if self.cache is None:
+            return
+        for lyr in getattr(self.cache, "layers", ()):
+            cl = getattr(lyr, "cumulative_length", None)
+            if isinstance(cl, torch.Tensor):
+                cl.zero_()
+            if zero_kv:
+                ks = getattr(lyr, "keys", None)
+                vs = getattr(lyr, "values", None)
+                if isinstance(ks, torch.Tensor):
+                    ks.zero_()
+                if isinstance(vs, torch.Tensor):
+                    vs.zero_()
+
+    def capture(self) -> "CUDAGraphDecodeRunner":
+        """Warmup on a side CUDA stream and capture the 1-token decode CUDA graph."""
+        from transformers import StaticCache
+
+        self.model.eval()
+        self.cache = StaticCache(config=self.model.config, max_cache_len=self.max_cache_len)
+        b = self.batch_size
+        dev = self.device
+
+        self._static_input_ids = torch.zeros((b, 1), device=dev, dtype=torch.long)
+        self._static_position_ids = torch.zeros((b, 1), device=dev, dtype=torch.long)
+        self._static_attn_mask = torch.full((b, 1, 1, self.max_cache_len), float("-inf"), device=dev, dtype=self.dtype)
+        self._static_attn_mask[..., 0] = 0.0
+
+        fwd_kwargs = {
+            "input_ids": self._static_input_ids,
+            "position_ids": self._static_position_ids,
+            "attention_mask": self._static_attn_mask,
+            self._cache_kwarg: self.cache,
+            "use_cache": True,
+        }
+
+        with torch.no_grad():
+            side_stream = torch.cuda.Stream(device=dev)
+            side_stream.wait_stream(torch.cuda.current_stream(dev))
+            with torch.cuda.stream(side_stream):
+                for _ in range(self.warmup_steps):
+                    self._reset_static_cache_counters(zero_kv=False)
+                    _ = self.model(**fwd_kwargs)
+            torch.cuda.current_stream(dev).wait_stream(side_stream)
+
+            self._reset_static_cache_counters(zero_kv=False)
+            self._graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self._graph):
+                out = self.model(**fwd_kwargs)
+                self._static_logits = out.logits
+
+        self._captured = True
+        self.reset()
+        return self
+
+    def reset(self) -> None:
+        """Reset KV cache tensors, positions, and static attention mask for a fresh sequence."""
+        self._reset_static_cache_counters(zero_kv=True)
+        self._cur_pos = 0
+        if self._static_attn_mask is not None:
+            self._static_attn_mask.fill_(float("-inf"))
+
+    def close(self) -> None:
+        """Deterministically release the CUDA graph, its private memory pool, and StaticCache."""
+        if self._graph is not None:
+            try:
+                self._graph.reset()
+            except Exception:
+                pass
+            self._graph = None
+        self._static_logits = None
+        self._static_input_ids = None
+        self._static_position_ids = None
+        self._static_attn_mask = None
+        self.cache = None
+        self._captured = False
+        self._cur_pos = 0
+        if getattr(self.model, "cuda_graph_runner", None) is self:
+            self.model.cuda_graph_runner = None
+
+    def __enter__(self) -> "CUDAGraphDecodeRunner":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def prefill(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Prefill (or append a multi-token chunk) into the runner's `StaticCache`."""
+        if not self._captured:
+            self.capture()
+        inp = input_ids if input_ids.device == self.device else input_ids.to(self.device)
+        seq_len = int(inp.shape[1])
+        if self._cur_pos + seq_len >= self.max_cache_len:
+            self.reset()
+        pos_ids = torch.arange(
+            self._cur_pos, self._cur_pos + seq_len, device=self.device, dtype=torch.long
+        ).unsqueeze(0).expand(int(inp.shape[0]), -1)
+        kwargs: Dict[str, Any] = {
+            "input_ids": inp,
+            "position_ids": pos_ids,
+            self._cache_kwarg: self.cache,
+            "use_cache": True,
+        }
+        with torch.no_grad():
+            out = self.model(**kwargs)
+        self._cur_pos += seq_len
+        assert self._static_attn_mask is not None
+        self._static_attn_mask[..., : self._cur_pos] = 0.0
+        return out.logits
+
+    def step(self, token_id: torch.Tensor) -> torch.Tensor:
+        """Execute ONE CUDA-graphed 1-token decode step (zero host syncs!) and return [B, 1, V] logits."""
+        if not self._captured or self._graph is None:
+            self.capture()
+        pos = self._cur_pos
+        if pos >= self.max_cache_len:
+            raise ValueError(
+                f"CUDAGraphDecodeRunner cache full: cur_pos={pos} >= max_cache_len={self.max_cache_len}"
+            )
+        assert self._static_input_ids is not None
+        assert self._static_position_ids is not None
+        assert self._static_attn_mask is not None
+        assert self._static_logits is not None
+
+        self._static_input_ids.copy_(token_id)
+        self._static_position_ids.fill_(pos)
+        self._static_attn_mask[..., pos] = 0.0
+        self._graph.replay()
+        self._cur_pos = pos + 1
+        return self._static_logits
+
+    def decode_tokens(
+        self,
+        start_token: torch.Tensor,
+        num_steps: int,
+    ) -> Tuple[torch.Tensor, float]:
+        """Run `num_steps` greedy autoregressive CUDA-graphed decode steps; return (tokens, tok_s)."""
+        if not self._captured:
+            self.capture()
+        next_tok = start_token if start_token.device == self.device else start_token.to(self.device)
+        if next_tok.ndim == 1:
+            next_tok = next_tok.unsqueeze(-1)
+        generated = torch.empty((self.batch_size, int(num_steps)), device=self.device, dtype=torch.long)
+
+        torch.cuda.synchronize(self.device)
+        t0 = time.perf_counter()
+        with torch.no_grad():
+            for i in range(int(num_steps)):
+                logits = self.step(next_tok)
+                next_tok = logits[:, -1, :].argmax(dim=-1, keepdim=True)
+                generated[:, i] = next_tok.squeeze(-1)
+        torch.cuda.synchronize(self.device)
+        dt = max(1e-6, time.perf_counter() - t0)
+        return generated, float(num_steps) / dt
+
+
+def enable_cuda_graph_decode(
+    model: nn.Module,
+    max_cache_len: int = 2048,
+    batch_size: int = 1,
+    dtype: Optional[torch.dtype] = None,
+    warmup_steps: int = 3,
+) -> CUDAGraphDecodeRunner:
+    """Capture and attach a `CUDAGraphDecodeRunner` onto `model.cuda_graph_runner`."""
+    runner = CUDAGraphDecodeRunner(
+        model,
+        max_cache_len=max_cache_len,
+        batch_size=batch_size,
+        dtype=dtype,
+        warmup_steps=warmup_steps,
+    ).capture()
+    model.cuda_graph_runner = runner
+    return runner

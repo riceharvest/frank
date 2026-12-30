@@ -1,0 +1,902 @@
+"""vLLM Out-of-Tree Quantization Plugin for Frank (`--quantization frank`).
+
+Registers `FrankQuantizationConfig` with stock vLLM via the `vllm.general_plugins`
+entry point (no vLLM fork or source patch required):
+
+    frank-serve ./my-model-frk1 --profile agent-parallel-longctx
+    # -> vllm serve ./my-model-frk1 --quantization frank --load-format frank --kv-cache-dtype manifold_4b_s4d2b ...
+
+Design matches `manifold_kv/plugin.py`:
+  - Graceful no-op when `vllm` is not installed (importing or calling `register()`
+    never raises `ModuleNotFoundError`).
+  - Enforces Law 5 (routers / GDN / k_proj.bias / lm_head protection) and Law 6
+    (bit-consistent M=1..16 speculative verify via `spec_verify_linear`).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import importlib
+import importlib.util
+import logging
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .calibrate import classify_layer_protection
+from .kernels import (
+    _deterministic_rowwise_gemv_fp32,
+    fast_block_u32_triton,
+    fast_fp8_row_gemv,
+    fast_int4_gemv,
+    fast_mxfp4_gemv,
+    fast_mxfp6_gemv,
+    fast_nvfp4_gemv,
+    spec_verify_linear,
+    triton_available,
+)
+from .laws import FrankMode, assert_finite_weight
+from .mode_m import MXTensor, apply_block_u32, dequantize_mx, quantize_mxfp4, quantize_mxfp6
+from .mode_n import (
+    INT4Uint4b8Tensor,
+    NVFP4Tensor,
+    decode_ue4m3,
+    dequantize_int4_uint4b8,
+    dequantize_nvfp4,
+    quantize_int4_uint4b8,
+    quantize_nvfp4,
+)
+from .zipf_mckp import _quantize_signed_e4m3_rows
+
+_LOG = logging.getLogger("frank.vllm")
+
+INSTALL_HINT = (
+    "vLLM is not installed, so '--quantization frank' was not registered. "
+    "Install vLLM to serve Frank models with `frank-serve`."
+)
+
+
+def have_vllm() -> bool:
+    """True if vLLM is importable in the current environment (without importing it)."""
+    try:
+        return importlib.util.find_spec("vllm") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+# Resolve real vLLM base classes when available, else lightweight stubs so this module
+# remains importable and unit-testable without vLLM installed.
+_VLLM_QUANT_BASE: Any = object
+_VLLM_LINEAR_METHOD_BASE: Any = object
+_VLLM_UNQUANTIZED_LINEAR_METHOD: Any = None
+_VLLM_LINEAR_BASE: Any = nn.Linear
+_VLLM_SET_WEIGHT_ATTRS: Any = None
+_VLLM_BASE_MODEL_LOADER: Any = object
+_VLLM_REGISTER_MODEL_LOADER: Any = None
+_HAVE_VLLM_RUNTIME = False
+
+if have_vllm():
+    try:
+        from vllm.model_executor.layers.linear import (
+            LinearBase as _RealLinearBase,
+            LinearMethodBase as _RealLinearMethodBase,
+            UnquantizedLinearMethod as _RealUnquantizedLinearMethod,
+        )
+        from vllm.model_executor.layers.quantization.base_config import (
+            QuantizationConfig as _RealQuantConfig,
+        )
+        from vllm.model_executor.utils import set_weight_attrs as _real_set_weight_attrs
+
+        _VLLM_QUANT_BASE = _RealQuantConfig
+        _VLLM_LINEAR_METHOD_BASE = _RealLinearMethodBase
+        _VLLM_UNQUANTIZED_LINEAR_METHOD = _RealUnquantizedLinearMethod
+        _VLLM_LINEAR_BASE = _RealLinearBase
+        _VLLM_SET_WEIGHT_ATTRS = _real_set_weight_attrs
+        _HAVE_VLLM_RUNTIME = True
+        try:
+            from vllm.model_executor.model_loader import (
+                register_model_loader as _real_register_model_loader,
+            )
+            from vllm.model_executor.model_loader.base_loader import (
+                BaseModelLoader as _RealBaseModelLoader,
+            )
+
+            _VLLM_BASE_MODEL_LOADER = _RealBaseModelLoader
+            _VLLM_REGISTER_MODEL_LOADER = _real_register_model_loader
+        except Exception:  # pragma: no cover
+            pass
+    except Exception as exc:  # pragma: no cover
+        _LOG.debug("Frank: vLLM runtime import deferred/unavailable (%s)", exc)
+
+
+def _parse_mode(mode_val: Any) -> FrankMode:
+    if isinstance(mode_val, FrankMode):
+        return mode_val
+    s = str(mode_val or "MODE_N_NVFP4").strip().upper()
+    aliases = {
+        "FP8": FrankMode.FP8_BLK128,
+        "FP8_ROW": FrankMode.FP8_BLK128,
+        "FP8_BLK128": FrankMode.FP8_BLK128,
+        "NVFP4": FrankMode.MODE_N_NVFP4,
+        "MODE_N_NVFP4": FrankMode.MODE_N_NVFP4,
+        "INT4": FrankMode.MODE_N_INT4_G128,
+        "INT4_UINT4B8": FrankMode.MODE_N_INT4_G128,
+        "MODE_N_INT4_G128": FrankMode.MODE_N_INT4_G128,
+        "MXFP4": FrankMode.MODE_M_MXFP4_H32,
+        "MODE_M_MXFP4_H32": FrankMode.MODE_M_MXFP4_H32,
+        "MXFP6": FrankMode.MODE_M_MXFP6_H32,
+        "MODE_M_MXFP6_H32": FrankMode.MODE_M_MXFP6_H32,
+    }
+    return aliases.get(s, FrankMode.MODE_N_NVFP4)
+
+
+_VLLM_ATTN_LEAVES = frozenset({
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "qkv_proj",
+    "c_attn",
+    "query",
+    "key",
+    "value",
+})
+
+
+def _is_vllm_attention_prefix(prefix: str) -> bool:
+    leaf = prefix.lower().rsplit(".", 1)[-1]
+    return leaf in _VLLM_ATTN_LEAVES
+
+
+def _dequant_fp8_row_nosync(w_fp8: torch.Tensor, w_scales: torch.Tensor) -> torch.Tensor:
+    sign = torch.where((w_fp8 & 0x80) != 0, -1.0, 1.0)
+    mag = decode_ue4m3(w_fp8 & 0x7F, validate=False)
+    return sign * mag * w_scales.to(torch.float32).unsqueeze(-1)
+
+
+def _frank_linear_impl(
+    x: torch.Tensor,
+    w_packed: torch.Tensor,
+    w_scales: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    mode_int: int,
+    out_features: int,
+    in_features: int,
+    s_global: float,
+    group_size: int,
+    rot_seed: int,
+    mx_bits: int,
+    use_triton: bool,
+) -> torch.Tensor:
+    """Opaque eager implementation for `frank::linear` (zero host syncs, Law 6 exact M=1..16)."""
+    is_2d = x.ndim == 2
+    x2d = x if is_2d else x.reshape(-1, in_features)
+    m = x2d.shape[0]
+
+    # Law 6: zero-sync, CUDA-graph-safe fused Triton verify path for M=1..16
+    if m <= 16:
+        if use_triton and w_packed.is_cuda:
+            if not x2d.is_contiguous():
+                x2d = x2d.contiguous()
+            if mode_int == 0:  # FP8_BLK128 (fp8_row)
+                y = fast_fp8_row_gemv(x2d, w_packed, w_scales, out_features, in_features, bias=bias)
+            elif mode_int == 1:  # MODE_N_NVFP4
+                y = fast_nvfp4_gemv(x2d, w_packed, w_scales, s_global, out_features, in_features, bias=bias)
+            elif mode_int == 2:  # MODE_N_INT4_G128
+                y = fast_int4_gemv(x2d, w_packed, w_scales, group_size, out_features, in_features, bias=bias)
+            elif mode_int == 3:  # MODE_M_MXFP4_H32
+                y = fast_mxfp4_gemv(x2d, w_packed, w_scales, rot_seed, out_features, in_features, bias=bias)
+            else:  # MODE_M_MXFP6_H32
+                y = fast_mxfp6_gemv(x2d, w_packed, w_scales, rot_seed, out_features, in_features, bias=bias)
+            return y if is_2d else y.reshape(*x.shape[:-1], out_features)
+
+        if mode_int == 0:  # FP8_BLK128 (fp8_row) CPU / fallback
+            w_f = _dequant_fp8_row_nosync(w_packed, w_scales).to(device=x2d.device)
+            y = _deterministic_rowwise_gemv_fp32(x2d, w_f)
+            if bias is not None:
+                y = y + bias.to(device=x2d.device, dtype=torch.float32)
+            return (y if is_2d else y.reshape(*x.shape[:-1], out_features)).to(x.dtype)
+
+        shape = (out_features, in_features)
+        if mode_int == 1:
+            qt: Any = NVFP4Tensor(w_packed=w_packed, w_scales=w_scales, s_global=s_global, shape=shape, group_size=group_size)
+        elif mode_int == 2:
+            qt = INT4Uint4b8Tensor(w_packed=w_packed, w_scales=w_scales, shape=shape, group_size=group_size)
+        else:
+            qt = MXTensor(
+                w_packed=w_packed,
+                w_scales=w_scales,
+                shape=shape,
+                rot_seed=rot_seed,
+                bits=mx_bits,
+                group_size=group_size,
+                mode=FrankMode(mode_int),
+            )
+        return spec_verify_linear(x, qt, bias=bias, validate_inputs=False)
+
+    # Prefill M > 16: fast zero-sync dequant + GEMM (validate=False since weights validated at load)
+    shape = (out_features, in_features)
+    if mode_int == 0:
+        w_f = _dequant_fp8_row_nosync(w_packed, w_scales).to(device=x2d.device, dtype=x.dtype)
+        y = F.linear(x2d, w_f, bias.to(x.dtype) if bias is not None else None)
+    elif mode_int in (3, 4):
+        qt_mx = MXTensor(
+            w_packed=w_packed,
+            w_scales=w_scales,
+            shape=shape,
+            rot_seed=rot_seed,
+            bits=mx_bits,
+            group_size=group_size,
+            mode=FrankMode(mode_int),
+        )
+        if use_triton and w_packed.is_cuda:
+            x_rot = fast_block_u32_triton(x2d if x2d.is_contiguous() else x2d.contiguous(), rot_seed)
+        else:
+            x_rot = apply_block_u32(x2d.to(torch.float32), rot_seed=rot_seed)
+        w_rot = dequantize_mx(qt_mx, dtype=torch.float32, undo_rotation=False, validate=False)
+        y = F.linear(x_rot, w_rot, bias.to(torch.float32) if bias is not None else None)
+    elif mode_int == 1:
+        qt_nv = NVFP4Tensor(w_packed=w_packed, w_scales=w_scales, s_global=s_global, shape=shape, group_size=group_size)
+        w_f = dequantize_nvfp4(qt_nv, dtype=x.dtype, validate=False)
+        y = F.linear(x2d, w_f, bias.to(x.dtype) if bias is not None else None)
+    else:
+        qt_i4 = INT4Uint4b8Tensor(w_packed=w_packed, w_scales=w_scales, shape=shape, group_size=group_size)
+        w_f = dequantize_int4_uint4b8(qt_i4, dtype=x.dtype)
+        y = F.linear(x2d, w_f, bias.to(x.dtype) if bias is not None else None)
+    return (y if is_2d else y.reshape(*x.shape[:-1], out_features)).to(x.dtype)
+
+
+if hasattr(torch.library, "custom_op") and not hasattr(getattr(torch.ops, "frank", None), "linear"):
+
+    @torch.library.custom_op("frank::linear", mutates_args=())
+    def _frank_linear_custom_op(
+        x: torch.Tensor,
+        w_packed: torch.Tensor,
+        w_scales: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        mode_int: int,
+        out_features: int,
+        in_features: int,
+        s_global: float,
+        group_size: int,
+        rot_seed: int,
+        mx_bits: int,
+        use_triton: bool,
+    ) -> torch.Tensor:
+        return _frank_linear_impl(
+            x,
+            w_packed,
+            w_scales,
+            bias,
+            mode_int,
+            out_features,
+            in_features,
+            s_global,
+            group_size,
+            rot_seed,
+            mx_bits,
+            use_triton,
+        )
+
+    @_frank_linear_custom_op.register_fake
+    def _frank_linear_custom_op_fake(
+        x: torch.Tensor,
+        w_packed: torch.Tensor,
+        w_scales: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        mode_int: int,
+        out_features: int,
+        in_features: int,
+        s_global: float,
+        group_size: int,
+        rot_seed: int,
+        mx_bits: int,
+        use_triton: bool,
+    ) -> torch.Tensor:
+        return x.new_empty((*x.shape[:-1], out_features))
+
+
+class FrankLinearMethod(_VLLM_LINEAR_METHOD_BASE):
+    """vLLM LinearMethod executing Frank Mode-N / Mode-M / FP8 with Law 6 bit-consistent verify."""
+
+    def __init__(
+        self,
+        quant_config: "FrankQuantizationConfig",
+        prefix: str = "",
+        layer_mode: Optional[FrankMode] = None,
+    ) -> None:
+        self.quant_config = quant_config
+        self.prefix = prefix
+        self.layer_mode: FrankMode = quant_config.mode if layer_mode is None else layer_mode
+
+    def create_weights(
+        self,
+        layer: nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs: Any,
+    ) -> None:
+        total_out = sum(int(x) for x in output_partition_sizes)
+        weight = nn.Parameter(
+            torch.empty(total_out, int(input_size_per_partition), dtype=params_dtype),
+            requires_grad=False,
+        )
+        if _VLLM_SET_WEIGHT_ATTRS is not None:
+            _VLLM_SET_WEIGHT_ATTRS(weight, {"input_dim": 1, "output_dim": 0, **extra_weight_attrs})
+        layer.register_parameter("weight", weight)
+        layer._frank_input_size = int(input_size_per_partition)
+        layer._frank_output_size = total_out
+        layer._frank_qtensor = None
+        layer._frank_preloaded_frk1 = False
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        """Finalize pre-loaded FRK1 payloads (zero double-quant!) or Path-A quantize BF16 weights."""
+        # Fast exact path: FrankModelLoader already attached bit-exact FRK1 buffers!
+        if getattr(layer, "_frank_preloaded_frk1", False):
+            w_dummy = getattr(layer, "weight", None)
+            dev = w_dummy.device if w_dummy is not None else layer.frank_w_packed.device
+            if layer.frank_w_packed.device != dev:
+                layer.frank_w_packed = layer.frank_w_packed.to(dev).contiguous()
+                layer.frank_w_scales = layer.frank_w_scales.to(dev).contiguous()
+            layer._frank_use_triton = bool(triton_available(dev))
+            layer._frank_qtensor = True
+            if "weight" in layer._parameters:
+                del layer._parameters["weight"]
+            return
+
+        w = getattr(layer, "weight", None)
+        if w is None or getattr(layer, "_frank_qtensor", None) is not None:
+            return
+        k_dim = int(w.shape[1])
+        if k_dim % 32 != 0:
+            # Keep non-32-aligned edge projections unquantized rather than violating nested geometry
+            return
+
+        dev = w.device
+        wf = w.detach().to(torch.float32)
+        assert_finite_weight(wf, f"{self.prefix or 'layer'}.weight")
+        mode = self.layer_mode
+        if mode == FrankMode.FP8_BLK128:
+            packed, scales = _quantize_signed_e4m3_rows(wf)
+            layer.register_buffer("frank_w_packed", packed.to(dev).contiguous())
+            layer.register_buffer("frank_w_scales", scales.to(dev).contiguous())
+            layer._frank_mode = mode
+            layer._frank_mode_int = int(mode)
+            layer._frank_shape = (int(w.shape[0]), k_dim)
+            layer._frank_out_features = int(w.shape[0])
+            layer._frank_in_features = k_dim
+            layer._frank_s_global = 1.0
+            layer._frank_group_size = k_dim
+            layer._frank_rot_seed = 0
+            layer._frank_mx_bits = 8
+            layer._frank_use_triton = bool(triton_available(dev))
+            layer._frank_qtensor = True
+            if "weight" in layer._parameters:
+                del layer._parameters["weight"]
+            return
+
+        if mode == FrankMode.MODE_N_NVFP4:
+            qt: Any = quantize_nvfp4(wf)
+        elif mode == FrankMode.MODE_N_INT4_G128:
+            gs = 128 if k_dim % 128 == 0 else 32
+            qt = quantize_int4_uint4b8(wf, group_size=gs)
+        elif mode == FrankMode.MODE_M_MXFP4_H32:
+            qt = quantize_mxfp4(wf, rot_seed=self.quant_config.rot_seed)
+        elif mode == FrankMode.MODE_M_MXFP6_H32:
+            qt = quantize_mxfp6(wf, rot_seed=self.quant_config.rot_seed)
+        else:
+            qt = quantize_nvfp4(wf)
+
+        layer.register_buffer("frank_w_packed", qt.w_packed.to(dev).contiguous())
+        layer.register_buffer("frank_w_scales", qt.w_scales.to(dev).contiguous())
+        layer._frank_mode = mode
+        layer._frank_mode_int = int(mode)
+        layer._frank_shape = (int(w.shape[0]), k_dim)
+        layer._frank_out_features = int(w.shape[0])
+        layer._frank_in_features = k_dim
+        layer._frank_s_global = float(getattr(qt, "s_global", 1.0))
+        layer._frank_group_size = int(getattr(qt, "group_size", 16))
+        layer._frank_rot_seed = int(getattr(qt, "rot_seed", 0))
+        layer._frank_mx_bits = int(getattr(qt, "bits", 4))
+        layer._frank_use_triton = bool(triton_available(dev))
+        layer._frank_qtensor = True
+
+        # Release BF16 weight parameter to reclaim VRAM immediately
+        if "weight" in layer._parameters:
+            del layer._parameters["weight"]
+
+    def _reconstruct_typed(self, layer: nn.Module) -> Any:
+        mode = layer._frank_mode
+        shape = layer._frank_shape
+        if mode == FrankMode.MODE_N_NVFP4:
+            return NVFP4Tensor(
+                w_packed=layer.frank_w_packed,
+                w_scales=layer.frank_w_scales,
+                s_global=layer._frank_s_global,
+                shape=shape,
+                group_size=layer._frank_group_size,
+            )
+        if mode == FrankMode.MODE_N_INT4_G128:
+            return INT4Uint4b8Tensor(
+                w_packed=layer.frank_w_packed,
+                w_scales=layer.frank_w_scales,
+                shape=shape,
+                group_size=layer._frank_group_size,
+            )
+        return MXTensor(
+            w_packed=layer.frank_w_packed,
+            w_scales=layer.frank_w_scales,
+            shape=shape,
+            rot_seed=layer._frank_rot_seed,
+            bits=layer._frank_mx_bits,
+            group_size=layer._frank_group_size,
+            mode=mode,
+        )
+
+    def apply(
+        self,
+        layer: nn.Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if not getattr(layer, "_frank_qtensor", None):
+            return F.linear(x, layer.weight, bias)
+
+        # Single opaque custom_op node so torch.compile(fullgraph=True) / vLLM aot_compile_fullgraph
+        # captures zero graph breaks and preserves dynamic M<=16 (Triton GEMV) vs M>16 (prefill) dispatch!
+        if hasattr(getattr(torch.ops, "frank", None), "linear"):
+            return torch.ops.frank.linear(
+                x,
+                layer.frank_w_packed,
+                layer.frank_w_scales,
+                bias,
+                layer._frank_mode_int,
+                layer._frank_out_features,
+                layer._frank_in_features,
+                layer._frank_s_global,
+                layer._frank_group_size,
+                layer._frank_rot_seed,
+                layer._frank_mx_bits,
+                layer._frank_use_triton,
+            )
+        return _frank_linear_impl(
+            x,
+            layer.frank_w_packed,
+            layer.frank_w_scales,
+            bias,
+            layer._frank_mode_int,
+            layer._frank_out_features,
+            layer._frank_in_features,
+            layer._frank_s_global,
+            layer._frank_group_size,
+            layer._frank_rot_seed,
+            layer._frank_mx_bits,
+            layer._frank_use_triton,
+        )
+
+
+class FrankQuantizationConfig(_VLLM_QUANT_BASE):
+    """vLLM `QuantizationConfig` for `--quantization frank` (FRK1)."""
+
+    def __init__(
+        self,
+        mode: Union[FrankMode, str] = FrankMode.MODE_N_NVFP4,
+        rot_seed: int = 1337,
+        frk1_file: str = "model.frk1",
+        absorbed_manifold_rv: bool = False,
+        modules_to_not_convert: Optional[Sequence[str]] = None,
+        preset: Optional[str] = None,
+        attn_precision: Optional[str] = None,
+        cold_moe_mode: Optional[str] = None,
+    ) -> None:
+        if _VLLM_QUANT_BASE is not object:
+            super().__init__()
+        self.preset = str(preset).strip().lower() if preset else None
+        self.mode = _parse_mode(mode)
+        # Preserve explicit rot_seed for any MXFP4/MXFP6 elevated layers (e.g. near-lossless attn/L0)
+        self.rot_seed = int(rot_seed) if int(rot_seed) != 0 else 1337
+        self.frk1_file = str(frk1_file)
+        self.absorbed_manifold_rv = bool(absorbed_manifold_rv)
+        self.modules_to_not_convert = list(modules_to_not_convert or ("lm_head", "router"))
+        if attn_precision is not None:
+            self.attn_precision = str(attn_precision).strip().lower()
+        elif self.preset == "lossless-max":
+            self.attn_precision = "bf16"
+        elif self.preset == "near-lossless":
+            self.attn_precision = "fp8"
+        elif self.preset == "balanced":
+            self.attn_precision = "elevated"
+        else:
+            self.attn_precision = "same"
+        self.cold_moe_mode = str(cold_moe_mode).strip().lower() if cold_moe_mode else "mode_c"
+
+    def __repr__(self) -> str:
+        return (
+            f"FrankQuantizationConfig(preset={self.preset!r}, mode={self.mode.name}, "
+            f"attn_precision={self.attn_precision!r}, rot_seed={self.rot_seed}, "
+            f"absorbed_manifold_rv={self.absorbed_manifold_rv})"
+        )
+
+    @classmethod
+    def get_name(cls) -> str:
+        return "frank"
+
+    @classmethod
+    def get_supported_act_dtypes(cls) -> List[torch.dtype]:
+        return [torch.bfloat16, torch.float16]
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        # Mode-N-INT4 / Mode-M run cleanly from Turing/Ampere (SM75+) up through Blackwell (SM100+)
+        return 75
+
+    @classmethod
+    def get_config_filenames(cls) -> List[str]:
+        return ["frank_manifest.json", "config.json"]
+
+    @classmethod
+    def from_config(cls, config: Dict[str, Any]) -> "FrankQuantizationConfig":
+        qcfg = config.get("quantization_config", config)
+        preset = qcfg.get("preset") or config.get("preset")
+        if preset == "custom":
+            preset = None
+        mode = qcfg.get("mode") or config.get("mode") or "MODE_N_NVFP4"
+        attn_precision = qcfg.get("attn_precision") or config.get("attn_precision")
+        cold_moe_mode = qcfg.get("cold_moe_mode") or config.get("cold_moe_mode")
+        rot_seed = int(qcfg.get("rot_seed", config.get("rot_seed", 1337)))
+        frk1_file = str(qcfg.get("frk1_file", config.get("frk1_file", "model.frk1")))
+        abs_rv = qcfg.get("absorbed_manifold_rv", config.get("absorbed_manifold_rv", False))
+        if isinstance(abs_rv, dict):
+            abs_rv = bool(abs_rv.get("enabled", False))
+        skip = qcfg.get("modules_to_not_convert") or config.get("modules_to_not_convert")
+        return cls(
+            mode=mode,
+            rot_seed=rot_seed,
+            frk1_file=frk1_file,
+            absorbed_manifold_rv=bool(abs_rv),
+            modules_to_not_convert=skip,
+            preset=preset,
+            attn_precision=attn_precision,
+            cold_moe_mode=cold_moe_mode,
+        )
+
+    def _is_layer_protected(self, prefix: str) -> bool:
+        from .hf_quantize import _is_gdn_or_recurrent, _is_hyper_conn_or_residual_mixer
+
+        role = classify_layer_protection(prefix)
+        if role in ("fp32_router", "fp16_k_bias", "fp8_or_bf16_protected", "zipf_mckp_vocab"):
+            return True
+        if _is_gdn_or_recurrent(prefix) or _is_hyper_conn_or_residual_mixer(prefix):
+            return True
+        if _is_vllm_attention_prefix(prefix) and self.attn_precision == "bf16":
+            return True
+        lname = prefix.lower()
+        return any(skip.lower() in lname for skip in self.modules_to_not_convert)
+
+    def _resolve_layer_mode(self, prefix: str) -> FrankMode:
+        from .hf_quantize import _is_layer0_moe_gate_or_up, _is_shared_expert
+
+        protect_spine = self.preset in ("lossless-max", "near-lossless")
+        if _is_shared_expert(prefix):
+            return FrankMode.FP8_BLK128 if protect_spine else FrankMode.MODE_M_MXFP6_H32
+        if _is_vllm_attention_prefix(prefix):
+            if self.attn_precision == "fp8":
+                return FrankMode.FP8_BLK128
+            if self.attn_precision in ("elevated", "mxfp6"):
+                return FrankMode.MODE_M_MXFP6_H32
+            return self.mode
+        if protect_spine and _is_layer0_moe_gate_or_up(prefix):
+            return FrankMode.MODE_M_MXFP6_H32
+        return self.mode
+
+    def get_quant_method(self, layer: nn.Module, prefix: str) -> Optional[Any]:
+        is_linear = isinstance(layer, _VLLM_LINEAR_BASE) or isinstance(layer, nn.Linear)
+        if not is_linear:
+            return None
+        if self._is_layer_protected(prefix):
+            if _VLLM_UNQUANTIZED_LINEAR_METHOD is not None:
+                return _VLLM_UNQUANTIZED_LINEAR_METHOD()
+            return None
+        return FrankLinearMethod(self, prefix=prefix, layer_mode=self._resolve_layer_mode(prefix))
+
+
+def _extract_frk1_packed_tuple(obj: Any) -> Optional[Tuple[FrankMode, torch.Tensor, torch.Tensor, float, int, int, int, Tuple[int, int]]]:
+    """Extract (mode, w_packed, w_scales, s_global, group_size, rot_seed, mx_bits, shape) from a FRK1 object."""
+    from .container import FRK1TensorRecord
+
+    if isinstance(obj, NVFP4Tensor):
+        return (FrankMode.MODE_N_NVFP4, obj.w_packed, obj.w_scales, float(obj.s_global), int(obj.group_size), 0, 4, (int(obj.shape[0]), int(obj.shape[1])))
+    if isinstance(obj, INT4Uint4b8Tensor):
+        return (FrankMode.MODE_N_INT4_G128, obj.w_packed, obj.w_scales, 1.0, int(obj.group_size), 0, 4, (int(obj.shape[0]), int(obj.shape[1])))
+    if isinstance(obj, MXTensor):
+        return (obj.mode, obj.w_packed, obj.w_scales, 1.0, int(obj.group_size), int(obj.rot_seed), int(obj.bits), (int(obj.shape[0]), int(obj.shape[1])))
+    if isinstance(obj, FRK1TensorRecord) and obj.extra_meta.get("storage") == "fp8_row":
+        bmap = {b.name: b.tensor for b in obj.blobs}
+        n, k = int(obj.logical_shape[0]), int(obj.logical_shape[1])
+        return (FrankMode.FP8_BLK128, bmap["w_fp8"], bmap["w_scales"], 1.0, k, 0, 8, (n, k))
+    return None
+
+
+def _attach_preloaded_frk1_to_layer(
+    layer: nn.Module,
+    items: Sequence[Tuple[FrankMode, torch.Tensor, torch.Tensor, float, int, int, int, Tuple[int, int]]],
+) -> bool:
+    """Directly attach one or more fused FRK1 payloads onto a vLLM linear layer with ZERO double-quant."""
+    if not items:
+        return False
+    mode0, _, _, sg0, gs0, rs0, bits0, (_, k0) = items[0]
+    for mode_i, _, _, sg_i, gs_i, rs_i, bits_i, (_, k_i) in items[1:]:
+        if mode_i != mode0 or gs_i != gs0 or rs_i != rs0 or bits_i != bits0 or k_i != k0:
+            return False
+        if mode0 == FrankMode.MODE_N_NVFP4 and abs(sg_i - sg0) > 1e-12:
+            return False
+
+    total_out = sum(it[7][0] for it in items)
+    expected_out = getattr(layer, "_frank_output_size", total_out)
+    expected_in = getattr(layer, "_frank_input_size", k0)
+    if total_out != expected_out or k0 != expected_in:
+        return False
+
+    w_dummy = getattr(layer, "weight", None)
+    dev = w_dummy.device if w_dummy is not None else items[0][1].device
+    w_packed = (
+        items[0][1].to(dev).contiguous()
+        if len(items) == 1
+        else torch.cat([it[1] for it in items], dim=0).to(dev).contiguous()
+    )
+    w_scales = (
+        items[0][2].to(dev).contiguous()
+        if len(items) == 1
+        else torch.cat([it[2] for it in items], dim=0).to(dev).contiguous()
+    )
+
+    layer.register_buffer("frank_w_packed", w_packed)
+    layer.register_buffer("frank_w_scales", w_scales)
+    layer._frank_mode = mode0
+    layer._frank_mode_int = int(mode0)
+    layer._frank_shape = (total_out, k0)
+    layer._frank_out_features = total_out
+    layer._frank_in_features = k0
+    layer._frank_s_global = float(sg0)
+    layer._frank_group_size = int(gs0)
+    layer._frank_rot_seed = int(rs0)
+    layer._frank_mx_bits = int(bits0)
+    layer._frank_use_triton = bool(triton_available(dev))
+    layer._frank_qtensor = True
+    layer._frank_preloaded_frk1 = True
+    return True
+
+
+class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
+    """vLLM `BaseModelLoader` for `--load-format frank` loading pre-quantized `model.frk1` with ZERO double-quant."""
+
+    def download_model(self, model_config: Any) -> None:
+        return None
+
+    def _yield_weight_from_obj(
+        self,
+        tname: str,
+        obj: Any,
+        target_dtype: torch.dtype,
+        tied_src: Any,
+        embed_name: Optional[str],
+        lm_head_name: Optional[str],
+    ):
+        from .container import FRK1TensorRecord
+        from .zipf_mckp import ZipfMCKPVocab, _dequantize_signed_e4m3_rows
+
+        if isinstance(obj, ZipfMCKPVocab):
+            w = obj.dequantize(dtype=target_dtype)
+            key = tname if tname.endswith(".weight") else f"{tname}.weight"
+            yield key, w
+            if tied_src and embed_name and lm_head_name and key.startswith(lm_head_name):
+                yield f"{embed_name}.weight", w
+        elif isinstance(obj, FRK1TensorRecord):
+            storage = obj.extra_meta.get("storage", "raw")
+            role = obj.extra_meta.get("role", "raw")
+            if storage == "fp8_row":
+                bmap = {b.name: b.tensor for b in obj.blobs}
+                w = _dequantize_signed_e4m3_rows(bmap["w_fp8"], bmap["w_scales"]).to(target_dtype)
+                yield tname, w
+                if tied_src and embed_name and lm_head_name and tname == f"{lm_head_name}.weight":
+                    yield f"{embed_name}.weight", w
+            elif storage == "fp8_block":
+                from .hf_quantize import dequantize_native_fp8_block
+
+                bmap = {b.name: b.tensor for b in obj.blobs}
+                blk = obj.extra_meta.get("block_size", [128, 128])
+                w = dequantize_native_fp8_block(
+                    bmap["w_fp8"].view(torch.float8_e4m3fn),
+                    bmap["weight_scale_inv"],
+                    block_size=(int(blk[0]), int(blk[1])),
+                    dtype=target_dtype,
+                )
+                yield tname, w
+            else:
+                raw = obj.blobs[0].tensor
+                if role in ("fp32_router", "fp32_k_bias"):
+                    yield tname, raw.to(torch.float32)
+                elif raw.is_floating_point():
+                    yield tname, raw.to(target_dtype)
+                else:
+                    yield tname, raw
+        elif hasattr(obj, "dequantize"):
+            yield tname, obj.dequantize(dtype=target_dtype)
+
+    def get_all_weights(self, model_config: Any, model: nn.Module):
+        from pathlib import Path
+        from .container import iter_frk1_tensors, read_frk1_header
+
+        mdir = Path(model_config.model)
+        frk1_path = mdir / "model.frk1"
+        if not frk1_path.is_file():
+            raise FileNotFoundError(f"FrankModelLoader: model.frk1 not found in {mdir}")
+
+        header_obj, _, _ = read_frk1_header(frk1_path, verify_sha256=True)
+        arch_meta = dict(header_obj.get("metadata", {}).get("architecture", {}))
+        tied_src = arch_meta.get("tied_embed_tokens_source")
+        embed_name = arch_meta.get("embed_tokens_name")
+        lm_head_name = arch_meta.get("lm_head_name")
+        target_dtype = getattr(model_config, "dtype", torch.bfloat16)
+
+        for tname, obj in iter_frk1_tensors(frk1_path, verify_sha256=False, reconstruct_typed=True):
+            yield from self._yield_weight_from_obj(tname, obj, target_dtype, tied_src, embed_name, lm_head_name)
+
+    def load_weights(self, model: nn.Module, model_config: Any) -> None:
+        from pathlib import Path
+        from .container import iter_frk1_tensors, read_frk1_header
+
+        mdir = Path(model_config.model)
+        frk1_path = mdir / "model.frk1"
+        if not frk1_path.is_file():
+            raise FileNotFoundError(f"FrankModelLoader: model.frk1 not found in {mdir}")
+
+        header_obj, _, _ = read_frk1_header(frk1_path, verify_sha256=True)
+        meta = dict(header_obj.get("metadata", {}))
+        arch_meta = dict(meta.get("architecture", {}))
+        tied_src = arch_meta.get("tied_embed_tokens_source")
+        embed_name = arch_meta.get("embed_tokens_name")
+        lm_head_name = arch_meta.get("lm_head_name")
+        target_dtype = getattr(model_config, "dtype", torch.bfloat16)
+
+        model.frank_metadata = meta
+        model.absorbed_manifold_rv = bool(meta.get("absorbed_manifold_rv", {}).get("enabled", False))
+
+        # Index FRK1 tensors so quantized linears (including fused qkv_proj / gate_up_proj!)
+        # attach pre-quantized packed payloads & scales directly with ZERO double-quantization.
+        frk1_objs: Dict[str, Any] = dict(
+            iter_frk1_tensors(frk1_path, verify_sha256=False, reconstruct_typed=True)
+        )
+        attached_keys = set()
+
+        for mod_name, mod in model.named_modules():
+            qm = getattr(mod, "quant_method", None)
+            is_frank_target = isinstance(qm, FrankLinearMethod) or hasattr(mod, "_frank_preloaded_frk1")
+            if not is_frank_target:
+                continue
+
+            # 1. Exact 1-to-1 match
+            direct_key = f"{mod_name}.weight"
+            if direct_key in frk1_objs:
+                tup = _extract_frk1_packed_tuple(frk1_objs[direct_key])
+                if tup is not None and _attach_preloaded_frk1_to_layer(mod, [tup]):
+                    attached_keys.add(direct_key)
+                continue
+
+            # 2. vLLM fused QKVParallelLinear (`*.qkv_proj`) -> bit-exact concat of (q, k, v)
+            parent, _, leaf = mod_name.rpartition(".")
+            if leaf == "qkv_proj" and parent:
+                sib_keys = [f"{parent}.q_proj.weight", f"{parent}.k_proj.weight", f"{parent}.v_proj.weight"]
+                if all(sk in frk1_objs for sk in sib_keys):
+                    tups = [_extract_frk1_packed_tuple(frk1_objs[sk]) for sk in sib_keys]
+                    if all(t is not None for t in tups) and _attach_preloaded_frk1_to_layer(mod, tups):  # type: ignore[arg-type]
+                        attached_keys.update(sib_keys)
+                continue
+
+            # 3. vLLM fused MergedColumnParallelLinear (`*.gate_up_proj`) -> bit-exact concat of (gate, up)
+            if leaf == "gate_up_proj" and parent:
+                sib_keys = [f"{parent}.gate_proj.weight", f"{parent}.up_proj.weight"]
+                if all(sk in frk1_objs for sk in sib_keys):
+                    tups = [_extract_frk1_packed_tuple(frk1_objs[sk]) for sk in sib_keys]
+                    if all(t is not None for t in tups) and _attach_preloaded_frk1_to_layer(mod, tups):  # type: ignore[arg-type]
+                        attached_keys.update(sib_keys)
+                continue
+
+        def _remaining_weights():
+            for tname, obj in frk1_objs.items():
+                if tname in attached_keys:
+                    continue
+                yield from self._yield_weight_from_obj(tname, obj, target_dtype, tied_src, embed_name, lm_head_name)
+
+        model.load_weights(_remaining_weights())
+
+
+@dataclass(frozen=True)
+class FrankVLLMRegistrationResult:
+    """Outcome of `register()` for the Frank vLLM plugin."""
+
+    vllm_available: bool
+    registered: bool
+    method_name: str
+    reason: str
+
+    @property
+    def ok(self) -> bool:
+        return self.registered
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+
+_REGISTRATION: Optional[FrankVLLMRegistrationResult] = None
+
+
+def register(force: bool = False) -> FrankVLLMRegistrationResult:
+    """Register `--quantization frank` with vLLM. Safe to call repeatedly or without vLLM."""
+    global _REGISTRATION
+    if _REGISTRATION is not None and not force:
+        return _REGISTRATION
+
+    if not have_vllm() or not _HAVE_VLLM_RUNTIME:
+        res = FrankVLLMRegistrationResult(
+            vllm_available=False,
+            registered=False,
+            method_name="frank",
+            reason=INSTALL_HINT,
+        )
+        _REGISTRATION = res
+        _LOG.info("Frank: %s", INSTALL_HINT)
+        return res
+
+    try:
+        qmod = importlib.import_module("vllm.model_executor.layers.quantization")
+        reg_fn = getattr(qmod, "register_quantization_config", None)
+        if not callable(reg_fn):
+            res = FrankVLLMRegistrationResult(
+                vllm_available=True,
+                registered=False,
+                method_name="frank",
+                reason="vLLM installed but register_quantization_config not found",
+            )
+            _REGISTRATION = res
+            return res
+
+        reg_fn("frank")(FrankQuantizationConfig)
+        loader_note = ""
+        if callable(_VLLM_REGISTER_MODEL_LOADER):
+            try:
+                _VLLM_REGISTER_MODEL_LOADER("frank")(FrankModelLoader)
+                loader_note = " + '--load-format frank' model loader"
+            except Exception:  # pragma: no cover
+                pass
+        res = FrankVLLMRegistrationResult(
+            vllm_available=True,
+            registered=True,
+            method_name="frank",
+            reason=(
+                "registered '--quantization frank' via "
+                f"vllm.model_executor.layers.quantization.register_quantization_config{loader_note}"
+            ),
+        )
+        _REGISTRATION = res
+        _LOG.info("Frank: %s", res.reason)
+        return res
+    except Exception as exc:  # pragma: no cover
+        res = FrankVLLMRegistrationResult(
+            vllm_available=True,
+            registered=False,
+            method_name="frank",
+            reason=f"failed to register frank quantization config: {exc}",
+        )
+        _REGISTRATION = res
+        _LOG.warning("Frank: %s", res.reason)
+        return res
+
+
+def reset_registration() -> None:
+    """Reset cached registration state (useful in tests)."""
+    global _REGISTRATION
+    _REGISTRATION = None
