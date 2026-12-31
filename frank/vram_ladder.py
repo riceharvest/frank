@@ -437,7 +437,7 @@ _WEIGHT_REGIMES: Tuple[_WeightRegime, ...] = (
     _WeightRegime("near-lossless-marlin", "near-lossless", "nvfp4", "fp8", "nvfp4", "fp8", "no_mode_c_tail", 0.780, False, 48, 0.955, True),
     _WeightRegime("balanced-mxfp4-marlin", "balanced", "mxfp4", "fp8", "mxfp4", "fp8", "no_mode_c_tail", 0.780, False, 48, 0.915, True),
     _WeightRegime("balanced-mode-c-48", "balanced", "nvfp4", "fp8", "mode_c_n48", "fp8", "no_mode_c_tail", 0.780, True, 48, 0.855, False),
-    _WeightRegime("max-compress-mode-c-44", "max-compress", "mxfp4", "mxfp4", "mode_c_n44", "fp8", "zipf_compact", 0.580, True, 44, 0.790, False),
+    _WeightRegime("max-compress-mode-c-44", "max-compress", "mxfp4", "same", "mode_c_n44", "fp8", "zipf_compact", 0.580, True, 44, 0.790, False),
 )
 
 
