@@ -1173,6 +1173,9 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
             if storage == "fp8_row":
                 bmap = {b.name: b.tensor for b in obj.blobs}
                 w = _dequantize_signed_e4m3_rows(bmap["w_fp8"], bmap["w_scales"]).to(target_dtype)
+                p3d = obj.extra_meta.get("packed_3d_shape")
+                if p3d and len(p3d) == 3:
+                    w = w.reshape(int(p3d[0]), int(p3d[1]), int(p3d[2]))
                 yield tname, w
                 if tied_src and embed_name and lm_head_name and tname == f"{lm_head_name}.weight":
                     yield f"{embed_name}.weight", w

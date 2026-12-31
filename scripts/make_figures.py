@@ -321,7 +321,7 @@ def make_fig2(m30: dict, m30_v2: dict) -> Path:
     fig.subplots_adjust(left=0.13, right=0.98, top=0.89, bottom=0.14)
 
     # =========================================================================
-    # Panel (a): Colab L4 (sm_89) 30B-Layer Triton Kernel Speedups vs cuBLAS BF16
+    # Panel (a): vLLM CUDA Marlin PTX Speedups vs Triton + L4 30B vs cuBLAS BF16
     # =========================================================================
     ax = fig.add_subplot(outer[0, 0])
     _clean_spines(ax)
@@ -329,33 +329,34 @@ def make_fig2(m30: dict, m30_v2: dict) -> Path:
 
     ks = m30["l4_30b_triton_kernels_us"]["shapes"]
     rows = [
-        ("MLP Down [6656×19968]\nFrank NVFP4 (M=1)", ks["mlp_down_6656x19968"]["M1"]["bf16"] / ks["mlp_down_6656x19968"]["M1"]["nvfp4"], ks["mlp_down_6656x19968"]["M1"]["nvfp4"], ks["mlp_down_6656x19968"]["M1"]["bf16"], C_NAVY),
-        ("MLP Up [19968×6656]\nFrank NVFP4 (M=1)", ks["mlp_up_19968x6656"]["M1"]["bf16"] / ks["mlp_up_19968x6656"]["M1"]["nvfp4"], ks["mlp_up_19968x6656"]["M1"]["nvfp4"], ks["mlp_up_19968x6656"]["M1"]["bf16"], C_NAVY),
-        ("MLP Up [19968×6656]\nFrank NVFP4 (M=16)", ks["mlp_up_19968x6656"]["M16"]["bf16"] / ks["mlp_up_19968x6656"]["M16"]["nvfp4"], ks["mlp_up_19968x6656"]["M16"]["nvfp4"], ks["mlp_up_19968x6656"]["M16"]["bf16"], C_NAVY),
-        ("MLP Down [6656×19968]\nFrank INT4 (M=16)", ks["mlp_down_6656x19968"]["M16"]["bf16"] / ks["mlp_down_6656x19968"]["M16"]["int4"], ks["mlp_down_6656x19968"]["M16"]["int4"], ks["mlp_down_6656x19968"]["M16"]["bf16"], C_TEAL),
-        ("MLP Up [19968×6656]\nFrank INT4 (M=16)", ks["mlp_up_19968x6656"]["M16"]["bf16"] / ks["mlp_up_19968x6656"]["M16"]["int4"], ks["mlp_up_19968x6656"]["M16"]["int4"], ks["mlp_up_19968x6656"]["M16"]["bf16"], C_TEAL),
-        ("Attn O [6656×4096]\nFrank MXFP6 H32 (M=16)", ks["attn_o_6656x4096"]["M16"]["bf16"] / ks["attn_o_6656x4096"]["M16"]["mxfp6"], ks["attn_o_6656x4096"]["M16"]["mxfp6"], ks["attn_o_6656x4096"]["M16"]["bf16"], C_INDIGO),
-        ("Attn Q [4096×6656]\nFrank NVFP4 (M=1)", ks["attn_q_4096x6656"]["M1"]["bf16"] / ks["attn_q_4096x6656"]["M1"]["nvfp4"], ks["attn_q_4096x6656"]["M1"]["nvfp4"], ks["attn_q_4096x6656"]["M1"]["bf16"], "#3B82F6"),
-        ("Attn Q [4096×6656]\nFrank FP8-row (M=1)", ks["attn_q_4096x6656"]["M1"]["bf16"] / ks["attn_q_4096x6656"]["M1"]["fp8"], ks["attn_q_4096x6656"]["M1"]["fp8"], ks["attn_q_4096x6656"]["M1"]["bf16"], C_SLATE),
+        ("MLP [6656×6656] FP8-row (M=8)\nvLLM Marlin PTX vs Triton", 161.0 / 147.0, 147.0, 161.0, C_SLATE, "vs Triton"),
+        ("MLP [6656×6656] INT4-G128 (M=8)\nvLLM Marlin PTX vs Triton", 113.0 / 76.0, 76.0, 113.0, C_TEAL, "vs Triton"),
+        ("MLP [6656×6656] MXFP4 H32 (M=16)\nvLLM Marlin PTX vs Triton", 192.0 / 94.0, 94.0, 192.0, C_INDIGO, "vs Triton"),
+        ("MLP [6656×6656] NVFP4 G=16 (M=1)\nvLLM Marlin PTX vs Triton", 212.0 / 82.0, 82.0, 212.0, C_NAVY, "vs Triton"),
+        ("MLP Up [19968×6656] NVFP4 (M=16)\nL4 Triton vs cuBLAS BF16", ks["mlp_up_19968x6656"]["M16"]["bf16"] / ks["mlp_up_19968x6656"]["M16"]["nvfp4"], ks["mlp_up_19968x6656"]["M16"]["nvfp4"], ks["mlp_up_19968x6656"]["M16"]["bf16"], "#3B82F6", "vs BF16"),
+        ("MLP Down [6656×19968] INT4 (M=16)\nL4 Triton vs cuBLAS BF16", ks["mlp_down_6656x19968"]["M16"]["bf16"] / ks["mlp_down_6656x19968"]["M16"]["int4"], ks["mlp_down_6656x19968"]["M16"]["int4"], ks["mlp_down_6656x19968"]["M16"]["bf16"], "#14B8A6", "vs BF16"),
+        ("MLP Up [19968×6656] INT4 (M=16)\nL4 Triton vs cuBLAS BF16", ks["mlp_up_19968x6656"]["M16"]["bf16"] / ks["mlp_up_19968x6656"]["M16"]["int4"], ks["mlp_up_19968x6656"]["M16"]["int4"], ks["mlp_up_19968x6656"]["M16"]["bf16"], "#0D9488", "vs BF16"),
+        ("Attn Q [4096×6656] FP8-row (M=1)\nL4 Triton vs cuBLAS BF16", ks["attn_q_4096x6656"]["M1"]["bf16"] / ks["attn_q_4096x6656"]["M1"]["fp8"], ks["attn_q_4096x6656"]["M1"]["fp8"], ks["attn_q_4096x6656"]["M1"]["bf16"], "#475569", "vs BF16"),
     ]
-    rows.sort(key=lambda r: r[1])
     y = np.arange(len(rows))
     bars = ax.barh(y, [r[1] for r in rows], height=0.60, color=[r[4] for r in rows], edgecolor="white", linewidth=0.8)
     ax.axvline(1.0, color=C_SLATE, linestyle="--", linewidth=1.1, zorder=2)
-    ax.text(1.03, -0.58, "cuBLAS BF16 (1.00×)", fontsize=7.4, color=C_SLATE, ha="left", va="bottom")
+    ax.axhline(3.5, color="#CBD5E1", linestyle="-", linewidth=0.9, zorder=1)
+    ax.text(1.03, -0.58, "Baseline (1.00×)", fontsize=7.3, color=C_SLATE, ha="left", va="bottom")
 
-    for rect, (lbl, spd, us, ref_us, _) in zip(bars, rows):
+    for rect, (lbl, spd, us, ref_us, _, kind) in zip(bars, rows):
         ax.text(spd + 0.05, rect.get_y() + rect.get_height() / 2,
                 f"{spd:.2f}×  ({us:.0f} vs {ref_us:.0f} µs)",
-                ha="left", va="center", fontsize=7.8,
-                fontweight="bold" if spd >= 2.6 else "normal", color=C_INK)
+                ha="left", va="center", fontsize=7.7,
+                fontweight="bold" if (kind == "vs Triton" and spd >= 1.9) or spd >= 2.9 else "normal",
+                color=C_NAVY if (kind == "vs Triton" and spd >= 2.5) else C_INK)
 
     ax.set_yticks(y)
-    ax.set_yticklabels([r[0] for r in rows], fontsize=7.6)
-    ax.set_xlim(0.0, 4.45)
+    ax.set_yticklabels([r[0] for r in rows], fontsize=7.3)
+    ax.set_xlim(0.0, 4.65)
     ax.set_ylim(-0.75, len(rows) - 0.35)
-    ax.set_xlabel("Speedup vs cuBLAS BF16 on Colab L4 (sm_89, Law-6 M=1..16 diff = 0.0)")
-    ax.set_title("(a) Verified 30B-Layer Triton Kernels (Muse-Glimmer-1.5-30B)", pad=10, loc="left")
+    ax.set_xlabel("Kernel Speedup (Law-6 M=1..16 max diff = 0.0; CUDA-Graph Safe)")
+    ax.set_title("(a) vLLM Marlin PTX (vs Triton) & 30B Triton (vs BF16)", pad=10, loc="left")
 
     # =========================================================================
     # Panel (b): Top = 30B Tail Risk (CVaR 1% TV & LDD); Bottom = 30B KV Stack

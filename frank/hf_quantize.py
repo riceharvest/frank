@@ -110,6 +110,7 @@ _GDN_KEYWORDS = (
 
 _ENGRAM_PLE_KEYWORDS = (
     "engram",
+    "ngram_embedding",
     "per_layer_embed",
     "per_layer_model_projection",
     ".ple.",
@@ -125,7 +126,7 @@ _SHARED_EXPERT_KEYWORDS = (
 )
 
 _HYPER_CONN_RE = re.compile(
-    r"(?:^|[._-])(?:hyper_conn|mhc|attn_res|block_attn_res)(?:$|[._-])",
+    r"(?:^|[._-])(?:hyper_conn|hyper_connection|attn_hyper_connection|mlp_hyper_connection|mhc|attn_res|block_attn_res)(?:$|[._-])",
     re.IGNORECASE,
 )
 
@@ -2295,6 +2296,78 @@ def quantize_hf_model(
             )
             continue
 
+        # 7b. 3D packed MoE expert tensors `[E, N, K]` (e.g. Qwen4-35B-A3B `*.mlp.experts.{gate_up_proj,down_proj}`)
+        if w.ndim == 3 and ".experts." in pname and (w.shape[2] % 32 == 0):
+            e_cnt, n_out, k_in = int(w.shape[0]), int(w.shape[1]), int(w.shape[2])
+            lidx_cur = _extract_layer_index(pname)
+            is_l0_gu = protect_spine and (lidx_cur == 0) and ("gate_up" in pname or "gate_proj" in pname or "up_proj" in pname)
+            if is_l0_gu:
+                w2d = w.reshape(e_cnt * n_out, k_in).to(device=dev, dtype=torch.float32)
+                rec_3d = make_fp8_row_frk1_record(
+                    pname,
+                    w2d,
+                    role="moe_packed_3d_l0_fp8",
+                    extra_meta={"packed_3d_shape": [e_cnt, n_out, k_in]},
+                )
+                layer_specs.append(
+                    LayerQuantSpec(
+                        name=pname,
+                        mode=FrankMode.FP8_BLK128,
+                        fusion_group=0,
+                        s_global=1.0,
+                        rotation_kind="none",
+                        rotation_block_size=1,
+                        rot_seed=0,
+                        max_batch_m=int(max_batch_m),
+                    )
+                )
+                return rec_3d
+            # Quantize in 32-expert chunks on GPU (peak VRAM < 300 MB) sharing a single s_global!
+            sg_3d = compute_shared_s_global([w.reshape(e_cnt * n_out, k_in)])
+            packed_chunks: List[torch.Tensor] = []
+            scale_chunks: List[torch.Tensor] = []
+            chunk_e = 32
+            for e0 in range(0, e_cnt, chunk_e):
+                e1 = min(e_cnt, e0 + chunk_e)
+                wc = w[e0:e1].reshape((e1 - e0) * n_out, k_in).to(device=dev, dtype=torch.float32)
+                qc = quantize_nvfp4(wc, s_global=sg_3d, fusion_group=0)
+                packed_chunks.append(qc.w_packed.cpu())
+                scale_chunks.append(qc.w_scales.cpu())
+                del wc, qc
+            w_p_all = torch.cat(packed_chunks, dim=0).contiguous()
+            w_s_all = torch.cat(scale_chunks, dim=0).contiguous()
+            rec_nv = FRK1TensorRecord(
+                name=pname,
+                mode=FrankMode.MODE_N_NVFP4,
+                logical_shape=(e_cnt * n_out, k_in),
+                blobs=[
+                    FRK1BlobSpec("w_packed", w_p_all, "weight", 4096),
+                    FRK1BlobSpec("w_scales", w_s_all, "scale", 128),
+                ],
+                fusion_group=0,
+                rot_seed=0,
+                s_global=float(sg_3d),
+                group_size=16,
+                superblock_size=32,
+                extra_meta={
+                    "role": "moe_packed_3d_nvfp4",
+                    "packed_3d_shape": [e_cnt, n_out, k_in],
+                },
+            )
+            layer_specs.append(
+                LayerQuantSpec(
+                    name=pname,
+                    mode=FrankMode.MODE_N_NVFP4,
+                    fusion_group=0,
+                    s_global=float(sg_3d),
+                    rotation_kind="none",
+                    rotation_block_size=1,
+                    rot_seed=0,
+                    max_batch_m=int(max_batch_m),
+                )
+            )
+            return rec_nv
+
         # 8. All other parameters (norms, biases, untied embeddings, non-32-div linears) -> raw protected
         role = "norm" if "norm" in pname.lower() else ("bias" if pname.endswith(".bias") else "raw_protected")
         save_dtype = torch.float32 if role == "bias" else (w.dtype if w.dtype in (torch.float16, torch.bfloat16, torch.float32) else dtype)
@@ -3482,10 +3555,11 @@ def quantize_hf_model_streaming(
                 elevated_down_proj_weights.add(wname)
 
     # Partition keys by transformer layer index vs non-layer keys
+    # Stream giant PLE ngram_embedding shards 1-by-1 in non_layer_keys to keep RAM/VRAM O(1 shard)!
     layer_keys: Dict[int, List[str]] = {i: [] for i in range(arch.num_layers)}
     non_layer_keys: List[str] = []
     for k in all_param_keys:
-        if _is_vision_tensor(k):
+        if _is_vision_tensor(k) or "ngram_embedding.shard_" in k:
             non_layer_keys.append(k)
             continue
         lidx = _extract_layer_index(k)
@@ -3681,11 +3755,16 @@ def quantize_hf_model_streaming(
         x_q_layer: Optional[Mapping[str, torch.Tensor]] = None,
         extra_comp_out: Optional[List[Tuple[str, FRK1TensorRecord, torch.Tensor]]] = None,
     ) -> Optional[Any]:
-        # 0. Engram / PLE 4-bit GateRQ
+        # 0. Strict BF16 2026 spine (must precede Engram/PLE so ple.key_proj/norm stay strict BF16!)
+        if _is_bf16_strict_spine(pname):
+            return make_raw_frk1_record(pname, w.to(torch.bfloat16), role="bf16_spine_protected")
+
+        # 0b. Engram / PLE 4-bit GateRQ (e.g. ngram_embedding.shard_0..127 -> 4.0x compression)
         if pname in engram_ple_weight_names or (_is_engram_or_ple(pname) and w.ndim == 2):
             if w.ndim == 2 and (w.shape[1] % 32 == 0):
                 gs = 128 if (w.shape[1] % 128 == 0) else 32
-                qt_e = _quantize_engram_gaterq_4bit(w, group_size=gs)
+                w_dev = w.to(device=dev, dtype=torch.float32) if dev.type == "cuda" else w
+                qt_e = _quantize_engram_gaterq_4bit(w_dev, group_size=gs)
                 rec_e = FRK1TensorRecord(
                     name=pname,
                     mode=FrankMode.MODE_N_INT4_G128,
@@ -3719,10 +3798,6 @@ def quantize_hf_model_streaming(
                     "host_mmap_eligible": True,
                 },
             )
-
-        # 0b. Strict BF16 2026 spine
-        if _is_bf16_strict_spine(pname):
-            return make_raw_frk1_record(pname, w.to(torch.bfloat16), role="bf16_spine_protected")
 
         # 1. MoE Router -> strictly FP32
         if pname in router_weight_names or pname in router_bias_names:
@@ -4122,6 +4197,78 @@ def quantize_hf_model_streaming(
                 )
             )
             return qt
+
+        # 7b. 3D packed MoE expert tensors `[E, N, K]` (e.g. Qwen4-35B-A3B `*.mlp.experts.{gate_up_proj,down_proj}`)
+        if w.ndim == 3 and ".experts." in pname and (w.shape[2] % 32 == 0):
+            e_cnt, n_out, k_in = int(w.shape[0]), int(w.shape[1]), int(w.shape[2])
+            lidx_cur = _extract_layer_index(pname)
+            is_l0_gu = protect_spine and (lidx_cur == 0) and ("gate_up" in pname or "gate_proj" in pname or "up_proj" in pname)
+            if is_l0_gu:
+                w2d = w.reshape(e_cnt * n_out, k_in).to(device=dev, dtype=torch.float32)
+                rec_3d = make_fp8_row_frk1_record(
+                    pname,
+                    w2d,
+                    role="moe_packed_3d_l0_fp8",
+                    extra_meta={"packed_3d_shape": [e_cnt, n_out, k_in]},
+                )
+                layer_specs.append(
+                    LayerQuantSpec(
+                        name=pname,
+                        mode=FrankMode.FP8_BLK128,
+                        fusion_group=0,
+                        s_global=1.0,
+                        rotation_kind="none",
+                        rotation_block_size=1,
+                        rot_seed=0,
+                        max_batch_m=int(max_batch_m),
+                    )
+                )
+                return rec_3d
+            # Quantize in 32-expert chunks on GPU (peak VRAM < 300 MB) sharing a single s_global!
+            sg_3d = compute_shared_s_global([w.reshape(e_cnt * n_out, k_in)])
+            packed_chunks: List[torch.Tensor] = []
+            scale_chunks: List[torch.Tensor] = []
+            chunk_e = 32
+            for e0 in range(0, e_cnt, chunk_e):
+                e1 = min(e_cnt, e0 + chunk_e)
+                wc = w[e0:e1].reshape((e1 - e0) * n_out, k_in).to(device=dev, dtype=torch.float32)
+                qc = quantize_nvfp4(wc, s_global=sg_3d, fusion_group=0)
+                packed_chunks.append(qc.w_packed.cpu())
+                scale_chunks.append(qc.w_scales.cpu())
+                del wc, qc
+            w_p_all = torch.cat(packed_chunks, dim=0).contiguous()
+            w_s_all = torch.cat(scale_chunks, dim=0).contiguous()
+            rec_nv = FRK1TensorRecord(
+                name=pname,
+                mode=FrankMode.MODE_N_NVFP4,
+                logical_shape=(e_cnt * n_out, k_in),
+                blobs=[
+                    FRK1BlobSpec("w_packed", w_p_all, "weight", 4096),
+                    FRK1BlobSpec("w_scales", w_s_all, "scale", 128),
+                ],
+                fusion_group=0,
+                rot_seed=0,
+                s_global=float(sg_3d),
+                group_size=16,
+                superblock_size=32,
+                extra_meta={
+                    "role": "moe_packed_3d_nvfp4",
+                    "packed_3d_shape": [e_cnt, n_out, k_in],
+                },
+            )
+            layer_specs.append(
+                LayerQuantSpec(
+                    name=pname,
+                    mode=FrankMode.MODE_N_NVFP4,
+                    fusion_group=0,
+                    s_global=float(sg_3d),
+                    rotation_kind="none",
+                    rotation_block_size=1,
+                    rot_seed=0,
+                    max_batch_m=int(max_batch_m),
+                )
+            )
+            return rec_nv
 
         # 8. All other parameters (norms, biases, untied embeddings, non-32-div linears)
         role = "norm" if "norm" in pname.lower() else ("bias" if pname.endswith(".bias") else "raw_protected")
