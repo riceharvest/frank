@@ -3738,11 +3738,12 @@ def quantize_hf_model_streaming(
 
     try:
         config = AutoConfig.from_pretrained(str(model_dir), trust_remote_code=True)
+        raw_cfg_json: Optional[Dict[str, Any]] = None
     except Exception:
-        cfg_json = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
-        config = PretrainedConfig.from_dict(cfg_json)
-        if "text_config" in cfg_json and isinstance(cfg_json["text_config"], dict):
-            config.text_config = PretrainedConfig.from_dict(cfg_json["text_config"])
+        raw_cfg_json = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+        config = PretrainedConfig.from_dict(raw_cfg_json)
+        if "text_config" in raw_cfg_json and isinstance(raw_cfg_json["text_config"], dict):
+            config.text_config = PretrainedConfig.from_dict(raw_cfg_json["text_config"])
     if tokenizer is None:
         try:
             tokenizer = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
@@ -5410,7 +5411,7 @@ def quantize_hf_model_streaming(
         "absorbed_manifold_rv": bool(absorbed_meta["enabled"]),
         "k_proj_bias_count": len(k_proj_biases_meta),
     }
-    cfg_dict = copy.deepcopy(config.to_dict()) if hasattr(config, "to_dict") else {}
+    cfg_dict = copy.deepcopy(raw_cfg_json) if raw_cfg_json is not None else (copy.deepcopy(config.to_dict()) if hasattr(config, "to_dict") else {})
     cfg_dict["quantization_config"] = quant_config_dict
     (out_path / "config.json").write_text(json.dumps(cfg_dict, indent=2, sort_keys=True), encoding="utf-8")
 
@@ -5579,11 +5580,12 @@ def quantize_hf_model_multi_tier(
 
     try:
         config = AutoConfig.from_pretrained(str(model_dir), trust_remote_code=True)
+        raw_cfg_json: Optional[Dict[str, Any]] = None
     except Exception:
-        cfg_json = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
-        config = PretrainedConfig.from_dict(cfg_json)
-        if "text_config" in cfg_json and isinstance(cfg_json["text_config"], dict):
-            config.text_config = PretrainedConfig.from_dict(cfg_json["text_config"])
+        raw_cfg_json = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+        config = PretrainedConfig.from_dict(raw_cfg_json)
+        if "text_config" in raw_cfg_json and isinstance(raw_cfg_json["text_config"], dict):
+            config.text_config = PretrainedConfig.from_dict(raw_cfg_json["text_config"])
     try:
         tokenizer = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
     except Exception:
@@ -6653,7 +6655,7 @@ def quantize_hf_model_multi_tier(
                 "absorbed_manifold_rv": False,
                 "k_proj_bias_count": len(st["k_proj_biases_meta"]),
             }
-            cfg_dict = copy.deepcopy(config.to_dict()) if hasattr(config, "to_dict") else {}
+            cfg_dict = copy.deepcopy(raw_cfg_json) if raw_cfg_json is not None else (copy.deepcopy(config.to_dict()) if hasattr(config, "to_dict") else {})
             cfg_dict["quantization_config"] = quant_config_dict
             (t_out / "config.json").write_text(json.dumps(cfg_dict, indent=2, sort_keys=True), encoding="utf-8")
             if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):

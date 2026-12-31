@@ -16,7 +16,7 @@ Provides:
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
 import inspect
 import json
 import mmap
@@ -894,7 +894,24 @@ class FrankHostMmapEmbedding(nn.Module):
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         orig_shape = input_ids.shape
         out_dev = input_ids.device
+        if input_ids.numel() == 0:
+            return torch.empty((*orig_shape, self.embedding_dim), device=out_dev, dtype=self.out_dtype)
         idx_np = input_ids.detach().to("cpu", dtype=torch.int64).reshape(-1).numpy()
+        valid = (idx_np >= 0) & (idx_np < self.num_embeddings)
+        if not bool(valid.all()):
+            out = torch.zeros((int(idx_np.shape[0]), self.embedding_dim), dtype=self.out_dtype)
+            if bool(valid.any()):
+                v_idx = idx_np[valid]
+                p_rows = torch.from_numpy(self._packed_view[v_idx].copy())
+                s_rows = torch.from_numpy(self._scales_view[v_idx].copy())
+                sub = INT4Uint4b8Tensor(
+                    w_packed=p_rows,
+                    w_scales=s_rows,
+                    shape=(int(v_idx.shape[0]), self.embedding_dim),
+                    group_size=self.group_size,
+                )
+                out[torch.from_numpy(valid)] = dequantize_int4_uint4b8(sub, dtype=self.out_dtype)
+            return out.reshape(*orig_shape, self.embedding_dim).to(device=out_dev)
         p_rows = torch.from_numpy(self._packed_view[idx_np].copy())
         s_rows = torch.from_numpy(self._scales_view[idx_np].copy())
         sub = INT4Uint4b8Tensor(
@@ -910,6 +927,126 @@ class FrankHostMmapEmbedding(nn.Module):
         return (
             f"num_embeddings={self.num_embeddings}, embedding_dim={self.embedding_dim}, "
             f"group_size={self.group_size}, host_mmap=True, gpu_vram_bytes=0"
+        )
+
+
+class FrankShardedHostMmapEmbedding(nn.Module):
+    """Sharded 4-bit GateRQ Engram/PLE table backed by a single shared host-OS `mmap` (0 B GPU VRAM).
+
+    Drops directly into vLLM's `Qwen4ExpNGramEmbedding.ngram_embedding` (exposing
+    `supports_prefetch = False`, `org_vocab_size`, and `num_embeddings`), mapping
+    arbitrary `[..., num_heads]` global n-gram IDs across all `shard_0..shard_{S-1}`
+    4-bit INT4 records in `model.frk1` with 1 shared file descriptor and 0 bytes of GPU VRAM.
+    """
+
+    supports_prefetch: bool = False
+
+    def __init__(
+        self,
+        frk1_path: Union[str, Path],
+        shards: Sequence[Tuple[int, int, int, int, int]],
+        embedding_dim: int,
+        group_size: int = 128,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        super().__init__()
+        if not shards:
+            raise ValueError("FrankShardedHostMmapEmbedding requires at least one shard")
+        self.frk1_path = str(frk1_path)
+        self.embedding_dim = int(embedding_dim)
+        self.group_size = int(group_size)
+        self.out_dtype = dtype
+        self.num_shards = len(shards)
+
+        self._fh = open(self.frk1_path, "rb")
+        self._mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
+        self._shard_views: list[Tuple[np.ndarray, np.ndarray]] = []
+        starts: list[int] = []
+        ends: list[int] = []
+        cursor = 0
+        for wp_off, wp_nb, ws_off, ws_nb, n_rows in shards:
+            n_r = int(n_rows)
+            pv = np.frombuffer(
+                self._mm, dtype=np.uint8, count=int(wp_nb), offset=int(wp_off)
+            ).reshape(n_r, self.embedding_dim // 2)
+            sv = np.frombuffer(
+                self._mm, dtype=np.float16, count=int(ws_nb) // 2, offset=int(ws_off)
+            ).reshape(n_r, self.embedding_dim // self.group_size)
+            self._shard_views.append((pv, sv))
+            starts.append(cursor)
+            cursor += n_r
+            ends.append(cursor)
+        self.org_vocab_size = int(cursor)
+        self.num_embeddings = int(cursor)
+        self._shard_starts = np.asarray(starts, dtype=np.int64)
+        self._shard_ends = np.asarray(ends, dtype=np.int64)
+
+    def close(self) -> None:
+        if getattr(self, "_mm", None) is not None:
+            self._shard_views = []
+            self._mm.close()
+            self._mm = None
+        if getattr(self, "_fh", None) is not None:
+            self._fh.close()
+            self._fh = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        orig_shape = input_ids.shape
+        out_dev = input_ids.device
+        n_total = int(input_ids.numel())
+        if n_total == 0:
+            return torch.empty((*orig_shape, self.embedding_dim), device=out_dev, dtype=self.out_dtype)
+
+        idx_np = input_ids.detach().to("cpu", dtype=torch.int64).reshape(-1).numpy()
+        out_cpu = torch.zeros((n_total, self.embedding_dim), dtype=self.out_dtype)
+        valid_mask = (idx_np >= 0) & (idx_np < self.org_vocab_size)
+        if not bool(valid_mask.any()):
+            return out_cpu.reshape(*orig_shape, self.embedding_dim).to(device=out_dev)
+
+        valid_pos = np.flatnonzero(valid_mask)
+        valid_ids = idx_np[valid_pos]
+        shard_ids = np.searchsorted(self._shard_ends, valid_ids, side="right")
+        local_rows = valid_ids - self._shard_starts[shard_ids]
+
+        # Group queried rows by touched shard (typically <= 16 unique shards per token!)
+        for s_idx in np.unique(shard_ids):
+            s_i = int(s_idx)
+            sel = shard_ids == s_i
+            pos_s = valid_pos[sel]
+            rows_s = local_rows[sel]
+            pv, sv = self._shard_views[s_i]
+            p_rows = torch.from_numpy(pv[rows_s].copy())
+            s_rows = torch.from_numpy(sv[rows_s].copy())
+            sub = INT4Uint4b8Tensor(
+                w_packed=p_rows,
+                w_scales=s_rows,
+                shape=(int(rows_s.shape[0]), self.embedding_dim),
+                group_size=self.group_size,
+            )
+            out_cpu[torch.from_numpy(pos_s)] = dequantize_int4_uint4b8(sub, dtype=self.out_dtype)
+
+        return out_cpu.reshape(*orig_shape, self.embedding_dim).to(
+            device=out_dev, non_blocking=(out_dev.type == "cuda")
+        )
+
+    def dequantize(self, embeddings: torch.Tensor, output_dtype: torch.dtype) -> torch.Tensor:
+        """vLLM `Qwen4ExpPLEEmbedding` contract: rows are already dequantized to float on lookup."""
+        return embeddings if embeddings.dtype == output_dtype else embeddings.to(output_dtype)
+
+    def bind_file_shards(self, *args: Any, **kwargs: Any) -> None:
+        """vLLM disk-offload hook (no-op: shards are already mmap-bound directly to `model.frk1`)."""
+        return None
+
+    def extra_repr(self) -> str:
+        return (
+            f"num_embeddings={self.num_embeddings}, embedding_dim={self.embedding_dim}, "
+            f"shards={self.num_shards}, group_size={self.group_size}, host_mmap=True, gpu_vram_bytes=0"
         )
 
 

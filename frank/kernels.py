@@ -1123,6 +1123,33 @@ if HAVE_TRITON:
         tl.store(out_ptr + pid_t * stride_on + offs_h * stride_ok, val, mask=mask_h)
 
     @triton.jit
+    def _pinned_embed_lookup_kernel(
+        input_ids_ptr,
+        w_ptr,
+        out_ptr,
+        V,
+        H,
+        stride_wn,
+        stride_wk,
+        stride_on,
+        stride_ok,
+        BLOCK_H: tl.constexpr,
+    ):
+        pid_t = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        row_id = tl.load(input_ids_ptr + pid_t).to(tl.int64)
+        valid_row = (row_id >= 0) & (row_id < V)
+        safe_row = tl.where(valid_row, row_id, 0)
+        offs_h = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+        mask_h = offs_h < H
+        val = tl.load(
+            w_ptr + safe_row * stride_wn + offs_h * stride_wk,
+            mask=mask_h & valid_row,
+            other=0.0,
+        )
+        tl.store(out_ptr + pid_t * stride_on + offs_h * stride_ok, val, mask=mask_h)
+
+    @triton.jit
     def _zipf_embed_lookup_kernel(
         input_ids_ptr,
         inv_perm_ptr,
@@ -2580,6 +2607,36 @@ def fast_fp8_row_embed_lookup(
         out.stride(1),
         BLOCK_H=block_h,
         num_warps=2,
+    )
+    return out
+
+
+def fast_pinned_embed_lookup(
+    flat_ids: torch.Tensor,
+    w_pinned: torch.Tensor,
+    vocab_size: int,
+    hidden_size: int,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Zero-copy, zero-VRAM, CUDA-graph-safe GPU gather from a pinned host embedding table."""
+    num_tok = int(flat_ids.numel())
+    out = torch.empty((num_tok, hidden_size), device=flat_ids.device, dtype=out_dtype)
+    if num_tok == 0:
+        return out
+    block_h = 1024 if hidden_size >= 1024 else 256
+    grid = (num_tok, (hidden_size + block_h - 1) // block_h)
+    _pinned_embed_lookup_kernel[grid](
+        flat_ids,
+        w_pinned,
+        out,
+        int(vocab_size),
+        int(hidden_size),
+        w_pinned.stride(0),
+        w_pinned.stride(1),
+        out.stride(0),
+        out.stride(1),
+        BLOCK_H=block_h,
+        num_warps=4,
     )
     return out
 

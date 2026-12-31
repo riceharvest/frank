@@ -2384,6 +2384,376 @@ class TestMarlinPTXAndLinearSVDCompensator:
         assert "FRANK_HOST_MMAP_PLE=1" in card and "darioooooo0o/Qwen4-35B-A3B-Frank-24GB" in card
         assert "https://github.com/riceharvest/frank" in card and "@imdariotoo" in card
 
+    def test_vllm_parity_fixes_pinned_embed_sharded_ple_hf_resolve_and_attn_gate(self, tmp_path: Path):
+        """Regression tests for vLLM parity fixes (output_gate_proj, gate_up_proj no-spike, pinned offload embed, sharded PLE, HF resolve, model_type)."""
+        import types
+        from frank.container import save_frk1, to_frk1_record
+        from frank.hf_loader import FrankShardedHostMmapEmbedding
+        from frank.mode_n import dequantize_int4_uint4b8, quantize_int4_uint4b8, quantize_nvfp4
+        from frank.vllm_quant import (
+            FrankCPUOffloadEmbedding,
+            FrankLinearMethod,
+            FrankModelLoader,
+            FrankQuantizationConfig,
+            _is_vllm_attention_prefix,
+        )
+
+        # 1. MuseGlimmer `output_gate_proj` must be recognized as an attention projection
+        assert _is_vllm_attention_prefix("model.layers.0.self_attn.output_gate_proj") is True
+        qcfg_bf16 = FrankQuantizationConfig(preset="lossless-max", mode="FP8_BLK128", attn_precision="bf16", is_prequantized=True)
+        assert qcfg_bf16._is_layer_protected("model.layers.0.self_attn.output_gate_proj") is True
+        qcfg_fp8 = FrankQuantizationConfig(preset="near-lossless", mode="MODE_N_NVFP4", attn_precision="fp8", is_prequantized=True)
+        assert qcfg_fp8._is_layer_protected("model.layers.0.self_attn.output_gate_proj") is False
+        assert qcfg_fp8._resolve_layer_mode("model.layers.0.self_attn.output_gate_proj") == FrankMode.FP8_BLK128
+
+        # 2. `gate_up_proj` must NOT call `_materialize_fallback_weight` before direct FRK1 attach
+        torch.manual_seed(3)
+        w_g = torch.randn(64, 64) * 0.05
+        w_u = torch.randn(64, 64) * 0.05
+        q_gu = quantize_nvfp4(torch.cat([w_g, w_u], dim=0))
+        q_g = type(q_gu)(w_packed=q_gu.w_packed[:64].clone(), w_scales=q_gu.w_scales[:64].clone(), s_global=q_gu.s_global, shape=(64, 64), group_size=q_gu.group_size)
+        q_u = type(q_gu)(w_packed=q_gu.w_packed[64:].clone(), w_scales=q_gu.w_scales[64:].clone(), s_global=q_gu.s_global, shape=(64, 64), group_size=q_gu.group_size)
+        gu_dir = tmp_path / "gu_nospike"
+        gu_dir.mkdir()
+        save_frk1(
+            gu_dir / "model.frk1",
+            {
+                "model.layers.0.mlp.gate_proj.weight": to_frk1_record("model.layers.0.mlp.gate_proj.weight", q_g),
+                "model.layers.0.mlp.up_proj.weight": to_frk1_record("model.layers.0.mlp.up_proj.weight", q_u),
+            },
+        )
+        fallback_calls = []
+
+        class _SpyLinearMethod(FrankLinearMethod):
+            def _materialize_fallback_weight(self, layer: nn.Module) -> None:
+                fallback_calls.append(self.prefix)
+                super()._materialize_fallback_weight(layer)
+
+        spy_m = _SpyLinearMethod(qcfg_fp8, prefix="model.layers.0.mlp.gate_up_proj", layer_mode=FrankMode.MODE_N_NVFP4)
+        gu_layer = nn.Module()
+        spy_m.create_weights(gu_layer, 64, [64, 64], 64, 128, torch.bfloat16)
+        gu_layer.quant_method = spy_m
+
+        class _MiniGU(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.model = nn.Module()
+                self.model.layers = nn.ModuleList([nn.Module()])
+                self.model.layers[0].mlp = nn.Module()
+                self.model.layers[0].mlp.gate_up_proj = gu_layer
+                self.rem: list[str] = []
+
+            def load_weights(self, ws) -> None:
+                for n, _ in ws:
+                    self.rem.append(n)
+
+        mini_gu = _MiniGU()
+        FrankModelLoader(load_config=None).load_weights(mini_gu, types.SimpleNamespace(model=str(gu_dir), dtype=torch.bfloat16))
+        assert fallback_calls == [], f"gate_up_proj unexpectedly materialized fallback BF16 weight: {fallback_calls}"
+        assert mini_gu.rem == [] and getattr(gu_layer, "_frank_preloaded_frk1", False) is True
+
+        # 3. `FrankCPUOffloadEmbedding`: 0 B GPU VRAM, adversarial OOB/negative/empty IDs, CUDAGraph & fullgraph compile
+        w_emb = torch.randn(512, 128, dtype=torch.bfloat16)
+        dev = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+        if dev.type == "cuda":
+            torch.cuda.synchronize()
+            v0 = torch.cuda.memory_allocated(dev)
+        off_emb = FrankCPUOffloadEmbedding(w_emb, out_dtype=torch.bfloat16)
+        if dev.type == "cuda":
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_allocated(dev) == v0
+            assert off_emb.weight.is_pinned()
+            # Calling `.to("cuda")` and `.to_empty(device="cuda")` must keep `weight` pinned on CPU (0 GPU VRAM)!
+            off_emb.to(dev)
+            off_emb.to_empty(device=dev)
+            torch.cuda.synchronize()
+            assert off_emb.weight.device.type == "cpu" and off_emb.weight.is_pinned()
+            assert torch.cuda.memory_allocated(dev) == v0
+        adv_ids = torch.tensor([[-1, 0, 511, 512], [7, 9999, 42, -5]], device=dev, dtype=torch.long).T
+        got_adv = off_emb(adv_ids)
+        assert got_adv.shape == (4, 2, 128) and got_adv.device == dev
+        for r_i in range(4):
+            for c_i in range(2):
+                tid = int(adv_ids[r_i, c_i].item())
+                if 0 <= tid < 512:
+                    assert (got_adv[r_i, c_i].cpu() - w_emb[tid]).abs().max().item() == 0.0
+                else:
+                    assert got_adv[r_i, c_i].abs().max().item() == 0.0
+        assert off_emb(torch.empty((0,), device=dev, dtype=torch.long)).shape == (0, 128)
+        if dev.type == "cuda":
+            g_ids = torch.tensor([1, 511, -1, 512], device=dev, dtype=torch.long)
+            _ = off_emb(g_ids)
+            torch.cuda.synchronize()
+            cg = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(cg):
+                g_out = off_emb(g_ids)
+            g_ids.copy_(torch.tensor([500, 0, 999, 13], device=dev, dtype=torch.long))
+            cg.replay()
+            torch.cuda.synchronize()
+            assert (g_out[0].cpu() - w_emb[500]).abs().max().item() == 0.0
+            assert g_out[2].abs().max().item() == 0.0
+
+        # 4. Sharded vLLM Qwen4 PLE host-mmap mounting (`FrankShardedHostMmapEmbedding`)
+        ple_dir = tmp_path / "sharded_ple"
+        ple_dir.mkdir()
+        shard_refs = []
+        ple_recs = {}
+        for si, nrows in enumerate((24, 24, 16)):
+            qi = quantize_int4_uint4b8(torch.randn(nrows, 128) * 0.1, group_size=128)
+            shard_refs.append(dequantize_int4_uint4b8(qi, dtype=torch.bfloat16))
+            rec = to_frk1_record(f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{si}.weight", qi)
+            rec.extra_meta["role"] = "engram_ple_4bit_mmap"
+            ple_recs[rec.name] = rec
+        save_frk1(ple_dir / "model.frk1", ple_recs)
+
+        class _FakeVLLMPle(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.model = nn.Module()
+                self.model.layers = nn.ModuleList([nn.Module(), nn.Module()])
+                self.model.layers[1].ple = nn.Module()
+                self.model.layers[1].ple.ple_embedding = nn.Module()
+                self.model.layers[1].ple.ple_embedding.ngram_embedding = nn.Module()
+                self.rem: list[str] = []
+
+            def load_weights(self, ws) -> None:
+                for n, _ in ws:
+                    self.rem.append(n)
+
+        fp = _FakeVLLMPle()
+        FrankModelLoader(load_config=None).load_weights(fp, types.SimpleNamespace(model=str(ple_dir), dtype=torch.bfloat16))
+        assert fp._frank_host_mmap_ple_count == 3 and fp.rem == []
+        sh_mod = fp.model.layers[1].ple.ple_embedding.ngram_embedding
+        assert isinstance(sh_mod, FrankShardedHostMmapEmbedding)
+        assert sh_mod.supports_prefetch is False and sh_mod.org_vocab_size == 64
+        full_ref = torch.cat(shard_refs, dim=0)
+        q_ids = torch.tensor([[0, 23, 24, 47, 48, 63, -1, 64]], device=dev, dtype=torch.long)
+        got_sh = sh_mod(q_ids)
+        assert got_sh.shape == (1, 8, 128) and got_sh.device == dev
+        for j, tid in enumerate(q_ids[0].tolist()):
+            if 0 <= tid < 64:
+                assert (got_sh[0, j].cpu() - full_ref[tid]).abs().max().item() == 0.0
+            else:
+                assert got_sh[0, j].abs().max().item() == 0.0
+        assert sh_mod(torch.empty((0, 4), device=dev, dtype=torch.long)).shape == (0, 4, 128)
+        # Verify vLLM Qwen4ExpPLELayer hooks: `.dequantize(...)` and `.bind_file_shards()`
+        deq_same = sh_mod.dequantize(got_sh, torch.bfloat16)
+        assert deq_same is got_sh
+        deq_f32 = sh_mod.dequantize(got_sh, torch.float32)
+        assert deq_f32.dtype == torch.float32 and torch.equal(deq_f32, got_sh.float())
+        assert sh_mod.bind_file_shards() is None
+        sh_mod.close()
+
+        # 5. `FrankModelLoader._resolve_frk1_path`: HF Hub resolution + FRANK_TIER traversal & missing-tier rejection
+        import os as _os
+        import huggingface_hub
+        orig_dl = huggingface_hub.hf_hub_download
+        seen_calls = []
+        fake_f = tmp_path / "hub_nl.frk1"
+        fake_f.write_bytes(b"FRK1")
+
+        def _fake_hf_dl(repo_id, filename, revision=None, cache_dir=None):
+            seen_calls.append((repo_id, filename, revision, cache_dir))
+            if filename == "nl/model.frk1":
+                return str(fake_f)
+            raise FileNotFoundError(filename)
+
+        huggingface_hub.hf_hub_download = _fake_hf_dl
+        orig_tier = _os.environ.pop("FRANK_TIER", None)
+        try:
+            ldr = FrankModelLoader(load_config=types.SimpleNamespace(download_dir=str(tmp_path)))
+            p_res = ldr._resolve_frk1_path(types.SimpleNamespace(model="darioooooo0o/Muse-Glimmer-1.5-30B-Frank", revision="main"))
+            assert Path(p_res) == fake_f
+            assert [c[1] for c in seen_calls] == ["model.frk1", "nl/model.frk1"]
+
+            # Path traversal in FRANK_TIER must raise ValueError
+            safe_root = tmp_path / "tier_root"
+            safe_root.mkdir()
+            (safe_root / "model.frk1").write_bytes(b"FRK1")
+            evil_dir = tmp_path / "evil_tier"
+            evil_dir.mkdir()
+            (evil_dir / "model.frk1").write_bytes(b"FRK1")
+            for bad_tier in ("../evil_tier", "/etc", "a/b", "a\\b", ".."):
+                _os.environ["FRANK_TIER"] = bad_tier
+                with pytest.raises(ValueError, match="Invalid FRANK_TIER"):
+                    ldr._resolve_frk1_path(types.SimpleNamespace(model=str(safe_root)))
+            # Explicit nonexistent FRANK_TIER must raise FileNotFoundError (NOT silently load root model.frk1!)
+            _os.environ["FRANK_TIER"] = "nonexistent_tier"
+            with pytest.raises(FileNotFoundError, match="FRANK_TIER"):
+                ldr._resolve_frk1_path(types.SimpleNamespace(model=str(safe_root)))
+            # When mdir itself IS the named tier directory, `mdir/model.frk1` resolves cleanly
+            _os.environ["FRANK_TIER"] = "tier_root"
+            assert Path(ldr._resolve_frk1_path(types.SimpleNamespace(model=str(safe_root)))) == safe_root / "model.frk1"
+        finally:
+            huggingface_hub.hf_hub_download = orig_dl
+            if orig_tier is None:
+                _os.environ.pop("FRANK_TIER", None)
+            else:
+                _os.environ["FRANK_TIER"] = orig_tier
+
+        # 6. Streaming quantizer preserves `model_type` & `text_config.model_type` on unknown config fallback
+        from safetensors.torch import save_file
+        from frank.hf_quantize import quantize_hf_model_streaming
+
+        unk_src = tmp_path / "unk_qwen4_src"
+        unk_out = tmp_path / "unk_qwen4_out"
+        unk_src.mkdir()
+        (unk_src / "config.json").write_text(
+            json.dumps(
+                {
+                    "architectures": ["UnknownFutureMoeForConditionalGeneration"],
+                    "model_type": "unknown_future_moe",
+                    "text_config": {
+                        "model_type": "unknown_future_moe_text",
+                        "hidden_size": 64,
+                        "num_hidden_layers": 1,
+                        "vocab_size": 128,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        save_file(
+            {
+                "model.language_model.embed_tokens.weight": torch.randn(128, 64, dtype=torch.bfloat16) * 0.02,
+                "model.language_model.layers.0.self_attn.q_proj.weight": torch.randn(64, 64, dtype=torch.bfloat16) * 0.02,
+                "lm_head.weight": torch.randn(128, 64, dtype=torch.bfloat16) * 0.02,
+            },
+            str(unk_src / "model.safetensors"),
+        )
+        quantize_hf_model_streaming(
+            str(unk_src), str(unk_out), preset="near-lossless", calib_mode="online", device="cpu", dtype=torch.bfloat16, verbose=False
+        )
+        out_cfg = json.loads((unk_out / "config.json").read_text(encoding="utf-8"))
+        assert out_cfg["model_type"] == "unknown_future_moe"
+        assert out_cfg["text_config"]["model_type"] == "unknown_future_moe_text"
+        assert out_cfg["quantization_config"]["quant_method"] == "frank"
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for vLLM MXFP4 MoE Marlin test")
+    def test_vllm_mxfp4_h32_3d_moe_marlin_parity_and_cudagraph(self, tmp_path: Path):
+        """3D MXFP4 (+ H_32) MoE experts direct-attach via Marlin PTX with zero BF16 spike, zero double-quant, and CUDAGraph parity."""
+        import socket
+        import types
+
+        try:
+            from vllm.config import VllmConfig, set_current_vllm_config
+            from vllm.distributed import init_distributed_environment, initialize_model_parallel
+            from vllm.forward_context import set_forward_context
+            from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
+            from vllm.v1.worker.workspace import init_workspace_manager
+        except Exception:
+            pytest.skip("vLLM FusedMoEFactory unavailable in this venv")
+
+        from frank.container import save_frk1, to_frk1_record
+        from frank.mode_m import dequantize_mx, quantize_mxfp4
+        from frank.vllm_quant import FrankModelLoader, FrankQuantizationConfig, _marlin_enabled_for_device
+
+        dev = torch.device("cuda:0")
+        if not _marlin_enabled_for_device(dev):
+            pytest.skip("vLLM Marlin unavailable on this GPU")
+
+        e_cnt, h_dim, i_dim, topk = 8, 256, 128, 2
+        qcfg = FrankQuantizationConfig(preset="balanced", mode="MODE_M_MXFP4_H32", rot_seed=1337, is_prequantized=True)
+        vcfg = VllmConfig()
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        with set_current_vllm_config(vcfg):
+            try:
+                init_distributed_environment(1, 0, f"tcp://127.0.0.1:{port}", 0)
+                initialize_model_parallel(1, 1)
+            except AssertionError:
+                pass
+            try:
+                init_workspace_manager(dev)
+            except Exception:
+                pass
+
+            for li_rot, rot_seed in enumerate((0, 1337)):
+                torch.manual_seed(41 + rot_seed)
+                q13 = quantize_mxfp4(torch.randn(e_cnt * 2 * i_dim, h_dim) * 0.05, rot_seed=rot_seed)
+                q2 = quantize_mxfp4(torch.randn(e_cnt * h_dim, i_dim) * 0.05, rot_seed=rot_seed)
+                r13 = to_frk1_record(f"model.language_model.layers.{li_rot}.mlp.experts.gate_up_proj", q13)
+                r13.extra_meta["packed_3d_shape"] = [e_cnt, 2 * i_dim, h_dim]
+                r2 = to_frk1_record(f"model.language_model.layers.{li_rot}.mlp.experts.down_proj", q2)
+                r2.extra_meta["packed_3d_shape"] = [e_cnt, h_dim, i_dim]
+                tdir = tmp_path / f"mx_rot_{rot_seed}"
+                tdir.mkdir()
+                save_frk1(tdir / "model.frk1", {r13.name: r13, r2.name: r2})
+
+                with torch.device(dev):
+                    class _MiniMxMoE(nn.Module):
+                        def __init__(self, layer_i: int) -> None:
+                            super().__init__()
+                            self.model = nn.Module()
+                            self.model.layers = nn.ModuleList([nn.Module() for _ in range(layer_i + 1)])
+                            self.model.layers[layer_i].mlp = nn.Module()
+                            self.model.layers[layer_i].mlp.experts = FusedMoEFactory(
+                                num_experts=e_cnt,
+                                top_k=topk,
+                                hidden_size=h_dim,
+                                intermediate_size=i_dim,
+                                params_dtype=torch.bfloat16,
+                                quant_config=qcfg,
+                                prefix=f"model.layers.{layer_i}.mlp.experts",
+                            )
+                            self.rem: list[str] = []
+
+                        def load_weights(self, ws) -> None:
+                            for n, _ in ws:
+                                self.rem.append(n)
+
+                    mm = _MiniMxMoE(li_rot)
+
+                FrankModelLoader(load_config=None).load_weights(mm, types.SimpleNamespace(model=str(tdir), dtype=torch.bfloat16))
+                assert mm.rem == [], f"MXFP4 MoE experts should direct-attach without fallback: {mm.rem}"
+                re_mod = mm.model.layers[li_rot].mlp.experts.routed_experts
+                assert re_mod._frank_moe_preloaded is True
+                assert re_mod.quant_method._active_kind == "mxfp4"
+                re_mod.quant_method.process_weights_after_loading(re_mod)
+
+                w13_ref = dequantize_mx(q13, dtype=torch.float32, undo_rotation=True).to(dev).view(e_cnt, 2 * i_dim, h_dim)
+                w2_ref = dequantize_mx(q2, dtype=torch.float32, undo_rotation=True).to(dev).view(e_cnt, h_dim, i_dim)
+                runner = mm.model.layers[li_rot].mlp.experts
+                with set_forward_context(None, vcfg):
+                    for m_sz in (1, 4, 16, 32):
+                        x = torch.randn(m_sz, h_dim, device=dev, dtype=torch.bfloat16) * 0.5
+                        rl = torch.randn(m_sz, e_cnt, device=dev, dtype=torch.bfloat16)
+                        with torch.no_grad():
+                            out = runner(x, rl)
+                            tw, tids = runner.router.select_experts(x, rl)
+                            ref = torch.zeros(m_sz, h_dim, device=dev, dtype=torch.float32)
+                            for t in range(m_sz):
+                                for ki in range(topk):
+                                    eid = int(tids[t, ki].item())
+                                    gu = torch.nn.functional.linear(x[t : t + 1].float(), w13_ref[eid])
+                                    gp, up = gu.chunk(2, dim=-1)
+                                    act = torch.nn.functional.silu(gp) * up
+                                    y = torch.nn.functional.linear(act, w2_ref[eid])
+                                    ref[t : t + 1] += y * tw[t, ki].float()
+                            rel = (out.float() - ref).norm().item() / ref.norm().clamp_min(1e-6).item()
+                            assert rel < 0.015, f"MXFP4 MoE rot_seed={rot_seed} M={m_sz} rel={rel:.6f}"
+                    # Verify empty-batch M=0 guard (zero Marlin Invalid MNK crash!)
+                    x0 = torch.empty((0, h_dim), device=dev, dtype=torch.bfloat16)
+                    rl0 = torch.empty((0, e_cnt), device=dev, dtype=torch.bfloat16)
+                    with torch.no_grad():
+                        out0 = runner(x0, rl0)
+                        assert out0.shape == (0, h_dim) and out0.dtype == torch.bfloat16
+                    # Verify CUDAGraph capture + replay
+                    xg = torch.randn(4, h_dim, device=dev, dtype=torch.bfloat16) * 0.5
+                    rlg = torch.randn(4, e_cnt, device=dev, dtype=torch.bfloat16)
+                    _ = runner(xg, rlg)
+                    torch.cuda.synchronize()
+                    cg = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(cg):
+                        og = runner(xg, rlg)
+                    xg.copy_(torch.randn(4, h_dim, device=dev, dtype=torch.bfloat16) * 0.5)
+                    cg.replay()
+                    torch.cuda.synchronize()
+                    assert (og - runner(xg, rlg)).abs().max().item() == 0.0
+
+
 
 
 

@@ -38,6 +38,7 @@ from .kernels import (
     fast_mxfp6_gemv,
     fast_nvfp4_gemm,
     fast_nvfp4_gemv,
+    fast_pinned_embed_lookup,
     spec_verify_linear,
     triton_available,
 )
@@ -159,6 +160,7 @@ _VLLM_ATTN_LEAVES = frozenset({
     "v_proj",
     "o_proj",
     "qkv_proj",
+    "output_gate_proj",
     "c_attn",
     "query",
     "key",
@@ -1037,7 +1039,7 @@ class FrankFusedMoEMethod(_VLLM_FUSED_MOE_METHOD_BASE):
         layer.register_buffer("frank_moe_comp_b", None)
 
     def get_fused_moe_quant_config(self, layer: nn.Module) -> Any:
-        if self._active_kind == "mode_c":
+        if self._active_kind in ("mode_c", "mxfp4"):
             from vllm.model_executor.layers.fused_moe.config import FUSED_MOE_UNQUANTIZED_CONFIG
 
             return FUSED_MOE_UNQUANTIZED_CONFIG
@@ -1173,8 +1175,16 @@ class FrankFusedMoEMethod(_VLLM_FUSED_MOE_METHOD_BASE):
         w13_s = w13_scales.to(device=dev, dtype=torch.float32).view(e_cnt, w13_shards * n_inter).contiguous()
         w2_s = w2_scales.to(device=dev, dtype=torch.float32).view(e_cnt, h_dim).contiguous()
 
+        import inspect
+
+        conv_params = inspect.signature(convert_to_fp8_moe_kernel_format).parameters
+        conv_first = (
+            {"experts_cls": self.fp8_experts_cls}
+            if "experts_cls" in conv_params
+            else {"fp8_backend": self.fp8_backend}
+        )
         w13_k, w2_k, w13_sk, w2_sk = convert_to_fp8_moe_kernel_format(
-            fp8_backend=self.fp8_backend,
+            **conv_first,
             layer=layer,
             w13=w13_t,
             w2=w2_t,
@@ -1225,6 +1235,126 @@ class FrankFusedMoEMethod(_VLLM_FUSED_MOE_METHOD_BASE):
         self._active_kind = "mode_c"
         layer._frank_moe_preloaded = True
         return True
+
+    def attach_frk1_mxfp4_experts(
+        self,
+        layer: nn.Module,
+        w13_mx: MXTensor,
+        w2_mx: MXTensor,
+    ) -> bool:
+        """Directly attach pre-quantized 3D MXFP4 (+ optional H_32) experts via Marlin MXFP4 MoE (0 BF16 spike, 0 double-quant!)."""
+        if not (isinstance(w13_mx, MXTensor) and isinstance(w2_mx, MXTensor)):
+            return False
+        if w13_mx.mode != FrankMode.MODE_M_MXFP4_H32 or w2_mx.mode != FrankMode.MODE_M_MXFP4_H32:
+            return False
+        e_cnt = int(layer.num_experts)
+        h_dim = int(layer.hidden_size)
+        n_inter = int(layer.intermediate_size_per_partition)
+        w13_shards = 2 if getattr(self.moe, "is_act_and_mul", True) else 1
+        if w13_mx.shape != (e_cnt * w13_shards * n_inter, h_dim) or w2_mx.shape != (e_cnt * h_dim, n_inter):
+            return False
+        if h_dim % 32 != 0 or n_inter % 32 != 0:
+            return False
+        dev = layer.w13_weight.device
+        if dev.type == "meta":
+            dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if not _marlin_enabled_for_device(dev):
+            return False
+        try:
+            from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
+                prepare_moe_mxfp4_layer_for_marlin,
+            )
+            from vllm.model_executor.utils import replace_parameter
+        except Exception:
+            return False
+
+        w13_p = w13_mx.w_packed.view(e_cnt, w13_shards * n_inter, h_dim // 2).to(dev).contiguous()
+        w13_s = w13_mx.w_scales.view(e_cnt, w13_shards * n_inter, h_dim // 32).to(dev).contiguous()
+        w2_p = w2_mx.w_packed.view(e_cnt, h_dim, n_inter // 2).to(dev).contiguous()
+        w2_s = w2_mx.w_scales.view(e_cnt, h_dim, n_inter // 32).to(dev).contiguous()
+
+        w13_k, w2_k, w13_sk, w2_sk, _, _ = prepare_moe_mxfp4_layer_for_marlin(
+            layer, w13_p, w2_p, w13_s, w2_s, None, None
+        )
+        # Pre-warm vLLM's shared MoE Marlin workspace outside CUDA graph capture
+        mods = _get_vllm_marlin_modules()
+        if mods is not None and hasattr(mods[0], "get_marlin_workspace"):
+            mods[0].get_marlin_workspace(dev)
+        replace_parameter(layer, "w13_weight", w13_k.contiguous())
+        layer.register_parameter("w13_weight_scale", nn.Parameter(w13_sk.contiguous(), requires_grad=False))
+        replace_parameter(layer, "w2_weight", w2_k.contiguous())
+        layer.register_parameter("w2_weight_scale", nn.Parameter(w2_sk.contiguous(), requires_grad=False))
+        layer._frank_mxfp4_rot_seed_13 = int(w13_mx.rot_seed)
+        layer._frank_mxfp4_rot_seed_2 = int(w2_mx.rot_seed)
+        self._active_kind = "mxfp4"
+        layer._frank_moe_preloaded = True
+        return True
+
+    def _apply_mxfp4_marlin(
+        self,
+        layer: nn.Module,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """Execute 3D MXFP4 (+ optional block-local H_32) MoE directly via vLLM Marlin PTX MoE."""
+        if int(x.shape[0]) == 0:
+            return torch.empty_like(x)
+        from vllm.model_executor.layers.fused_moe.activation import apply_moe_activation
+        from vllm.model_executor.layers.fused_moe.experts.marlin_moe import fused_marlin_moe
+        from vllm.scalar_type import scalar_types
+
+        rot13 = int(getattr(layer, "_frank_mxfp4_rot_seed_13", 0))
+        rot2 = int(getattr(layer, "_frank_mxfp4_rot_seed_2", 0))
+        target_dtype = getattr(layer, "params_dtype", x.dtype)
+        if target_dtype not in (torch.bfloat16, torch.float16):
+            target_dtype = torch.bfloat16
+        x_in = x if x.dtype == target_dtype else x.to(target_dtype)
+        if not x_in.is_contiguous():
+            x_in = x_in.contiguous()
+        if rot13 != 0:
+            x_in = fast_block_u32_triton(x_in, rot13).to(target_dtype).contiguous()
+
+        act_fn = None
+        if rot2 != 0:
+            def _act_and_rotate(activation, output_buf, input_buf, topk_ids=None, expert_map=None):
+                apply_moe_activation(
+                    activation,
+                    output_buf,
+                    input_buf,
+                    topk_ids=topk_ids,
+                    expert_map=expert_map,
+                )
+                rot_act = fast_block_u32_triton(output_buf, rot2)
+                output_buf.copy_(rot_act if rot_act.dtype == output_buf.dtype else rot_act.to(output_buf.dtype))
+            act_fn = _act_and_rotate
+
+        mods = _get_vllm_marlin_modules()
+        ws = (
+            mods[0].get_marlin_workspace(x_in.device)
+            if mods is not None and hasattr(mods[0], "get_marlin_workspace")
+            else None
+        )
+        tw = topk_weights if topk_weights.dtype == torch.float32 else topk_weights.to(torch.float32)
+        out = fused_marlin_moe(
+            hidden_states=x_in,
+            w1=layer.w13_weight,
+            w2=layer.w2_weight,
+            bias1=None,
+            bias2=None,
+            w1_scale=layer.w13_weight_scale,
+            w2_scale=layer.w2_weight_scale,
+            topk_weights=tw,
+            topk_ids=topk_ids,
+            quant_type_id=scalar_types.float4_e2m1f.id,
+            apply_router_weight_on_input=bool(getattr(layer, "apply_router_weight_on_input", False)),
+            global_num_experts=int(getattr(layer, "global_num_experts", -1)),
+            activation=layer.activation,
+            activation_func=act_fn,
+            expert_map=getattr(layer, "expert_map", None),
+            workspace=ws,
+        )
+        return out if out.dtype == x.dtype else out.to(x.dtype)
 
     def attach_frk1_moe_compensator(self, layer: nn.Module, comp: Any) -> bool:
         """Attach per-expert BF16 outer residual compensator (`[E, r, H]`, `[E, H, r]`) onto MoE layer."""
@@ -1359,7 +1489,7 @@ class FrankFusedMoEMethod(_VLLM_FUSED_MOE_METHOD_BASE):
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
         if getattr(layer, "_frank_moe_preloaded", False):
-            if self._active_kind == "mode_c":
+            if self._active_kind in ("mode_c", "mxfp4"):
                 return
             if self.moe_kernel is None:
                 if self._active_kind == "fp8":
@@ -1390,6 +1520,8 @@ class FrankFusedMoEMethod(_VLLM_FUSED_MOE_METHOD_BASE):
     ) -> Any:
         if self._active_kind == "mode_c":
             out = self._apply_mode_c_active(layer, x, topk_weights, topk_ids)
+        elif self._active_kind == "mxfp4":
+            out = self._apply_mxfp4_marlin(layer, x, topk_weights, topk_ids)
         else:
             assert self.moe_kernel is not None
             out = self.moe_kernel.apply(
@@ -1408,7 +1540,7 @@ class FrankFusedMoEMethod(_VLLM_FUSED_MOE_METHOD_BASE):
 
         comp_a = getattr(layer, "frank_moe_comp_a", None)
         comp_b = getattr(layer, "frank_moe_comp_b", None)
-        if comp_a is not None and comp_b is not None:
+        if comp_a is not None and comp_b is not None and int(x.shape[0]) > 0:
             m_tok, h_dim = int(x.shape[0]), int(x.shape[1])
             top_k = int(topk_ids.shape[1])
             dt = comp_a.dtype
@@ -1676,25 +1808,117 @@ def _attach_compensators_to_layer(
     layer.register_buffer("frank_comp_b", b_blk.contiguous())
 
 
+def _frank_pinned_embed_impl(
+    input_ids: torch.Tensor,
+    weight_cpu: torch.Tensor,
+    vocab_size: int,
+    hidden_size: int,
+) -> torch.Tensor:
+    """Zero-VRAM, bounds-checked embedding gather from pinned host RAM (CUDA-graph safe on CUDA)."""
+    orig_shape = input_ids.shape
+    out_dev = input_ids.device
+    out_dtype = weight_cpu.dtype
+    if input_ids.numel() == 0:
+        return torch.empty((*orig_shape, hidden_size), device=out_dev, dtype=out_dtype)
+
+    if out_dev.type == "cuda" and weight_cpu.is_pinned() and triton_available(out_dev):
+        flat_ids = input_ids.reshape(-1)
+        if flat_ids.dtype != torch.int64:
+            flat_ids = flat_ids.to(torch.int64)
+        if not flat_ids.is_contiguous():
+            flat_ids = flat_ids.contiguous()
+        rows = fast_pinned_embed_lookup(flat_ids, weight_cpu, vocab_size, hidden_size, out_dtype)
+        return rows.reshape(*orig_shape, hidden_size)
+
+    w_dev = weight_cpu.device
+    idx_w = input_ids.detach().to(device=w_dev, dtype=torch.long).reshape(-1)
+    valid = (idx_w >= 0) & (idx_w < vocab_size)
+    safe_idx = torch.where(valid, idx_w, torch.zeros_like(idx_w))
+    gathered = F.embedding(safe_idx, weight_cpu)
+    if not bool(valid.all()):
+        gathered = gathered.masked_fill(~valid.unsqueeze(-1), 0)
+    return gathered.reshape(*orig_shape, hidden_size).to(
+        device=out_dev, dtype=out_dtype, non_blocking=(out_dev.type == "cuda" and w_dev.type == "cpu")
+    )
+
+
+if hasattr(torch.library, "custom_op") and not hasattr(getattr(torch.ops, "frank", None), "pinned_embed"):
+
+    @torch.library.custom_op("frank::pinned_embed", mutates_args=())
+    def _frank_pinned_embed_custom_op(
+        input_ids: torch.Tensor,
+        weight_cpu: torch.Tensor,
+        vocab_size: int,
+        hidden_size: int,
+    ) -> torch.Tensor:
+        return _frank_pinned_embed_impl(input_ids, weight_cpu, vocab_size, hidden_size)
+
+    @_frank_pinned_embed_custom_op.register_fake
+    def _frank_pinned_embed_custom_op_fake(
+        input_ids: torch.Tensor,
+        weight_cpu: torch.Tensor,
+        vocab_size: int,
+        hidden_size: int,
+    ) -> torch.Tensor:
+        return torch.empty(
+            (*input_ids.shape, hidden_size),
+            device=input_ids.device,
+            dtype=weight_cpu.dtype,
+        )
+
+
 class FrankCPUOffloadEmbedding(nn.Module):
-    """CPU-resident input `embed_tokens` (0 B GPU VRAM) for tight VRAM-tier recipes.
+    """Pinned-host-RAM input `embed_tokens` (0 B GPU VRAM, 100% CUDA-graph & torch.compile safe).
 
     Input embeddings are pure O(seq_len) row gathers per step, so keeping an untied
-    `embed_tokens` table on CPU frees 0.5-1.0+ GB VRAM with negligible decode latency.
+    `embed_tokens` table in pinned host RAM and reading queried rows via zero-copy
+    Triton UVA PCIe DMA frees 0.5-2.7 GB VRAM with zero CPU syncs and full
+    `CUDAGraphMode.FULL_AND_PIECEWISE` / `VLLM_COMPILE` compatibility.
     """
 
     def __init__(self, weight_cpu: torch.Tensor, out_dtype: torch.dtype = torch.bfloat16) -> None:
         super().__init__()
-        self.register_buffer("weight", weight_cpu.detach().to(device="cpu", dtype=out_dtype).contiguous())
+        w = weight_cpu.detach().to(device="cpu", dtype=out_dtype).contiguous()
+        if torch.cuda.is_available():
+            try:
+                w = w.pin_memory()
+            except Exception:
+                pass
+        self.register_buffer("weight", w)
         self.num_embeddings = int(self.weight.shape[0])
         self.embedding_dim = int(self.weight.shape[1])
         self.out_dtype = out_dtype
 
+    def _apply(self, fn, recurse: bool = True):
+        """Keep `self.weight` pinned in CPU RAM even when callers invoke `model.to('cuda')` or `to_empty`."""
+        w = self._buffers.get("weight", None)
+        if w is not None:
+            probe = fn(torch.empty((0,), device="cpu", dtype=w.dtype))
+            if probe.dtype != w.dtype:
+                w_new = w.to(device="cpu", dtype=probe.dtype).contiguous()
+                if torch.cuda.is_available():
+                    try:
+                        w_new = w_new.pin_memory()
+                    except Exception:
+                        pass
+                self._buffers["weight"] = w_new
+                self.out_dtype = probe.dtype
+        return self
+
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        out_dev = input_ids.device
-        idx_cpu = input_ids.detach().to(device="cpu", dtype=torch.long)
-        gathered = F.embedding(idx_cpu, self.weight)
-        return gathered.to(device=out_dev, dtype=self.out_dtype, non_blocking=(out_dev.type == "cuda"))
+        if hasattr(getattr(torch.ops, "frank", None), "pinned_embed"):
+            return torch.ops.frank.pinned_embed(
+                input_ids,
+                self.weight,
+                self.num_embeddings,
+                self.embedding_dim,
+            )
+        return _frank_pinned_embed_impl(
+            input_ids,
+            self.weight,
+            self.num_embeddings,
+            self.embedding_dim,
+        )
 
 
 class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
@@ -1705,8 +1929,81 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
             super().__init__(load_config)
         else:
             self.load_config = load_config
+        self._resolved_frk1_cache: Dict[Tuple[str, str, str], str] = {}
+
+    def _resolve_frk1_path(self, model_config: Any) -> Any:
+        from pathlib import Path
+
+        model_ref = str(getattr(model_config, "model", ""))
+        revision = str(getattr(model_config, "revision", None) or "")
+        tier_env = os.environ.get("FRANK_TIER", "").strip()
+        if tier_env:
+            if (
+                Path(tier_env).is_absolute()
+                or tier_env in (".", "..")
+                or any(sep in tier_env for sep in ("/", "\\", "\x00"))
+            ):
+                raise ValueError(
+                    f"Invalid FRANK_TIER {tier_env!r}: must be a single relative tier directory name"
+                )
+        cache = self.__dict__.setdefault("_resolved_frk1_cache", {})
+        cache_key = (model_ref, revision, tier_env)
+        cached = cache.get(cache_key)
+        if cached and Path(cached).is_file():
+            return Path(cached)
+
+        mdir = Path(model_ref)
+        if mdir.is_file() and mdir.suffix == ".frk1":
+            cache[cache_key] = str(mdir)
+            return mdir
+        if mdir.is_dir():
+            mdir_res = mdir.resolve()
+            if tier_env:
+                cands = [mdir / tier_env / "model.frk1"]
+                if mdir.name == tier_env:
+                    cands.append(mdir / "model.frk1")
+            else:
+                cands = [mdir / "model.frk1", mdir / "nl" / "model.frk1"]
+            for cand in cands:
+                if cand.is_file() and cand.resolve().is_relative_to(mdir_res):
+                    cache[cache_key] = str(cand)
+                    return cand
+            raise FileNotFoundError(
+                f"FrankModelLoader: model.frk1 not found in {mdir}"
+                + (f" for FRANK_TIER={tier_env!r}" if tier_env else "")
+            )
+
+        # HuggingFace Hub repo ID fallback: resolve `model.frk1` (or `<tier>/model.frk1` / `nl/model.frk1`)
+        try:
+            from huggingface_hub import hf_hub_download
+        except ImportError as exc:
+            raise FileNotFoundError(
+                f"FrankModelLoader: local path {mdir} not found and huggingface_hub is unavailable"
+            ) from exc
+
+        load_cfg = getattr(self, "load_config", None)
+        download_dir = getattr(load_cfg, "download_dir", None) if load_cfg is not None else None
+        hf_cands = [f"{tier_env}/model.frk1"] if tier_env else ["model.frk1", "nl/model.frk1"]
+        last_exc: Optional[Exception] = None
+        for filename in hf_cands:
+            try:
+                local_file = hf_hub_download(
+                    repo_id=model_ref,
+                    filename=filename,
+                    revision=revision or None,
+                    cache_dir=download_dir,
+                )
+                cache[cache_key] = str(local_file)
+                return Path(local_file)
+            except Exception as exc:
+                last_exc = exc
+        raise FileNotFoundError(
+            f"FrankModelLoader: model.frk1 not found locally or on HF Hub repo {model_ref!r} "
+            f"(candidates={hf_cands}, revision={revision or 'main'}): {last_exc}"
+        ) from last_exc
 
     def download_model(self, model_config: Any) -> None:
+        self._resolve_frk1_path(model_config)
         return None
 
     def _yield_weight_from_obj(
@@ -1777,16 +2074,9 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
             yield tname, w
 
     def get_all_weights(self, model_config: Any, model: nn.Module):
-        from pathlib import Path
         from .container import iter_frk1_tensors, read_frk1_header
 
-        mdir = Path(model_config.model)
-        tier_env = os.environ.get("FRANK_TIER", "").strip()
-        frk1_path = (mdir / tier_env / "model.frk1") if tier_env else (mdir / "model.frk1")
-        if not frk1_path.is_file() and (mdir / "nl" / "model.frk1").is_file():
-            frk1_path = mdir / "nl" / "model.frk1"
-        if not frk1_path.is_file():
-            raise FileNotFoundError(f"FrankModelLoader: model.frk1 not found in {mdir}")
+        frk1_path = self._resolve_frk1_path(model_config)
 
         header_obj, _, _ = read_frk1_header(frk1_path, verify_sha256=True)
         arch_meta = dict(header_obj.get("metadata", {}).get("architecture", {}))
@@ -1799,7 +2089,6 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
             yield from self._yield_weight_from_obj(tname, obj, target_dtype, tied_src, embed_name, lm_head_name)
 
     def load_weights(self, model: nn.Module, model_config: Any) -> None:
-        from pathlib import Path
         from .container import (
             FRK1BlobSpec,
             FRK1TensorRecord,
@@ -1808,13 +2097,7 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
             read_frk1_header,
         )
 
-        mdir = Path(model_config.model)
-        tier_env = os.environ.get("FRANK_TIER", "").strip()
-        frk1_path = (mdir / tier_env / "model.frk1") if tier_env else (mdir / "model.frk1")
-        if not frk1_path.is_file() and (mdir / "nl" / "model.frk1").is_file():
-            frk1_path = mdir / "nl" / "model.frk1"
-        if not frk1_path.is_file():
-            raise FileNotFoundError(f"FrankModelLoader: model.frk1 not found in {mdir}")
+        frk1_path = self._resolve_frk1_path(model_config)
 
         header_obj, payload_start, _ = read_frk1_header(frk1_path, verify_sha256=True)
         meta = dict(header_obj.get("metadata", {}))
@@ -1879,9 +2162,72 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
             )
             ple_mounted = 0
             if host_mmap_ple:
-                from .hf_loader import FrankHostMmapEmbedding
+                from .hf_loader import FrankHostMmapEmbedding, FrankShardedHostMmapEmbedding
 
                 for mod_name, mod in list(model.named_modules()):
+                    # A. Sharded vLLM Qwen4 PLE container (e.g. `*.ple.ple_embedding` holding `.ngram_embedding`)
+                    if hasattr(mod, "ngram_embedding") and not isinstance(mod, nn.Embedding):
+                        for cname in _candidate_prefixes(mod_name):
+                            s0_key = f"{cname}.ngram_embedding.shard_0.weight"
+                            tm0 = tm_by_name.get(s0_key)
+                            if (
+                                tm0 is None
+                                or tm0.get("extra_meta", {}).get("role") != "engram_ple_4bit_mmap"
+                                or int(tm0["mode"]) != int(FrankMode.MODE_N_INT4_G128)
+                            ):
+                                continue
+                            prefix_sh = f"{cname}.ngram_embedding.shard_"
+                            indexed_shards: List[Tuple[int, str, Dict[str, Any]]] = []
+                            for k_tm, v_tm in tm_by_name.items():
+                                if not (k_tm.startswith(prefix_sh) and k_tm.endswith(".weight")):
+                                    continue
+                                idx_str = k_tm[len(prefix_sh) : -len(".weight")]
+                                if not idx_str.isdigit():
+                                    continue
+                                if (
+                                    v_tm.get("extra_meta", {}).get("role") == "engram_ple_4bit_mmap"
+                                    and int(v_tm["mode"]) == int(FrankMode.MODE_N_INT4_G128)
+                                ):
+                                    indexed_shards.append((int(idx_str), k_tm, v_tm))
+                            if not indexed_shards:
+                                continue
+                            indexed_shards.sort(key=lambda x: x[0])
+                            shard_descs: List[Tuple[int, int, int, int, int]] = []
+                            shard_keys: List[str] = []
+                            emb_dim = int(indexed_shards[0][2]["logical_shape"][1])
+                            grp_sz = int(indexed_shards[0][2]["group_size"])
+                            valid_all = True
+                            for _, sk, v_tm in indexed_shards:
+                                bm = {str(bd["name"]): bd for bd in v_tm["blobs"]}
+                                if "w_packed" not in bm or "w_scales" not in bm:
+                                    valid_all = False
+                                    break
+                                wp_bd, ws_bd = bm["w_packed"], bm["w_scales"]
+                                shard_descs.append(
+                                    (
+                                        payload_start + int(wp_bd["rel_offset"]),
+                                        int(wp_bd["nbytes"]),
+                                        payload_start + int(ws_bd["rel_offset"]),
+                                        int(ws_bd["nbytes"]),
+                                        int(v_tm["logical_shape"][0]),
+                                    )
+                                )
+                                shard_keys.append(sk)
+                            if valid_all and shard_descs:
+                                sharded_emb = FrankShardedHostMmapEmbedding(
+                                    frk1_path=frk1_path,
+                                    shards=shard_descs,
+                                    embedding_dim=emb_dim,
+                                    group_size=grp_sz,
+                                    dtype=target_dtype,
+                                )
+                                mod.ngram_embedding = sharded_emb
+                                attached_keys.update(shard_keys)
+                                ple_mounted += len(shard_keys)
+                                break
+                        continue
+
+                    # B. Per-shard `nn.Embedding` module (HF / standalone layout)
                     if not isinstance(mod, nn.Embedding):
                         continue
                     for cname in _candidate_prefixes(mod_name):
@@ -1972,6 +2318,8 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                             attached_moe = False
                             if isinstance(o13, NVFP4Tensor) and isinstance(o2, NVFP4Tensor):
                                 attached_moe = qm.attach_frk1_experts(mod, o13, o2)
+                            elif isinstance(o13, MXTensor) and isinstance(o2, MXTensor):
+                                attached_moe = qm.attach_frk1_mxfp4_experts(mod, o13, o2)
                             elif getattr(o13, "slab_payload", None) is not None and getattr(o2, "slab_payload", None) is not None:
                                 attached_moe = qm.attach_frk1_mode_c_experts(mod, o13, o2)
                             else:
@@ -2056,9 +2404,6 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                     if not getattr(mod, "_frank_preloaded_frk1", False) and isinstance(qm, FrankLinearMethod):
                         qm._materialize_fallback_weight(mod)
                     continue
-
-                if not getattr(mod, "_frank_preloaded_frk1", False) and isinstance(qm, FrankLinearMethod):
-                    qm._materialize_fallback_weight(mod)
 
                 # 3. vLLM fused MergedColumnParallelLinear (`*.gate_up_proj`) -> bit-exact concat of (gate, up)
                 if leaf == "gate_up_proj" and parent:

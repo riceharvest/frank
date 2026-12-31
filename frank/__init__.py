@@ -159,6 +159,7 @@ from .hf_loader import (
     FrankHostMmapEmbedding,
     FrankLinear,
     FrankLinearEmbedding,
+    FrankShardedHostMmapEmbedding,
     FrankZipfEmbedding,
     ZipfMCKPLMHead,
     enable_cuda_graph_decode,
