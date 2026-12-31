@@ -13,7 +13,7 @@ Hardware-native FP4 formats (`NVFP4`, `MXFP4`) keep falling off cliffs on real 3
 On **`meta-models/Muse-Glimmer-1.5-30B`** (single 24 GB Colab L4, exact `O(1 layer)` BF16 teacher), **`Frank near-lossless`** (`16.23 GB no_emb`, `5.16 bpw`, `FP8-row` attn/edge + `NVFP4` MLP + `200` X-weighted BF16 SVD compensators) cuts 6-domain KL **`2.41×` below KIndex `AWQ-W4A16`** (`8.21` vs `19.80 mnat`) and **`1.90×` below `RTN NVFP4`** (`15.56 mnat`), hits **`97.40%` Top-1 (`100.0%` Top-5)** with **`0.000%` confident flips** (`+0.32%` ΔPPL), and runs live on **stock `vLLM 0.36.0` Marlin PTX** (`260/260` Marlin layers, `4/4 FULL CG`) at **`12.01 / 44.91 / 89.07 / 169.51 tok/s`** (`B=1/4/8/16`, **`1.50×` faster** than pure Triton, **`2.13×` faster boot** than AWQ `143s` vs `304s`, **`~97%` HBM-bandwidth parity** with AWQ Marlin). On **`Qwen/Qwen4-35B-A3B`** (hybrid 30 GDN + 10 QSA + 256E/8A MoE + 4× HC + 41 GB PLE/Engram, streamed in **`4.34 GB` peak VRAM**), **`Frank near-lossless`** (`20.14 GB no_emb`, `4.55 bpw`, `GateRQ 4-bit PLE` `10.24 GB`) cuts 6-domain KL **`3.15×` below uniform `RTN NVFP4`** (`35.58` vs `112.04 mnat`), **`5.29×` fewer confident flips** (`0.561%` vs `2.965%`), eliminates perplexity collapse (`-0.23%` vs `+5.38%` ΔPPL), and hits **`1.82 mnat` on 100-turn trajectories** (`99.63%` Top-1, `0.000%` cflip — **beating `FP8-row` `2.61 mnat`**).
 
 <p align="center">
-  <img src="figs/fig1_hero_overview.png" alt="Frank FRK1 Precision Routing, Muse-Glimmer-1.5-30B 6-Domain Quality, and Live Stock vLLM 0.36.0 Marlin PTX Serving on Single 24 GB L4" width="100%">
+  <img src="figs/fig1_pareto_frontier.png" alt="Frank FRK1 Dual-Model Rate-Distortion Pareto Frontier (Dense 30B & Hybrid 35B MoE) and Live Stock vLLM 0.36.0 Speed-Quality Pareto on Single 24 GB L4" width="100%">
 </p>
 
 ---
@@ -185,7 +185,7 @@ Receipts: [`results/colab_l4_muse_glimmer_30b_v2_marlin_svd.json`](results/colab
 Receipt: [`results/colab_l4_qwen4_35b_a3b_e2e.json`](results/colab_l4_qwen4_35b_a3b_e2e.json). Verified on a single Colab **NVIDIA L4** (`4.34 GB` peak streaming VRAM, `761s` end-to-end) against the exact `O(1 layer)` BF16 teacher (`68.03 GB no_emb`, `40.96 GB` PLE/Engram table, `ppl_ref = 2.7858`).
 
 <p align="center">
-  <img src="figs/fig4_qwen4_35b_moe.png" alt="Qwen4-35B-A3B Hybrid MoE + GDN + QSA + GateRQ PLE/Engram 6-Domain Quality, 100-Turn Drift, and Footprint on Colab L4" width="100%">
+  <img src="figs/fig2_tail_risk_and_svd.png" alt="KL Tail Quantile Curves (Median to P99), Tail Risk vs 100-Turn Agentic Survival, and Per-Layer Closed-Form BF16 SVD Compensator Gain" width="100%">
 </p>
 
 | Method (`Qwen/Qwen4-35B-A3B`) | `no_emb` GB (`bpw`) | PLE / Engram | 6-Domain KL (↓) | CVaR 1% (↓) | Conf. Flips (≥1 nat) | ΔPPL | 100-Turn KL (↓) | 100-Turn Top-1 / cflip |
@@ -202,7 +202,7 @@ Receipt: [`results/colab_l4_qwen4_35b_a3b_e2e.json`](results/colab_l4_qwen4_35b_
 ### 3. 30B-Layer Kernels (`Marlin PTX` vs `Triton` vs `cuBLAS BF16`) & Co-Designed `ManifoldKV v5` Stack
 
 <p align="center">
-  <img src="figs/fig2_kernels_and_stack.png" alt="Verified Colab L4 30B-Layer Kernels vs cuBLAS BF16, 30B Tail-Risk CVaR 1%, and Real 30B ManifoldKV v5 Attention Quality" width="100%">
+  <img src="figs/fig3_systems_and_memory.png" alt="Live Stock vLLM 0.36.0 Batch Scaling, Marlin PTX Kernel Latency Drop Dumbbell, and Single-GPU 24 GB Memory Wall with GateRQ PLE and ManifoldKV v5" width="100%">
 </p>
 
 - **Built-in vLLM CUDA Marlin PTX speedup over portable Triton (`[6656×6656]` Muse-30B MLP shape, Law-6 `M=1..16` max diff = `0.0`):**
@@ -219,11 +219,7 @@ Receipt: [`results/colab_l4_qwen4_35b_a3b_e2e.json`](results/colab_l4_qwen4_35b_
 
 ---
 
-### 4. Six Non-Composition Laws Firewall & 30B/35B KIndex Landscape
-
-<p align="center">
-  <img src="figs/fig3_non_composition_and_kindex.png" alt="Six Non-Composition Laws Firewall Matrix with 30B Empirical Law-1 Proof and Published KIndex 30B/35B Hardware-FP4 Cliffs" width="100%">
-</p>
+### 4. Six Non-Composition Laws Firewall
 
 | Law | Enforced Invariant ([`frank/laws.py`](frank/laws.py)) | Failure Mode Prevented |
 | :---: | :--- | :--- |
@@ -283,7 +279,7 @@ Every organ in Frank comes from real systems or math work from the late-2026 qua
 # 1. Automated firewall, container, kernel, streaming, SVD compensator, and vLLM Marlin PTX tests
 pytest -q tests/test_frank.py tests/test_frank_prod.py
 
-# 2. Regenerate all 4 300-DPI publication figures from the verified 30B/35B JSON receipts
+# 2. Regenerate all 3 300-DPI publication figures from the verified 30B/35B JSON receipts
 python scripts/make_figures.py
 ```
 
@@ -310,9 +306,9 @@ frank/
 │   ├── eval_agentic.py  # 6-domain + 100-turn tail-risk (KL, TV, CVaR 1%, cflip, LDD, ΔPPL) harness
 │   └── cli.py           # `frank quantize / inspect / eval` and `frank-serve` CLIs
 ├── scripts/
-│   └── make_figures.py  # Reproduces figs/fig1..4 directly from verified 30B/35B JSON receipts
+│   └── make_figures.py  # Reproduces figs/fig1..3 directly from verified 30B/35B JSON receipts
 ├── results/             # Verified L4 receipts (Muse-30B Marlin+SVD, Muse-30B E2E, Qwen4-35B-A3B)
-├── figs/                # fig1_hero_overview.png, fig2_kernels_and_stack.png, fig3_non_composition_and_kindex.png, fig4_qwen4_35b_moe.png
+├── figs/                # fig1_pareto_frontier.png, fig2_tail_risk_and_svd.png, fig3_systems_and_memory.png
 └── tests/               # test_frank.py, test_frank_prod.py (unit, adversarial, streaming, Marlin PTX & CG suites)
 ```
 
