@@ -3531,12 +3531,18 @@ def quantize_hf_model_streaming(
     model_dir = _resolve_local_safetensors_dir(model_or_path)
     model_source_str = str(model_or_path)
 
-    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, PretrainedConfig
 
-    config = AutoConfig.from_pretrained(str(model_dir))
+    try:
+        config = AutoConfig.from_pretrained(str(model_dir), trust_remote_code=True)
+    except Exception:
+        cfg_json = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+        config = PretrainedConfig.from_dict(cfg_json)
+        if "text_config" in cfg_json and isinstance(cfg_json["text_config"], dict):
+            config.text_config = PretrainedConfig.from_dict(cfg_json["text_config"])
     if tokenizer is None:
         try:
-            tokenizer = AutoTokenizer.from_pretrained(str(model_dir))
+            tokenizer = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
         except Exception:
             tokenizer = None
 

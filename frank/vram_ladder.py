@@ -226,16 +226,23 @@ def profile_from_hf_config(
     lm_head_params = vocab_size * hidden_size
     embed_tokens_params = 0 if tie_emb else vocab_size * hidden_size
 
-    # Engram / PLE lookup tables (e.g. Qwen4 ngram_embedding.shard_0..127 or engram_vocab_size)
+    # Engram / PLE lookup tables (e.g. Qwen4 ngram_vocab_size_base=10M * ple_embed_dim=2048 = 20.48B params!)
     engram_ple_params = 0
+    ngram_vocab_base = int(text_cfg.get("ngram_vocab_size_base", 0) or 0)
     ngram_vocab = int(
         text_cfg.get("ngram_vocab_size", text_cfg.get("engram_vocab_size", text_cfg.get("ple_vocab_size", 0))) or 0
     )
     ngram_dim = int(
-        text_cfg.get("ngram_embedding_dim", text_cfg.get("engram_dim", text_cfg.get("ple_dim", hidden_size))) or hidden_size
+        text_cfg.get(
+            "ple_embed_dim",
+            text_cfg.get("ngram_embedding_dim", text_cfg.get("engram_dim", text_cfg.get("ple_dim", hidden_size))),
+        )
+        or hidden_size
     )
-    ngram_shards = int(text_cfg.get("num_ngram_shards", text_cfg.get("ngram_num_shards", 1)) or 1)
-    if ngram_vocab > 0:
+    if ngram_vocab_base > 0:
+        engram_ple_params = ngram_vocab_base * ngram_dim
+    elif ngram_vocab > 0:
+        ngram_shards = int(text_cfg.get("num_ngram_shards", text_cfg.get("ngram_num_shards", 1)) or 1)
         engram_ple_params = ngram_vocab * ngram_dim * max(1, ngram_shards)
     elif "qwen4" in model_type and int(text_cfg.get("ngram_table_size", 0) or 0) > 0:
         engram_ple_params = int(text_cfg["ngram_table_size"]) * ngram_dim
