@@ -1,7 +1,7 @@
 # Frank (`FRK1`): Multi-Regime Weight Quantization with a Six-Law Non-Composition Firewall, Marlin PTX Serving, and X-Weighted BF16 SVD Compensators
 
-[![HF Muse-30B](https://img.shields.io/badge/HuggingFace-Muse--30B--Frank--NL-FFB000.svg)](https://huggingface.co/darioooooo0o/Muse-Glimmer-1.5-30B-Frank-NL)
-[![HF Qwen4-35B](https://img.shields.io/badge/HuggingFace-Qwen4--35B--Frank--NL-FFB000.svg)](https://huggingface.co/darioooooo0o/Qwen4-35B-A3B-Frank-NL)
+[![HF Muse-30B](https://img.shields.io/badge/HuggingFace-Muse--30B--Frank-FFB000.svg)](https://huggingface.co/darioooooo0o/Muse-Glimmer-1.5-30B-Frank)
+[![HF Qwen4-35B](https://img.shields.io/badge/HuggingFace-Qwen4--35B--Frank-FFB000.svg)](https://huggingface.co/darioooooo0o/Qwen4-35B-A3B-Frank)
 [![Container](https://img.shields.io/badge/Container-FRK1%20SHA--256-0E8A72.svg)](frank/container.py)
 [![Firewall](https://img.shields.io/badge/Firewall-6%20Non--Composition%20Laws-C53030.svg)](frank/laws.py)
 [![vLLM Plugin](https://img.shields.io/badge/vLLM-Stock%20V1%20Marlin%20PTX%20%2B%20FULL%20CG-5A4FCF.svg)](frank/vllm_quant.py)
@@ -9,9 +9,11 @@
 
 **Frank** is Frankenstein's monster stitching together every real, non-slop quantization primitive from late 2026 — **a meme that actually tries**.
 
-Hardware-native FP4 formats (`NVFP4`, `MXFP4`) keep falling off cliffs on real 30B–35B checkpoints when applied uniformly or composed illegally (rotating weights into `G=16`, uncoupled SmoothQuant into `E2M1`, or crushing routers, QSA indexers, GDN, and PLE tables into 4-bit). **Frank** assigns each proven primitive strictly to its legal lane inside one aligned, SHA-256-verified **`FRK1`** container, blocks illegal combinations at build time with a **6-Law Non-Composition Firewall**, quantizes 30B–35B checkpoints in **`O(1 layer)` streaming VRAM (`4.3–10.0 GB`)**, and serves directly in **stock `vLLM 0.36.0` V1 via built-in CUDA Marlin PTX + FULL CUDA graphs** on a single 24 GB GPU where Stock BF16 OOMs.
+Hardware-native FP4 formats (`NVFP4`, `MXFP4`) keep falling off cliffs on real 30B–35B checkpoints when applied uniformly or composed illegally (rotating weights into `G=16`, uncoupled SmoothQuant into `E2M1`, or crushing routers, QSA indexers, GDN, and PLE tables into 4-bit). **Frank** assigns each proven primitive strictly to its legal lane inside one aligned, SHA-256-verified **`FRK1`** container, blocks illegal combinations at build time with a **6-Law Non-Composition Firewall**, quantizes 30B–35B checkpoints in **`O(1 layer)` streaming VRAM (`4.3–10.0 GB`)**, and serves directly in **stock `vLLM 0.36.0` V1 via built-in CUDA Marlin PTX + FULL CUDA graphs** (as well as native **Intel Arc Pro B70 `xe-serve`**) on single 24–48 GB GPUs where Stock BF16 OOMs.
 
-On **`meta-models/Muse-Glimmer-1.5-30B`** (single 24 GB Colab L4, exact `O(1 layer)` BF16 teacher), **`Frank near-lossless`** (`16.23 GB no_emb`, `5.16 bpw`, `FP8-row` attn/edge + `NVFP4` MLP + `200` X-weighted BF16 SVD compensators) cuts 6-domain KL **`2.41×` below KIndex `AWQ-W4A16`** (`8.21` vs `19.80 mnat`) and **`1.90×` below `RTN NVFP4`** (`15.56 mnat`), hits **`97.40%` Top-1 (`100.0%` Top-5)** with **`0.000%` confident flips** (`+0.32%` ΔPPL), and runs live on **stock `vLLM 0.36.0` Marlin PTX** (`260/260` Marlin layers, `4/4 FULL CG`) at **`12.01 / 44.91 / 89.07 / 169.51 tok/s`** (`B=1/4/8/16`, **`1.50×` faster** than pure Triton, **`2.13×` faster boot** than AWQ `143s` vs `304s`, **`~97%` HBM-bandwidth parity** with AWQ Marlin). On **`Qwen/Qwen4-35B-A3B`** (hybrid 30 GDN + 10 QSA + 256E/8A MoE + 4× HC + 41 GB PLE/Engram, streamed in **`4.34 GB` peak VRAM**), **`Frank near-lossless`** (`20.14 GB no_emb`, `4.55 bpw`, `GateRQ 4-bit PLE` `10.24 GB`) cuts 6-domain KL **`3.15×` below uniform `RTN NVFP4`** (`35.58` vs `112.04 mnat`), **`5.29×` fewer confident flips** (`0.561%` vs `2.965%`), eliminates perplexity collapse (`-0.23%` vs `+5.38%` ΔPPL), and hits **`1.82 mnat` on 100-turn trajectories** (`99.63%` Top-1, `0.000%` cflip — **beating `FP8-row` `2.61 mnat`**).
+- **Dense 30B (`meta-models/Muse-Glimmer-1.5-30B`, single 24 GB L4, exact `O(1 layer)` BF16 teacher):** **`Frank near-lossless`** (`16.23 GB no_emb`, `5.16 bpw`, `FP8-row` attn/edge + `NVFP4` MLP + `200` X-weighted BF16 SVD compensators) cuts 6-domain KL **`2.41×` below KIndex `AWQ-W4A16`** (`8.21` vs `19.80 mnat`) and **`1.90×` below `RTN NVFP4`** (`15.56 mnat`), hits **`97.40%` Top-1 (`100.0%` Top-5)** with **`0.000%` confident flips** (`+0.32%` ΔPPL), and runs live on **stock `vLLM 0.36.0` Marlin PTX** (`260/260` Marlin layers, `4/4 FULL CG`) at **`12.01 / 44.91 / 89.07 / 169.51 tok/s`** (`B=1/4/8/16`, **`1.50×` faster** than pure Triton, **`2.13×` faster boot** than AWQ `143s` vs `304s`, **`~97%` HBM-bandwidth parity** with AWQ Marlin).
+- **Hybrid 35B MoE (`Qwen/Qwen4-35B-A3B`, 30 GDN + 10 QSA + 256E/8A MoE + 4× HC + 41 GB PLE, streamed in `4.34 GB` peak VRAM):** **`Frank near-lossless`** (`20.14 GB no_emb`, `4.55 bpw`, `GateRQ 4-bit PLE` `10.24 GB` host-mmap) cuts 6-domain KL **`3.15×` below uniform `RTN NVFP4`** (`35.58` vs `112.04 mnat`), **`5.29×` fewer confident flips** (`0.561%` vs `2.965%`), eliminates perplexity collapse (`-0.23%` vs `+5.38%` ΔPPL), and hits **`1.82 mnat` on 100-turn trajectories** (`99.63%` Top-1, `0.000%` cflip — **beating `FP8-row` `2.61 mnat`**).
+- **Native Intel Arc Pro B70 (`xe-serve`, 53-task head-to-head):** `Qwen4-35B-A3B-Frank` (`nl/`) scores **`51/53` (`96.2%`)** (`16/16` math, `12/12` strict JSON, `5/5` 6-turn, `15/16` Python, `3/4` needle up to 15K prompt tokens) vs `52/53` (`98.1%`) on `XeBit4.9`/`XeBit4.2-Rung4`, with **`11.83s`** engine load (`2.26×` faster than `XeBit4.9`'s `26.79s`) and **`9.83 GiB`** embedded zero-VRAM host-mmap `GateRQ` PLE (`1.97×` less host RAM than XeBit's `19.37 GiB` sidecar). First-pass unfused `256-GRF` / `dense=16b` decode currently runs at **`65.93 tok/s`** `tg256` (up to `75.87 tok/s`) vs `129.44` / `148.49 tok/s` on XeBit — see [Section 3](#3-intel-arc-pro-b70-native-xe-serve-head-to-head-qwen4-35b-a3b) for the full breakdown.
 
 <p align="center">
   <img src="figs/fig0_headline_card.png" alt="Frank (FRK1) Headline Results Showcase — 2.41x Lower KL vs AWQ, Beats FP8 on 100-Turn Drift, 169.5 tok/s Live vLLM Marlin PTX, 4.34 GB Peak VRAM" width="100%">
@@ -20,6 +22,78 @@ On **`meta-models/Muse-Glimmer-1.5-30B`** (single 24 GB Colab L4, exact `O(1 lay
 <p align="center">
   <img src="figs/fig1_pareto_frontier.png" alt="Frank FRK1 Dual-Model Rate-Distortion Pareto Frontier (Dense 30B & Hybrid 35B MoE) and Live Stock vLLM 0.36.0 Speed-Quality Pareto on Single 24 GB L4" width="100%">
 </p>
+
+---
+
+## Pre-Quantized VRAM-Tier Repos & One-Liner Serve (Stock vLLM V1)
+
+Each unified HuggingFace repo ships all VRAM-optimized tiers on `main` as self-contained serving folders (`nl/`, `48gb/`, `32gb/`, `24gb/`, each with `model.frk1`, `config.json`, `frank_manifest.json`, and tokenizer files).
+
+Install once (`frank` auto-registers `--quantization frank` and `--load-format frank` via `vllm.general_plugins`, zero vLLM fork required):
+
+```bash
+pip install git+https://github.com/riceharvest/frank.git git+https://github.com/riceharvest/manifold-kv.git
+# Or from a local checkout:
+pip install -e ".[hf,triton,vllm]"
+```
+
+> **Note:** Including `--include "config.json"` alongside `--include "<tier>/*"` pulls the root `config.json` (~2 KB) so HuggingFace counts tier downloads accurately.
+
+### 1. [`darioooooo0o/Muse-Glimmer-1.5-30B-Frank`](https://huggingface.co/darioooooo0o/Muse-Glimmer-1.5-30B-Frank)
+
+| Tier Folder | `model.frk1` | Quant Recipe | Target Context & KV (`B=1`) |
+| :--- | :---: | :--- | :--- |
+| **[`nl/`](https://huggingface.co/darioooooo0o/Muse-Glimmer-1.5-30B-Frank/tree/main/nl)** | `21.95 GiB` (`23.57 GB`) | Verified `near-lossless` (`5.16 bpw` no-emb, `FP8` attn + `NVFP4` MLP + `SVD-64`, vision incl.) | `KL=8.21 mnat`, `0.000%` cflip (`169.5 tok/s` L4) |
+| **[`48gb/`](https://huggingface.co/darioooooo0o/Muse-Glimmer-1.5-30B-Frank/tree/main/48gb)** | `30.02 GiB` (`32.23 GB`) | `fp8-full` (`9.26 bpw`, `BF16` attn + `FP8` MLP, LM-only, `100%` Marlin) | `1024k` `manifold_4b4b` KV |
+| **[`32gb/`](https://huggingface.co/darioooooo0o/Muse-Glimmer-1.5-30B-Frank/tree/main/32gb)** | `18.19 GiB` (`19.53 GB`) | `near-lossless-marlin + svd32` (LM-only, `100%` Marlin, `emb→CPU`) | `1024k` `manifold_4b3b` KV |
+| **[`24gb/`](https://huggingface.co/darioooooo0o/Muse-Glimmer-1.5-30B-Frank/tree/main/24gb)** | `18.70 GiB` (`20.08 GB`) | `near-lossless-marlin` (`5.77 bpw` LM-only, `100%` Marlin, `emb→CPU`) | `467k` `manifold_4b3b` KV |
+
+```bash
+# nl/ — Verified Near-Lossless (vision included, 8.21 mnat KL, 0.000% cflip; add --language-model-only for 24 GB text-only)
+hf download darioooooo0o/Muse-Glimmer-1.5-30B-Frank --include "config.json" --include "nl/*" --local-dir ./muse-frank && \
+vllm serve ./muse-frank/nl --quantization frank --load-format frank
+
+# 48gb/ — 48 GB GPU (fp8-full, 1M context via manifold_4b4b)
+hf download darioooooo0o/Muse-Glimmer-1.5-30B-Frank --include "config.json" --include "48gb/*" --local-dir ./muse-frank && \
+vllm serve ./muse-frank/48gb --quantization frank --load-format frank --language-model-only --max-model-len 1048576 --kv-cache-dtype manifold_4b4b
+
+# 32gb/ — 32 GB GPU (near-lossless + svd32, 1M context via manifold_4b3b + CPU embed offload)
+hf download darioooooo0o/Muse-Glimmer-1.5-30B-Frank --include "config.json" --include "32gb/*" --local-dir ./muse-frank && \
+FRANK_OFFLOAD_EMBED_TOKENS=1 vllm serve ./muse-frank/32gb --quantization frank --load-format frank --language-model-only --max-model-len 1048576 --kv-cache-dtype manifold_4b3b
+
+# 24gb/ — 24 GB GPU (near-lossless, 467k context via manifold_4b3b + CPU embed offload)
+hf download darioooooo0o/Muse-Glimmer-1.5-30B-Frank --include "config.json" --include "24gb/*" --local-dir ./muse-frank && \
+FRANK_OFFLOAD_EMBED_TOKENS=1 vllm serve ./muse-frank/24gb --quantization frank --load-format frank --language-model-only --max-model-len 478208 --kv-cache-dtype manifold_4b3b
+```
+
+### 2. [`darioooooo0o/Qwen4-35B-A3B-Frank`](https://huggingface.co/darioooooo0o/Qwen4-35B-A3B-Frank)
+
+Every tier quantizes the **41 GB BF16 PLE/Engram table** with non-Zipf **`GateRQ` 4-bit** (`~10.2 GiB`, `4.0×` smaller) and supports **0-GPU-VRAM host-mmap offloading (`FRANK_HOST_MMAP_PLE=1`)**, while keeping Law-5 spine tensors protected (`FP32` routers/norms, `BF16` QSA indexers/PLE/beta-alpha, `>=FP8` GDN/mHC/shared experts).
+
+| Tier Folder | `model.frk1` Disk / GPU (mmap PLE) | Quant Recipe | Target Context & KV (`B=1`) |
+| :--- | :---: | :--- | :--- |
+| **[`nl/`](https://huggingface.co/darioooooo0o/Qwen4-35B-A3B-Frank/tree/main/nl)** | `31.47 GiB` / `~19.5 GiB` | Verified `near-lossless` (`4.76 bpw` total / `4.55` no-emb, `GateRQ 4b` PLE) | `KL=35.58 mnat`; **`1.82 mnat` 100-turn** (beats FP8) |
+| **[`48gb/`](https://huggingface.co/darioooooo0o/Qwen4-35B-A3B-Frank/tree/main/48gb)** | `45.41 GiB` / `32.81 GiB` | `fp8-full` (`6.86 bpw`, `BF16` attn + `FP8` experts, vision incl., `100%` Marlin) | `1024k` `fp8` KV (`10.20 GiB`) |
+| **[`32gb/`](https://huggingface.co/darioooooo0o/Qwen4-35B-A3B-Frank/tree/main/32gb)** | `36.16 GiB` / `24.41 GiB` | `near-lossless-marlin` (`5.51 bpw`, Fisher-top 42% `FP8` experts + `NVFP4`, `emb→CPU`) | `1024k` `manifold_4b3b` KV (`4.64 GiB`) |
+| **[`24gb/`](https://huggingface.co/darioooooo0o/Qwen4-35B-A3B-Frank/tree/main/24gb)** | `30.20 GiB` / `18.02 GiB` | `balanced-mxfp4-marlin` (`4.60 bpw`, `FP8` attn/spine + `MXFP4` experts, `emb→CPU`) | `983k` `manifold_3b3b` KV (`3.85 GiB`) |
+
+```bash
+# nl/ — Verified Near-Lossless (31.47 GiB disk, ~19.5 GiB GPU w/ host-mmap PLE)
+hf download darioooooo0o/Qwen4-35B-A3B-Frank --include "config.json" --include "nl/*" --local-dir ./qwen4-frank && \
+FRANK_HOST_MMAP_PLE=1 vllm serve ./qwen4-frank/nl --quantization frank --load-format frank
+
+# 48gb/ — 48 GB GPU (fp8-full, vision included, 1M fp8 KV)
+hf download darioooooo0o/Qwen4-35B-A3B-Frank --include "config.json" --include "48gb/*" --local-dir ./qwen4-frank && \
+FRANK_HOST_MMAP_PLE=1 vllm serve ./qwen4-frank/48gb --quantization frank --load-format frank --max-model-len 1048576 --kv-cache-dtype fp8
+
+# 32gb/ — 32 GB GPU (near-lossless-marlin, 42% FP8 experts, 1M manifold_4b3b KV)
+hf download darioooooo0o/Qwen4-35B-A3B-Frank --include "config.json" --include "32gb/*" --local-dir ./qwen4-frank && \
+FRANK_HOST_MMAP_PLE=1 FRANK_OFFLOAD_EMBED_TOKENS=1 vllm serve ./qwen4-frank/32gb --quantization frank --load-format frank --language-model-only --max-model-len 1048576 --kv-cache-dtype manifold_4b3b
+
+# 24gb/ — 24 GB GPU (balanced-mxfp4-marlin, 983k manifold_3b3b KV)
+hf download darioooooo0o/Qwen4-35B-A3B-Frank --include "config.json" --include "24gb/*" --local-dir ./qwen4-frank && \
+FRANK_HOST_MMAP_PLE=1 FRANK_OFFLOAD_EMBED_TOKENS=1 vllm serve ./qwen4-frank/24gb --quantization frank --load-format frank --language-model-only --max-model-len 1006592 --kv-cache-dtype manifold_3b3b
+```
 
 ---
 
@@ -77,24 +151,7 @@ print(f"Law-6 M=1 vs M=16 max_abs_diff: {(y_m1[0] - y_m16[0]).abs().max().item()
 
 ---
 
-## Install & Quickstart (Stock vLLM V1 — Zero Fork)
-
-`frank` installs as a `vllm.general_plugins` out-of-tree plugin, auto-registering `--quantization frank` and `--load-format frank` on stock `vLLM` V1 with zero forks or patches:
-
-```bash
-pip install -e ".[hf,triton,vllm]"      # full quantizer + Triton kernels + stock vLLM V1 Marlin PTX plugin
-```
-
-### 1. Serve the Pre-Quantized 30B Checkpoint Directly from HuggingFace (Single 24 GB GPU)
-
-```bash
-vllm serve darioooooo0o/Muse-Glimmer-1.5-30B-Frank-NL \
-  --quantization frank --load-format frank \  # auto-repacks 260/260 layers per-layer into CUDA Marlin PTX
-  --language-model-only \                     # skip 3.8 GB vision tower for text-only serving
-  --max-model-len 2048 --enable-prefix-caching
-```
-
-### 2. Quantize Any 30B–70B HF Model in `O(1 Layer)` Streaming VRAM (`<10 GB`)
+## Quantize Your Own Checkpoints (`O(1 Layer)` Streaming VRAM)
 
 ```bash
 # Quality-first 100% Marlin-PTX checkpoint (FP8 attn/edge + NVFP4 MLP + X-weighted BF16 SVD compensators)
@@ -106,7 +163,7 @@ frank quantize meta-models/Muse-Glimmer-1.5-30B --out ./muse-30b-frk1 \
 frank inspect ./muse-30b-frk1
 ```
 
-### 3. Full-Stack Long-Context Agent Serving (`Frank` + `ManifoldKV v5` + `UniSpec v2`)
+### Full-Stack Long-Context Agent Serving (`Frank` + `ManifoldKV v5` + `UniSpec v2`)
 
 ```bash
 # Offline RoPE-free ManifoldKV R_v absorption deletes 2 online rotation GEMMs/layer
@@ -134,6 +191,8 @@ vllm serve ./muse-30b-frk1-mkv \
 <summary><b>Advanced CLI Flags, Environment Controls & Python Loader API</b></summary>
 
 - `VLLM_FRANK_MARLIN=1` (default): automatically repacks `MODE_N_NVFP4`, `MODE_N_INT4_G128`, `MODE_M_MXFP4_H32`, and `FP8_BLK128` (`fp8_row`) per-layer at load time into stock vLLM CUDA Marlin PTX layout, immediately freeing the raw FRK1 buffers (`0 B` extra VRAM). Set `VLLM_FRANK_MARLIN=0` to force portable Triton kernels.
+- `FRANK_HOST_MMAP_PLE=1`: keeps 4-bit `GateRQ` PLE/Engram shards host-mmapped (`0 B` GPU VRAM) and gathers only active token rows per step.
+- `FRANK_OFFLOAD_EMBED_TOKENS=1`: keeps `embed_tokens` on CPU RAM to free GPU VRAM for ultra-long KV context (`467k–1M` on 24–32 GB GPUs).
 - `--compensator-rank N`: override the X-weighted BF16 SVD compensator rank (`default: 64` on `down_proj` and `32` on `gate_proj`/`up_proj` for `min(N, K) >= 1024` under `near-lossless` full calibration; `0` disables compensators).
 - `--calib-data traces.jsonl`: supply real agentic/tool-calling transcripts for calibration (recommended for long-horizon reasoning models).
 - `--absorb-manifold-kv`: pre-fold per-layer Haar-orthogonal $R_v$ into `(W_V, W_O)` (GQA) or latent rotation into `(W_DKV, W_UK, W_UV)` (MLA) with zero online runtime cost.
@@ -153,9 +212,13 @@ model, tokenizer, meta = load_frk1_hf_model("./muse-30b-frk1", device="cuda")
 
 ## Headline Results & Figures
 
-### 1. Dense 30B: `meta-models/Muse-Glimmer-1.5-30B` Quality & Live Stock `vLLM 0.36.0` Marlin PTX
+### 1. Dense 30B: `meta-models/Muse-Glimmer-1.5-30B` Quality, Public Quants & Live Stock `vLLM 0.36.0` Marlin PTX
 
-Receipts: [`results/colab_l4_muse_glimmer_30b_v2_marlin_svd.json`](results/colab_l4_muse_glimmer_30b_v2_marlin_svd.json) & [`results/colab_l4_muse_glimmer_30b_e2e.json`](results/colab_l4_muse_glimmer_30b_e2e.json). Verified on a single Colab **NVIDIA L4** (`sm_89`, `23.66 GB / 22.03 GiB`, PyTorch `2.14.1+cu130`, Triton `3.8.0`, `transformers 5.24.1`, stock `vllm 0.36.0`). Exact `O(1 layer)` BF16 teacher (`ppl_ref = 2.5334`) across 6 held-out domains (`1,536` tok: code, math proof, JSON tools, systems arch, debug RCA, reasoning prose) + 100-turn agentic trajectory (`1,600` tok).
+Receipts: [`results/colab_l4_muse_glimmer_30b_v2_marlin_svd.json`](results/colab_l4_muse_glimmer_30b_v2_marlin_svd.json) & [`results/colab_l4_muse_glimmer_30b_e2e.json`](results/colab_l4_muse_glimmer_30b_e2e.json) · Unified HF Repo: [`darioooooo0o/Muse-Glimmer-1.5-30B-Frank`](https://huggingface.co/darioooooo0o/Muse-Glimmer-1.5-30B-Frank). Verified on a single Colab **NVIDIA L4** (`sm_89`, `23.66 GB / 22.03 GiB`, PyTorch `2.14.1+cu130`, Triton `3.8.0`, `transformers 5.24.1`, stock `vllm 0.36.0`). Exact `O(1 layer)` BF16 teacher (`ppl_ref = 2.5334`) across 6 held-out domains (`1,536` tok: code, math proof, JSON tools, systems arch, debug RCA, reasoning prose) + 100-turn agentic trajectory (`1,600` tok).
+
+<p align="center">
+  <img src="figs/fig_muse_30b_showcase.png" alt="Muse-Glimmer-1.5-30B Frank vs Public Quants Showcase — Same-Teacher H2H vs stelterlab AWQ-W4A16 and Public Competitor Matrix" width="100%">
+</p>
 
 | Method (`meta-models/Muse-Glimmer-1.5-30B`) | `no_emb` GB (`bpw`) | Mean KL (↓) | Mean TV (↓) | CVaR 1% (↓) | Conf. Flips (≥1 nat) | Top-1 / Top-5 (↑) | Geomean LDD (↓) | Live L4 `vLLM` `B=1 / 4 / 8 / 16` (`tok/s`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -164,7 +227,7 @@ Receipts: [`results/colab_l4_muse_glimmer_30b_v2_marlin_svd.json`](results/colab
 | **`Frank near-lossless` (`FRK1` + Marlin + SVD)** | **`16.23` (`5.16`)** | **`8.21 mnat`** *(1.30 100t)* | **`0.0248`** | **`0.2289`** | **`0.000%`** | **`97.40% / 100.0%`** *(99.75% 100t)* | **`38.03`** | **`12.01 / 44.91 / 89.07 / 169.51`** *(260/260 Marlin PTX, `143s` boot)* |
 | `Frank near-lossless` *(v1, no SVD comp)* | `15.73` (`5.00`) | `11.34 mnat` *(0.81 100t)* | `0.0291` | `0.2696` | `0.000%` | `97.07% / 100.0%` | `45.36` | *(Triton v1 baseline: `8.45 / 31.35 / 60.26 / 112.71`)* |
 | `RTN NVFP4` ($U=I$ baseline) | `14.15` (`4.50`) | `15.56 mnat` | `0.0350` | `0.2799` | `0.158%` | `96.35% / 99.93%` | `52.05` | — |
-| `Law-1 Violation` (`H32 → G=16 NVFP4`) | `14.15` (`4.50`) | `17.91 mnat` | `0.0364` | `0.3422` | `0.236%` | `96.35% / 99.93%` | `53.23` | *(blocked by `frank/laws.py`)* |
+| `Law-1 Violation` (`H32 → G=16 NVFP4`) | `14.15` (`4.50`) | `17.91 mnat` | `0.0364` | `0.3422` | `0.236%` | `96.35% / 99.81%` | `53.23` | *(blocked by `frank/laws.py`)* |
 | `AWQ-W4A16` (`stelterlab`, KIndex `84.4`) | `15.77` (`4.21`) | `19.80 mnat` | `0.0393` | `0.3256` | `0.158%` | `96.75% / 99.87%` | `57.60` | `15.56 / 59.21 / 115.52 / 214.61` *(Marlin PTX, `304s` boot)* |
 
 - **~97% HBM-bandwidth parity with AWQ Marlin at `2.41×` lower KL:** `Frank near-lossless` (`5.16 bpw` = `FP8-row` attn/edge + `NVFP4` interior MLP + `200` fused BF16 SVD compensators = `375.2 MB`) reads `1.225×` more weight bytes per token than uniform `4.21 bpw` `AWQ-W4A16` (`1 / 1.225 = 81.6%` theoretical bandwidth ceiling vs `79.0%` measured `169.51 / 214.61 tok/s`), boots **`2.13×` faster** (`142.84s` vs `304.4s`), captures `4/4 FULL_DECODE_ONLY CUDA graphs` in `2s` (`0.14 GiB`, `20.94 GiB` alloc, `7,723` KV tokens), scales **`14.1×`** from `B=1` to `B=16`, and eliminates confident token flips (`0.000%` vs `0.158%`).
@@ -187,7 +250,11 @@ Receipts: [`results/colab_l4_muse_glimmer_30b_v2_marlin_svd.json`](results/colab
 
 ### 2. Hybrid 35B MoE: `Qwen/Qwen4-35B-A3B` (30 GDN + 10 QSA + 256E/8A MoE + 4× HC + 41 GB PLE)
 
-Receipt: [`results/colab_l4_qwen4_35b_a3b_e2e.json`](results/colab_l4_qwen4_35b_a3b_e2e.json) · Checkpoint: [`darioooooo0o/Qwen4-35B-A3B-Frank-NL`](https://huggingface.co/darioooooo0o/Qwen4-35B-A3B-Frank-NL) (`33.79 GB` `model.frk1` vs `113.65 GB` BF16 = `3.36×` savings, SHA-256 verified `1,466` records). Verified on a single Colab **NVIDIA L4** (`4.34 GB` peak streaming VRAM, `761s` end-to-end) against the exact `O(1 layer)` BF16 teacher (`68.03 GB no_emb`, `40.96 GB` PLE/Engram table, `ppl_ref = 2.7858`).
+Receipt: [`results/colab_l4_qwen4_35b_a3b_e2e.json`](results/colab_l4_qwen4_35b_a3b_e2e.json) · Unified HF Repo: [`darioooooo0o/Qwen4-35B-A3B-Frank`](https://huggingface.co/darioooooo0o/Qwen4-35B-A3B-Frank) (`nl/` tier: `33.79 GB` / `31.47 GiB` `model.frk1` vs `113.65 GB` BF16 = `3.36×` savings). Verified on a single Colab **NVIDIA L4** (`4.34 GB` peak streaming VRAM, `761s` end-to-end) against the exact `O(1 layer)` BF16 teacher (`68.03 GB no_emb`, `40.96 GB` PLE/Engram table, `ppl_ref = 2.7858`).
+
+<p align="center">
+  <img src="figs/fig_qwen4_35b_showcase.png" alt="Qwen4-35B-A3B Frank vs Public Quants Showcase — Same-Teacher H2H, Official Vendor 4-Bit KIndex Drop, and Public Competitor Matrix" width="100%">
+</p>
 
 <p align="center">
   <img src="figs/fig2_tail_risk_and_svd.png" alt="KL Tail Quantile Curves (Median to P99), Tail Risk vs 100-Turn Agentic Survival, and Per-Layer Closed-Form BF16 SVD Compensator Gain" width="100%">
@@ -204,7 +271,33 @@ Receipt: [`results/colab_l4_qwen4_35b_a3b_e2e.json`](results/colab_l4_qwen4_35b_
 
 ---
 
-### 3. 30B-Layer Kernels (`Marlin PTX` vs `Triton` vs `cuBLAS BF16`) & Co-Designed `ManifoldKV v5` Stack
+### 3. Intel Arc Pro B70 Native `xe-serve` Head-to-Head (`Qwen4-35B-A3B`)
+
+Receipt: [`results/b70_xe_serve_qwen4_h2h_microbenches.json`](results/b70_xe_serve_qwen4_h2h_microbenches.json) · Harness: [`scripts/bench_xe_serve_qwen4_h2h.py`](scripts/bench_xe_serve_qwen4_h2h.py). Verified on a single **Intel Arc Pro B70** (`bmg_g31`, `30.30 GiB` usable Level Zero VRAM) running native `xe-serve` over its live OpenAI HTTP API with **identical flags across all 3 arms** (`--no-auto --no-vision --no-mtp --max-seq 32768 --kv-quant int8 --no-think`, greedy decode).
+
+<p align="center">
+  <img src="figs/fig_qwen4_35b_microbenches_vs_parts.png" alt="Qwen4-35B-A3B Live B70 xe-serve 53-Task Microbenches, Colab L4 100-Turn KL, and Public KIndex Comparison Across Every Frank's Parts Format Family" width="100%">
+</p>
+
+| Metric (53-Task Live B70 `xe-serve` Suite) | **`Frank NL` (`nl/model.frk1`)** | `XeBit4.9` | `XeBit4.2-Rung4` |
+| :--- | :---: | :---: | :---: |
+| **Overall Pass Rate** | **`51 / 53` (`96.2%`)** | `52 / 53` (`98.1%`) | `52 / 53` (`98.1%`) |
+| Executable Python Coding (unit-tested Pass@1) | `15 / 16` (`93.8%`) | `16 / 16` (`100.0%`) | `16 / 16` (`100.0%`) |
+| Multi-Step Math & Reasoning (exact numeric) | **`16 / 16` (`100.0%`)** | `16 / 16` (`100.0%`) | `15 / 16` (`93.8%`) |
+| Strict JSON & Tool Schema Adherence | **`12 / 12` (`100.0%`)** | `12 / 12` (`100.0%`) | `12 / 12` (`100.0%`) |
+| Needle-in-a-Haystack (2K / 4K / 8K / 12K, up to `15,001` tok) | `3 / 4` *(4K/8K/12K pass; 2K safety refusal)* | `3 / 4` *(12K safety refusal)* | `4 / 4` |
+| 6-Turn Stateful Continuity | **`5 / 5` (`100.0%`)** | `5 / 5` (`100.0%`) | `5 / 5` (`100.0%`) |
+| 40-Layer Engine Load Time (`boot_wall_s`) | **`11.83s`** *(`30.13s` wall)* | `26.79s` *(`27.61s` wall)* | `16.91s` *(`17.57s` wall)* |
+| GPU Weights VRAM | `20.64 GiB` *(`dense=16b`)* | `18.29 GiB` *(`dense=8b`)* | `17.70 GiB` *(`dense=4b`)* |
+| Host RAM PLE / Engram Footprint | **`9.83 GiB`** *(`frk1-mmap` GateRQ 4b, embedded)* | `19.37 GiB` *(`INT8_ROW128` RAM sidecar)* | `19.37 GiB` *(`INT8_ROW128` RAM sidecar)* |
+| Decode Throughput `tg256` (`50→256` tok) | `65.93 tok/s` *(up to `75.87 tok/s` in suite)* | `129.44 tok/s` *(up to `129.70 tok/s`)* | `148.49 tok/s` *(up to `148.85 tok/s`)* |
+
+- **Quality parity, fast engine load & half the host RAM:** Frank `nl/` achieves **`16/16` math** (beating `XeBit4.2-Rung4`'s `15/16`), **`12/12` strict JSON**, **`5/5` 6-turn stateful tracking**, and **`15/16` executable Python** (`kth_largest` missed); its only needle miss was a safety refusal on the 2K "vault launch key" prompt while retrieving 4K/8K/12K needles verbatim up to `15,001` prompt tokens. Engine load is **`2.26×` faster** than `XeBit4.9` (`11.83s` vs `26.79s`), and the embedded 128-shard `GateRQ` 4-bit PLE table mounts directly from `model.frk1` at **`9.83 GiB` host-mmap (`0 B` GPU VRAM)** — **`1.97×` less host RAM** than XeBit's `19.37 GiB` prefaulted `INT8_ROW128` sidecar (`ngram_int8_row128.bin`).
+- **Honest diagnosis of the B70 decode speed gap (`65.93` vs `129.44–148.49 tok/s`):** Frank's first-pass `xe-serve` backend is currently ~2× slower than XeBit on Battlemage decode for two specific implementation reasons, not a format limit: (1) all `473` `FP8` spine tensors are currently decoded into BF16 (`dense=16b`), doubling spine HBM traffic vs XeBit's `dense=8b` W8A16 INT8 / `dense=4b` paths (and accounting for the `30.13s` total wall boot via a double-open of `model.frk1`), and (2) the initial OpenCL MoE kernel (`qwen4_frk1_nvfp4`) compiles at `256-GRF` (half the Xe2 EU occupancy of `128-GRF`) with unfused `W2` + top-k reduce + shared-expert launches. Wiring the spine into `dense=8b` and fusing MoE into `128-GRF` 0-spill kernels is actively in progress.
+
+---
+
+### 4. 30B-Layer Kernels (`Marlin PTX` vs `Triton` vs `cuBLAS BF16`) & Co-Designed `ManifoldKV v5` Stack
 
 <p align="center">
   <img src="figs/fig3_systems_and_memory.png" alt="Live Stock vLLM 0.36.0 Batch Scaling, Marlin PTX Kernel Latency Drop Dumbbell, and Single-GPU 24 GB Memory Wall with GateRQ PLE and ManifoldKV v5" width="100%">
@@ -213,18 +306,18 @@ Receipt: [`results/colab_l4_qwen4_35b_a3b_e2e.json`](results/colab_l4_qwen4_35b_
 - **Built-in vLLM CUDA Marlin PTX speedup over portable Triton (`[6656×6656]` Muse-30B MLP shape, Law-6 `M=1..16` max diff = `0.0`):**
   - `NVFP4 (G=16)`: **`212 → 82 µs` (`2.59×`)** at `M=1`, **`197 → 86 µs` (`2.30×`)** at `M=16`.
   - `MXFP4 + H_32 (G=32)`: **`183 → 94 µs` (`1.94×`)** at `M=1`, **`192 → 94 µs` (`2.04×`)** at `M=16`.
-  - `INT4-G128/64/32 (uint4b8)`: **`104 → 76 µs` (`1.37×`)** at `M=1`, **`113 → 76 µs` (`1.48×`)** at `M=8`.
+  - `INT4-G128/64/32 (uint4b8)`: **`104 → 76 µs` (`1.37×`)** at `M=1`, **`113 → 76 µs` (`1.49×`)** at `M=8`.
   - `FP8-row (E4M3)`: **`161 → 147 µs` (`1.10×`)** at `M=8`, **`147 → 143 µs` (`1.03×`)** at `M=16`.
 - **Portable Triton `M=1..32+` fallback on Colab L4 (`sm_89`, zero host syncs):**
-  - `MLP Up [19968×6656]`: `INT4` `357–372 µs` (`2.80–2.99×` vs cuBLAS BF16), `NVFP4` `398–408 µs` (`2.57–2.65×`).
-  - `MLP Down [6656×19968]`: `INT4` `377–380 µs` (`2.73–2.88×`), `NVFP4` `454–519 µs` (`2.10–2.26×`).
+  - `MLP Up [19968×6656]`: `INT4` `357–372 µs` (`2.80–2.99×` vs cuBLAS BF16), `NVFP4` `398–538 µs` (`1.99–2.65×` across `M=1..16`; `398–408 µs` at `M=1/16`).
+  - `MLP Down [6656×19968]`: `INT4` `377–380 µs` (`2.73–2.88×`), `NVFP4` `454–562 µs` (`1.91–2.26×` across `M=1..16`; `454–519 µs` at `M=1/16`).
   - `Attn Q/O`: `FP8-row`/`NVFP4`/`INT4` `51–84 µs` (`2.58–3.93×`), `MXFP6 H_32` `91–135 µs` (`1.59–2.21×`).
 - **Co-designed `ManifoldKV v5` on real `Muse-Glimmer-1.5-30B` activations (`6` layers `[0, 3, 15, 27, 39, 51]`, `Hq=32, Hkv=2, D=128, seq=1600`):**
   - `ManifoldKV v5` (`manifold_4b_s4d2b`, `4.0×` compression) achieves **`0.0532` mean attention rel-L2 (`0.9974` cosine similarity)** — **`4.66×` lower attention error than `KIVI-2b`** (`0.2482`, `0.9672` cosine) vs `FP8 KV` (`0.0055`, `2.0×`).
 
 ---
 
-### 4. Six Non-Composition Laws Firewall
+### 5. Six Non-Composition Laws Firewall
 
 | Law | Enforced Invariant ([`frank/laws.py`](frank/laws.py)) | Failure Mode Prevented |
 | :---: | :--- | :--- |
@@ -284,8 +377,11 @@ Every organ in Frank comes from real systems or math work from the late-2026 qua
 # 1. Automated firewall, container, kernel, streaming, SVD compensator, and vLLM Marlin PTX tests
 pytest -q tests/test_frank.py tests/test_frank_prod.py
 
-# 2. Regenerate all 3 300-DPI publication figures from the verified 30B/35B JSON receipts
+# 2. Regenerate publication & public competitor showcase figures from verified JSON receipts
 python scripts/make_figures.py
+python scripts/make_muse_showcase.py
+python scripts/make_qwen4_showcase.py
+python scripts/make_qwen4_microbench_graphic.py
 ```
 
 ---
@@ -306,14 +402,19 @@ frank/
 │   ├── codesign.py      # Offline RoPE-free ManifoldKV R_v / MLA latent rotation absorption
 │   ├── kernels.py       # Zero-sync Triton M=1..32+ kernels & Law-6 spec_verify_linear
 │   ├── hf_quantize.py   # O(1 layer) safetensors streaming quantizer, presets, & GateRQ PLE
+│   ├── vram_ladder.py   # VRAM-tier ladder planner (48 GB / 32 GB / 24 GB + ManifoldKV budgets)
 │   ├── hf_loader.py     # In-process FrankLinear / ZipfMCKPLMHead PyTorch loader
 │   ├── vllm_quant.py    # Zero-fork stock vLLM V1 plugin, per-layer Marlin PTX repack, & FrankModelLoader
 │   ├── eval_agentic.py  # 6-domain + 100-turn tail-risk (KL, TV, CVaR 1%, cflip, LDD, ΔPPL) harness
 │   └── cli.py           # `frank quantize / inspect / eval` and `frank-serve` CLIs
 ├── scripts/
-│   └── make_figures.py  # Reproduces figs/fig1..3 directly from verified 30B/35B JSON receipts
-├── results/             # Verified L4 receipts (Muse-30B Marlin+SVD, Muse-30B E2E, Qwen4-35B-A3B)
-├── figs/                # fig0_headline_card.png, fig1_pareto_frontier.png, fig2_tail_risk_and_svd.png, fig3_systems_and_memory.png
+│   ├── make_figures.py                # Reproduces figs/fig0..3 directly from verified 30B/35B JSON receipts
+│   ├── make_muse_showcase.py          # Reproduces figs/fig_muse_30b_showcase.png
+│   ├── make_qwen4_showcase.py         # Reproduces figs/fig_qwen4_35b_showcase.png
+│   ├── make_qwen4_microbench_graphic.py # Reproduces figs/fig_qwen4_35b_microbenches_vs_parts.png
+│   └── bench_xe_serve_qwen4_h2h.py    # 53-task native B70 xe-serve H2H microbench (Frank vs XeBit)
+├── results/             # Verified L4 receipts + b70_xe_serve_qwen4_h2h_microbenches.json
+├── figs/                # fig0..3 + fig_muse_30b_showcase.png, fig_qwen4_35b_showcase.png, fig_qwen4_35b_microbenches_vs_parts.png
 └── tests/               # test_frank.py, test_frank_prod.py (unit, adversarial, streaming, Marlin PTX & CG suites)
 ```
 

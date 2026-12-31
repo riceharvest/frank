@@ -657,8 +657,8 @@ def make_headline_card(m30: dict, m30_v2: dict, q4: dict) -> Path:
                     color=col if is_hero else "#CBD5E1", ha="left", va="center", zorder=4)
 
     # Clean footer bar
-    ax.text(0.038, 0.038, "github.com/riceharvest/frank   ·   huggingface.co/darioooooo0o/Muse-Glimmer-1.5-30B-Frank-NL",
-            fontsize=10.5, fontweight="bold", color="#94A3B8", va="center", ha="left")
+    ax.text(0.038, 0.038, "github.com/riceharvest/frank   ·   hf.co/darioooooo0o/Muse-Glimmer-1.5-30B-Frank   ·   Qwen4-35B-A3B-Frank",
+            fontsize=10.2, fontweight="bold", color="#94A3B8", va="center", ha="left")
     ax.text(0.962, 0.038, "100% Real Verified Receipts  ·  Exact O(1 Layer) BF16 Teacher  ·  Zero Synthetic Claims",
             fontsize=9.8, color="#64748B", va="center", ha="right")
 
