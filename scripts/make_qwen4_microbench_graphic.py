@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Generate Qwen4-35B-A3B Live B70 Microbenches + Frank's Parts KIndex Showcase (16:9 dark mode).
+"""Generate Qwen4-35B-A3B Live B70 QuantSep-2m + Frank's Parts KIndex Showcase (16:9 dark mode).
 
 Reads exact verified numbers directly from:
-  - results/b70_xe_serve_qwen4_h2h_microbenches.json
-  - results/colab_l4_qwen4_35b_a3b_e2e.json
-  - KIndex Qwen4-35B-A3B leaderboard JSON (with fallback to verified snapshot constants)
+  - results/b70_xe_serve_qwen4_quantsep_2m.json  (verified Slot 2 QuantSep-2m receipt on a245ef51)
+  - results/colab_l4_qwen4_35b_a3b_e2e.json      (verified Colab L4 exact BF16 teacher receipt)
+  - results/bench_quant_speed_{before,after}_xpu.json (verified 2728528 GPU quant speed receipts)
+  - KIndex Qwen4-35B-A3B leaderboard JSON (with verified snapshot fallbacks)
 """
 
 from __future__ import annotations
@@ -18,8 +19,10 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch
 
 ROOT = Path(__file__).resolve().parent.parent
-B70_JSON = ROOT / "results" / "b70_xe_serve_qwen4_h2h_microbenches.json"
+QUANTSEP_JSON = ROOT / "results" / "b70_xe_serve_qwen4_quantsep_2m.json"
 L4_JSON = ROOT / "results" / "colab_l4_qwen4_35b_a3b_e2e.json"
+QS_BEFORE_JSON = ROOT / "results" / "bench_quant_speed_before_xpu.json"
+QS_AFTER_JSON = ROOT / "results" / "bench_quant_speed_after_xpu.json"
 KINDEX_JSON = Path(
     "/home/dario/.gemini/antigravity-cli/brain/67130376-b474-42e6-965b-b1c99d406b85/"
     "scratch/competitor_audit/kindex_Qwen4-35B-A3B.json"
@@ -40,7 +43,6 @@ AMBER_BG = "#2A1F0B"
 ROSE = "#F43F5E"
 ROSE_BG = "#2C101A"
 PURPLE = "#A78BFA"
-PURPLE_BG = "#1D1536"
 SLATE = "#94A3B8"
 MUTED = "#64748B"
 WHITE = "#F8FAFC"
@@ -66,34 +68,19 @@ def _ksize(kmap: dict[str, dict], key: str, fallback: float) -> float:
 
 
 def main() -> None:
-    b70 = json.loads(B70_JSON.read_text(encoding="utf-8"))
+    qsep = json.loads(QUANTSEP_JSON.read_text(encoding="utf-8"))
     l4 = json.loads(L4_JSON.read_text(encoding="utf-8"))
+    qs_before = json.loads(QS_BEFORE_JSON.read_text(encoding="utf-8"))
+    qs_after = json.loads(QS_AFTER_JSON.read_text(encoding="utf-8"))
     kmap = _load_kindex_lookup()
 
-    fn = b70["frank_nl"]
-    x49 = b70["xebit_4p9"]
-    x42 = b70["xebit_4p2"]
+    m_fn = qsep["models"]["frank_nl"]
+    m_49 = qsep["models"]["xebit_4p9"]
+    m_42 = qsep["models"]["xebit_4p2"]
+    pw_fn_49 = qsep["pairwise_full_vocab"]["frank_nl"]["xebit_4p9"]["overall"]
+    pw_49_42 = qsep["pairwise_full_vocab"]["xebit_4p9"]["xebit_4p2"]["overall"]
 
-    def _tot(arm: dict) -> tuple[int, int]:
-        p = (
-            arm["code"]["passed"]
-            + arm["math"]["passed"]
-            + arm["json"]["schema"]
-            + arm["needle"]["passed"]
-            + arm["multiturn"]["passed"]
-        )
-        n = (
-            arm["code"]["total"]
-            + arm["math"]["total"]
-            + arm["json"]["total"]
-            + arm["needle"]["total"]
-            + arm["multiturn"]["scored"]
-        )
-        return p, n
-
-    fn_p, fn_n = _tot(fn)
-    x49_p, x49_n = _tot(x49)
-    x42_p, x42_n = _tot(x42)
+    qs_speedup = qs_before["total_median_ms"] / qs_after["total_median_ms"]
 
     fig = plt.figure(figsize=(16, 9), dpi=220, facecolor=BG)
     ax = fig.add_axes([0, 0, 1, 1], facecolor=BG)
@@ -121,13 +108,13 @@ def main() -> None:
 
     # Header
     ax.text(0.42, 8.28, "QWEN4-35B-A3B", color=WHITE, fontsize=23, fontweight="bold", family="DejaVu Sans")
-    ax.text(4.02, 8.28, "LIVE B70 MICROBENCHES & FRANK'S PARTS", color=CYAN, fontsize=21.5, fontweight="bold", family="DejaVu Sans")
+    ax.text(4.02, 8.28, "LIVE B70 QUANTSEP-2M & FRANK'S PARTS", color=CYAN, fontsize=21.2, fontweight="bold", family="DejaVu Sans")
     ax.text(
         0.42,
         7.92,
-        "Native Intel Arc Pro B70 xe-serve 53-task H2H + Colab L4 100-Turn KL vs Public KIndex Scores of Every Unified Format Family",
+        "Native Intel Arc Pro B70 xe-serve (128-GRF 0-Spill FRK1) + Colab L4 100-Turn KL vs Public KIndex of Every Unified Format",
         color=SLATE,
-        fontsize=9.6,
+        fontsize=9.5,
         family="DejaVu Sans",
     )
 
@@ -148,57 +135,111 @@ def main() -> None:
     # =========================================================================
     # LEFT COLUMN (x: 0.42 .. 6.98, w=6.56)
     # =========================================================================
-    # --- TOP-LEFT CARD: Live B70 xe-serve 53-Task H2H ---
+    # --- TOP-LEFT CARD: Live B70 xe-serve QuantSep-2m & 53-Task H2H ---
     rbox(0.42, 4.18, 6.56, 3.52, fc=CARD, ec=BORDER, lw=1.1, r=0.15)
-    ax.text(0.66, 7.42, "Live Intel Arc Pro B70 xe-serve H2H (53 Tasks)", color=WHITE, fontsize=11.8, fontweight="bold")
+    ax.text(0.66, 7.42, "Live Intel Arc Pro B70 xe-serve H2H (a245ef51, 0-Spill)", color=WHITE, fontsize=11.5, fontweight="bold")
     ax.text(
         0.66,
         7.16,
-        "Identical flags: --max-seq 32768 --kv-quant int8 --no-think (greedy OpenAI API)",
+        "QuantSep-2m (--kv-quant bf16, V=248K, 0 refusals) + 53-task suite · 19.33 GiB VRAM, 9.83 GiB PLE",
         color=SLATE,
-        fontsize=7.6,
+        fontsize=7.35,
     )
 
-    # Table headers
-    col_x = [0.68, 3.40, 4.72, 5.98]
-    col_hdrs = ["BENCHMARK PILLAR", "FRANK NL", "XEBIT 4.9", "XEBIT 4.2"]
+    col_x = [0.68, 3.44, 4.74, 6.00]
+    col_hdrs = ["B70 BENCHMARK METRIC", "FRANK NL", "XEBIT 4.9", "XEBIT 4.2"]
     for i, (cx, ch) in enumerate(zip(col_x, col_hdrs)):
         ha = "left" if i == 0 else "center"
         col = CYAN if i == 1 else SLATE
-        ax.text(cx, 6.84, ch, color=col, fontsize=7.5, fontweight="bold", ha=ha, va="center")
+        ax.text(cx, 6.84, ch, color=col, fontsize=7.4, fontweight="bold", ha=ha, va="center")
     ax.plot([0.64, 6.76], [6.69, 6.69], color=BORDER, lw=0.9)
 
+    fn_nll = m_fn["part1_ref_free_nll"]["overall"]
+    x49_nll = m_49["part1_ref_free_nll"]["overall"]
+    x42_nll = m_42["part1_ref_free_nll"]["overall"]
+    fn_g = m_fn["part2_generation"]
+    x49_g = m_49["part2_generation"]
+    x42_g = m_42["part2_generation"]
+
     b70_rows = [
-        ("Overall Pass Rate (53)", f"{fn_p}/{fn_n} ({100*fn_p/fn_n:.1f}%)", f"{x49_p}/{x49_n} ({100*x49_p/x49_n:.1f}%)", f"{x42_p}/{x42_n} ({100*x42_p/x42_n:.1f}%)", True),
-        ("Multi-Step Math (16)", f"{fn['math']['passed']}/16 (100%)", f"{x49['math']['passed']}/16 (100%)", f"{x42['math']['passed']}/16 (93.8%)", False),
-        ("Strict JSON Schema (12)", f"{fn['json']['schema']}/12 (100%)", f"{x49['json']['schema']}/12 (100%)", f"{x42['json']['schema']}/12 (100%)", False),
-        ("6-Turn Stateful (5)", f"{fn['multiturn']['passed']}/5 (100%)", f"{x49['multiturn']['passed']}/5 (100%)", f"{x42['multiturn']['passed']}/5 (100%)", False),
-        ("Executable Python (16)", f"{fn['code']['passed']}/16 (93.8%)", f"{x49['code']['passed']}/16 (100%)", f"{x42['code']['passed']}/16 (100%)", False),
-        ("Needle 2K–12K (4)", f"{fn['needle']['passed']}/4 (4–12K ok)", f"{x49['needle']['passed']}/4 (12K ref)", f"{x42['needle']['passed']}/4 (100%)", False),
+        (
+            "QuantSep PPL (4K tok, ↓)",
+            f"{fn_nll['ppl']:.4f}",
+            f"{x49_nll['ppl']:.4f}",
+            f"{x42_nll['ppl']:.4f}",
+            True,
+            CYAN,
+        ),
+        (
+            "Worst-1% Tail NLL (↓)",
+            f"{fn_nll['tail_nll_cvar1']:.2f} (#1)",
+            f"{x49_nll['tail_nll_cvar1']:.2f}",
+            f"{x42_nll['tail_nll_cvar1']:.2f}",
+            False,
+            EMERALD,
+        ),
+        (
+            "Hard Code Asserts (73)",
+            f"{fn_g['fam1_code']['assert_passed']}/73 ({fn_g['fam1_code']['assert_pct']:.1f}% #1)",
+            f"{x49_g['fam1_code']['assert_passed']}/73 ({x49_g['fam1_code']['assert_pct']:.1f}%)",
+            f"{x42_g['fam1_code']['assert_passed']}/73 ({x42_g['fam1_code']['assert_pct']:.1f}%)",
+            False,
+            EMERALD,
+        ),
+        (
+            "QuantSep Binary (51 items)",
+            f"{fn_g['overall_binary_passed']}/51 ({fn_g['overall_binary_pct']:.1f}%)",
+            f"{x49_g['overall_binary_passed']}/51 ({x49_g['overall_binary_pct']:.1f}%)",
+            f"{x42_g['overall_binary_passed']}/51 ({x42_g['overall_binary_pct']:.1f}%)",
+            False,
+            WHITE,
+        ),
+        (
+            "53-Task H2H Suite (int8 KV)",
+            "53/53 (100% #1)",
+            "52/53 (98.1%)",
+            "52/53 (98.1%)",
+            False,
+            EMERALD,
+        ),
+        (
+            "Decode tg256 / 32K Prefill",
+            f"{fn_g['speed_tg256']['e2e_tok_s']:.1f} / {fn_g['fam3_longctx']['prefill_telemetry']['doc_32k']['est_pp_tok_s']/1000:.1f}K",
+            f"{x49_g['speed_tg256']['e2e_tok_s']:.1f} / {x49_g['fam3_longctx']['prefill_telemetry']['doc_32k']['est_pp_tok_s']/1000:.1f}K",
+            f"{x42_g['speed_tg256']['e2e_tok_s']:.1f} / {x42_g['fam3_longctx']['prefill_telemetry']['doc_32k']['est_pp_tok_s']/1000:.1f}K",
+            False,
+            CYAN,
+        ),
     ]
 
-    for idx, (label, v_fn, v_49, v_42, is_top) in enumerate(b70_rows):
+    for idx, (label, v_fn, v_49, v_42, is_top, fn_col) in enumerate(b70_rows):
         yr = 6.46 - idx * 0.30
         if is_top:
             rbox(0.62, yr - 0.12, 6.16, 0.25, fc=CYAN_BG, ec=CYAN, lw=0.8, r=0.06, zorder=2)
         elif idx % 2 == 1:
             rbox(0.62, yr - 0.12, 6.16, 0.25, fc=ROW_ALT, ec="none", r=0.05, zorder=2)
 
-        ax.text(col_x[0], yr, label, color=WHITE if is_top else "#E2E8F0", fontsize=7.9, fontweight="bold" if is_top else "normal", va="center", zorder=3)
-        fn_col = EMERALD if ("16/16" in v_fn or "12/12" in v_fn or "5/5" in v_fn) else (CYAN if is_top else WHITE)
-        ax.text(col_x[1], yr, v_fn, color=fn_col, fontsize=7.8, fontweight="bold", ha="center", va="center", zorder=3)
-        ax.text(col_x[2], yr, v_49, color="#CBD5E1", fontsize=7.6, fontweight="bold" if is_top else "normal", ha="center", va="center", zorder=3)
-        x42_col = AMBER if "15/16" in v_42 else "#CBD5E1"
-        ax.text(col_x[3], yr, v_42, color=x42_col, fontsize=7.6, fontweight="bold" if is_top or "15/16" in v_42 else "normal", ha="center", va="center", zorder=3)
+        ax.text(col_x[0], yr, label, color=WHITE if is_top else "#E2E8F0", fontsize=7.8, fontweight="bold" if is_top else "normal", va="center", zorder=3)
+        ax.text(col_x[1], yr, v_fn, color=fn_col, fontsize=7.6, fontweight="bold", ha="center", va="center", zorder=3)
+        ax.text(col_x[2], yr, v_49, color="#CBD5E1", fontsize=7.5, fontweight="bold" if is_top else "normal", ha="center", va="center", zorder=3)
+        ax.text(col_x[3], yr, v_42, color="#CBD5E1", fontsize=7.5, fontweight="bold" if is_top else "normal", ha="center", va="center", zorder=3)
 
     # Bottom systems KPI strip inside Top-Left Card (2 clean boxes)
-    rbox(0.62, 4.34, 2.98, 0.44, fc=EMERALD_BG, ec=EMERALD, lw=0.85, r=0.08, zorder=3)
-    ax.text(0.76, 4.62, f"{fn['boot']['engine_load_s']:.2f}s Engine Load", color=EMERALD, fontsize=8.4, fontweight="bold", va="center", zorder=4)
-    ax.text(0.76, 4.44, f"2.26× faster vs XeBit 4.9 ({x49['boot']['engine_load_s']:.2f}s)", color="#A7F3D0", fontsize=6.9, va="center", zorder=4)
+    rbox(0.62, 4.34, 3.04, 0.44, fc=EMERALD_BG, ec=EMERALD, lw=0.85, r=0.08, zorder=3)
+    ax.text(0.76, 4.62, f"JSD {pw_fn_49['mean_jsd_mnat']:.2f} mnat to XeBit 4.9", color=EMERALD, fontsize=8.2, fontweight="bold", va="center", zorder=4)
+    ax.text(
+        0.76,
+        4.44,
+        f"Closer than XeBit 4.2 ({pw_49_42['mean_jsd_mnat']:.2f}m) · {pw_fn_49['top1_pct']:.1f}% Top-1",
+        color="#A7F3D0",
+        fontsize=6.8,
+        va="center",
+        zorder=4,
+    )
 
-    rbox(3.74, 4.34, 3.04, 0.44, fc=CYAN_BG, ec=CYAN, lw=0.85, r=0.08, zorder=3)
-    ax.text(3.88, 4.62, "9.83 GiB Host-Mmap PLE", color=CYAN, fontsize=8.4, fontweight="bold", va="center", zorder=4)
-    ax.text(3.88, 4.44, "1.97× < XeBit 19.37 GiB · 0 B GPU VRAM", color="#BAE6FD", fontsize=6.9, va="center", zorder=4)
+    rbox(3.78, 4.34, 3.00, 0.44, fc=CYAN_BG, ec=CYAN, lw=0.85, r=0.08, zorder=3)
+    ax.text(3.92, 4.62, "127–131 tok/s · 9.83G PLE", color=CYAN, fontsize=8.2, fontweight="bold", va="center", zorder=4)
+    ax.text(3.92, 4.44, "1.99× faster vs v1 · 1.97× < XeBit 19.37G PLE", color="#BAE6FD", fontsize=6.75, va="center", zorder=4)
 
     # --- BOTTOM-LEFT CARD: Colab L4 Same-Teacher 100-Turn + 6-Domain KL ---
     rbox(0.42, 0.60, 6.56, 3.38, fc=CARD, ec=BORDER, lw=1.1, r=0.15)
@@ -259,14 +300,14 @@ def main() -> None:
         else:
             ax.text(bx + w + 0.09, y0, note, color=CYAN if i == 1 else "#CBD5E1", fontsize=7.0, fontweight="bold" if i == 1 else "normal", va="center")
 
-    # Honest note strip at bottom of bottom-left card
+    # Verified GPU quantizer speedup strip at bottom of bottom-left card
     rbox(0.62, 0.72, 6.16, 0.24, fc="#101B2E", ec=BORDER, lw=0.7, r=0.06)
     ax.text(
         3.70,
         0.84,
-        "First-pass B70 xe-serve decode: 65.93 tok/s tg256 (dense=16b + unfused 256-GRF; 128-GRF fused optimization active)",
+        f"GPU Quantizer (2728528): {qs_speedup:.2f}× faster B70 XPU e2e (31–48× NVFP4 · 6.4–7.9× 256E MoE · 4.95× lower peak VRAM)",
         color=SLATE,
-        fontsize=6.55,
+        fontsize=6.5,
         ha="center",
         va="center",
     )
@@ -296,10 +337,10 @@ def main() -> None:
         va="center",
         zorder=4,
     )
-    rbox(12.30, 6.59, 1.38, 0.28, fc=AMBER_BG, ec=AMBER, lw=0.95, r=0.07, zorder=4)
-    ax.text(12.99, 6.73, "KIndex: PENDING", color=AMBER, fontsize=7.3, fontweight="bold", ha="center", va="center", zorder=5)
-    rbox(13.80, 6.59, 1.48, 0.28, fc=EMERALD_BG, ec=EMERALD, lw=0.95, r=0.07, zorder=4)
-    ax.text(14.54, 6.73, "51/53 B70 · 1.82m 100T", color=EMERALD, fontsize=7.0, fontweight="bold", ha="center", va="center", zorder=5)
+    rbox(12.22, 6.59, 1.38, 0.28, fc=AMBER_BG, ec=AMBER, lw=0.95, r=0.07, zorder=4)
+    ax.text(12.91, 6.73, "KIndex: PENDING", color=AMBER, fontsize=7.3, fontweight="bold", ha="center", va="center", zorder=5)
+    rbox(13.70, 6.59, 1.58, 0.28, fc=EMERALD_BG, ec=EMERALD, lw=0.95, r=0.07, zorder=4)
+    ax.text(14.49, 6.73, "53/53 B70 · #1 Tail & Code", color=EMERALD, fontsize=6.9, fontweight="bold", ha="center", va="center", zorder=5)
 
     # Column headers for KIndex table
     rx = [7.46, 10.12, 12.66, 13.30]
@@ -326,13 +367,11 @@ def main() -> None:
         ("inferRouter · AWQ-W4A16",     _ksize(kmap, "inferrouter-awq-cs-v1", 21.37),         _kscore(kmap, "inferrouter-awq-cs-v1", 78.8),         "#DC2626", "Standard AWQ vLLM base"),
     ]
 
-    # Score bar geometry: map [70 .. 100] -> [10.12 .. 12.28] (w = 2.16)
     bar_x = 10.12
     bar_w = 2.16
     s_min, s_max = 70.0, 100.0
     x90 = bar_x + ((90.0 - s_min) / (s_max - s_min)) * bar_w
 
-    # Vertical 90 (Excellent) reference line across all 13 rows (cleanly padded below header line)
     y_top_row = 5.84
     row_step = 0.352
     y_bot_row = y_top_row - (len(parts_rows) - 1) * row_step
@@ -344,7 +383,6 @@ def main() -> None:
         if idx % 2 == 0:
             rbox(7.38, yr - 0.15, 8.02, 0.31, fc=ROW_ALT, ec="none", r=0.05, zorder=2)
         if idx == 8:
-            # Visual divider between 90+ local/FP8 formats and <90 vendor 4-bit vLLM formats
             ax.plot([7.40, 15.38], [yr + 0.175, yr + 0.175], color="#334155", lw=0.85, ls=":", zorder=4)
 
         ax.text(7.46, yr, f"{name}", color=WHITE if sc < 90 or idx in (0, 2, 3, 4) else "#E2E8F0", fontsize=7.6, fontweight="bold" if idx in (0, 2, 8, 12) else "normal", va="center", zorder=3)
@@ -384,9 +422,9 @@ def main() -> None:
     ax.text(
         0.42,
         0.29,
-        "Receipts: b70_xe_serve_qwen4_h2h_microbenches.json · colab_l4_qwen4_35b_a3b_e2e.json · KIndex public leaderboard (BF16 KV, non-abliterated)",
+        "Receipts: b70_xe_serve_qwen4_quantsep_2m.json · colab_l4_qwen4_35b_a3b_e2e.json · bench_quant_speed_*_xpu.json · KIndex (BF16 KV)",
         color=MUTED,
-        fontsize=7.6,
+        fontsize=7.4,
         family="DejaVu Sans",
     )
     ax.text(

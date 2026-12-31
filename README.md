@@ -13,7 +13,8 @@ Hardware-native FP4 formats (`NVFP4`, `MXFP4`) keep falling off cliffs on real 3
 
 - **Dense 30B (`meta-models/Muse-Glimmer-1.5-30B`, single 24 GB L4, exact `O(1 layer)` BF16 teacher):** **`Frank near-lossless`** (`16.23 GB no_emb`, `5.16 bpw`, `FP8-row` attn/edge + `NVFP4` MLP + `200` X-weighted BF16 SVD compensators) cuts 6-domain KL **`2.41×` below KIndex `AWQ-W4A16`** (`8.21` vs `19.80 mnat`) and **`1.90×` below `RTN NVFP4`** (`15.56 mnat`), hits **`97.40%` Top-1 (`100.0%` Top-5)** with **`0.000%` confident flips** (`+0.32%` ΔPPL), and runs live on **stock `vLLM 0.36.0` Marlin PTX** (`260/260` Marlin layers, `4/4 FULL CG`) at **`12.01 / 44.91 / 89.07 / 169.51 tok/s`** (`B=1/4/8/16`, **`1.50×` faster** than pure Triton, **`2.13×` faster boot** than AWQ `143s` vs `304s`, **`~97%` HBM-bandwidth parity** with AWQ Marlin).
 - **Hybrid 35B MoE (`Qwen/Qwen4-35B-A3B`, 30 GDN + 10 QSA + 256E/8A MoE + 4× HC + 41 GB PLE, streamed in `4.34 GB` peak VRAM):** **`Frank near-lossless`** (`20.14 GB no_emb`, `4.55 bpw`, `GateRQ 4-bit PLE` `10.24 GB` host-mmap) cuts 6-domain KL **`3.15×` below uniform `RTN NVFP4`** (`35.58` vs `112.04 mnat`), **`5.29×` fewer confident flips** (`0.561%` vs `2.965%`), eliminates perplexity collapse (`-0.23%` vs `+5.38%` ΔPPL), and hits **`1.82 mnat` on 100-turn trajectories** (`99.63%` Top-1, `0.000%` cflip — **beating `FP8-row` `2.61 mnat`**).
-- **Native Intel Arc Pro B70 (`xe-serve`, 53-task head-to-head):** `Qwen4-35B-A3B-Frank` (`nl/`) scores **`51/53` (`96.2%`)** (`16/16` math, `12/12` strict JSON, `5/5` 6-turn, `15/16` Python, `3/4` needle up to 15K prompt tokens) vs `52/53` (`98.1%`) on `XeBit4.9`/`XeBit4.2-Rung4`, with **`11.83s`** engine load (`2.26×` faster than `XeBit4.9`'s `26.79s`) and **`9.83 GiB`** embedded zero-VRAM host-mmap `GateRQ` PLE (`1.97×` less host RAM than XeBit's `19.37 GiB` sidecar). First-pass unfused `256-GRF` / `dense=16b` decode currently runs at **`65.93 tok/s`** `tg256` (up to `75.87 tok/s`) vs `129.44` / `148.49 tok/s` on XeBit — see [Section 3](#3-intel-arc-pro-b70-native-xe-serve-head-to-head-qwen4-35b-a3b) for the full breakdown.
+- **Native Intel Arc Pro B70 (`xe-serve` `a245ef51`, 128-GRF 0-spill FRK1):** `Qwen4-35B-A3B-Frank` (`nl/`) hits **`53/53` (`100.0%`)** on the live B70 H2H suite (beating both `XeBit4.9` and `XeBit4.2-Rung4` at `52/53`) at **`127.07 tok/s`** HTTP / **`128.2–131.0 tok/s`** CLI decode (`1.93–1.99×` faster than first-pass `65.93 tok/s`), **`8,206 tok/s`** 15K prefill (`11.9×` faster), **`19.33 GiB`** VRAM (`dense=8b`), and **`9.83 GiB`** embedded host-mmap `GateRQ` 4-bit PLE (`1.97×` less host RAM than XeBit's `19.37 GiB` sidecar). On the non-saturated **`QuantSep-2m`** suite (`--kv-quant bf16`, `V=248,320`), `Frank NL` ranks **#1 in worst-1% tail NLL (`9.9914`)** and **#1 in hard bug-fix code (`51/73` = `69.9%`)**, and sits closer in full-vocab `JSD` to `XeBit4.9` (`8.72 mnat`) than `XeBit4.2` does (`9.78 mnat`) — see [Section 3](#3-intel-arc-pro-b70-native-xe-serve-head-to-head-qwen4-35b-a3b).
+- **High-Throughput GPU Mass Quantizer (`2728528`):** Vectorized GPU `NVFP4`/`MXFP4`/`MXFP6`/`INT4` kernels, batched 256-expert MoE quantization, async `StreamingFRK1Writer`, `--calib-cache`, and single-pass multi-tier building (`quantize_hf_model_multi_tier`) cut total 17-stage B70 XPU wall time **`3.29×`** (`15,266.6 → 4,644.9 ms`: **`31.0–47.7×`** dense `NVFP4`, **`6.36–7.92×`** 256E MoE `NVFP4`, **`4.78–4.95×`** lower peak dense VRAM) and eliminate RTX 3060 12 GB CUDA OOMs (`OOM → 8,065.2 ms`).
 
 <p align="center">
   <img src="figs/fig0_headline_card.png" alt="Frank (FRK1) Headline Results Showcase — 2.41x Lower KL vs AWQ, Beats FP8 on 100-Turn Drift, 169.5 tok/s Live vLLM Marlin PTX, 4.34 GB Peak VRAM" width="100%">
@@ -273,31 +274,52 @@ Receipt: [`results/colab_l4_qwen4_35b_a3b_e2e.json`](results/colab_l4_qwen4_35b_
 
 ### 3. Intel Arc Pro B70 Native `xe-serve` Head-to-Head (`Qwen4-35B-A3B`)
 
-Receipt: [`results/b70_xe_serve_qwen4_h2h_microbenches.json`](results/b70_xe_serve_qwen4_h2h_microbenches.json) · Harness: [`scripts/bench_xe_serve_qwen4_h2h.py`](scripts/bench_xe_serve_qwen4_h2h.py). Verified on a single **Intel Arc Pro B70** (`bmg_g31`, `30.30 GiB` usable Level Zero VRAM) running native `xe-serve` over its live OpenAI HTTP API with **identical flags across all 3 arms** (`--no-auto --no-vision --no-mtp --max-seq 32768 --kv-quant int8 --no-think`, greedy decode).
+Receipts: [`results/b70_xe_serve_qwen4_quantsep_2m.json`](results/b70_xe_serve_qwen4_quantsep_2m.json) (non-saturated `QuantSep-2m` on verified `xe-serve` `feat/frk1-qwen4` @ `a245ef51`), [`scripts/bench_quantsep_2m.py`](scripts/bench_quantsep_2m.py), and [`results/b70_xe_serve_qwen4_h2h_microbenches.json`](results/b70_xe_serve_qwen4_h2h_microbenches.json) / [`scripts/bench_xe_serve_qwen4_h2h.py`](scripts/bench_xe_serve_qwen4_h2h.py). Verified on a single **Intel Arc Pro B70** (`bmg_g31`, `30.30 GiB` usable Level Zero VRAM) with identical flags across all 3 arms.
 
 <p align="center">
-  <img src="figs/fig_qwen4_35b_microbenches_vs_parts.png" alt="Qwen4-35B-A3B Live B70 xe-serve 53-Task Microbenches, Colab L4 100-Turn KL, and Public KIndex Comparison Across Every Frank's Parts Format Family" width="100%">
+  <img src="figs/fig_qwen4_35b_microbenches_vs_parts.png" alt="Qwen4-35B-A3B Live B70 xe-serve QuantSep-2m & 53-Task H2H, Colab L4 100-Turn KL, and Public KIndex Comparison Across Every Frank's Parts Format Family" width="100%">
 </p>
 
-| Metric (53-Task Live B70 `xe-serve` Suite) | **`Frank NL` (`nl/model.frk1`)** | `XeBit4.9` | `XeBit4.2-Rung4` |
-| :--- | :---: | :---: | :---: |
-| **Overall Pass Rate** | **`51 / 53` (`96.2%`)** | `52 / 53` (`98.1%`) | `52 / 53` (`98.1%`) |
-| Executable Python Coding (unit-tested Pass@1) | `15 / 16` (`93.8%`) | `16 / 16` (`100.0%`) | `16 / 16` (`100.0%`) |
-| Multi-Step Math & Reasoning (exact numeric) | **`16 / 16` (`100.0%`)** | `16 / 16` (`100.0%`) | `15 / 16` (`93.8%`) |
-| Strict JSON & Tool Schema Adherence | **`12 / 12` (`100.0%`)** | `12 / 12` (`100.0%`) | `12 / 12` (`100.0%`) |
-| Needle-in-a-Haystack (2K / 4K / 8K / 12K, up to `15,001` tok) | `3 / 4` *(4K/8K/12K pass; 2K safety refusal)* | `3 / 4` *(12K safety refusal)* | `4 / 4` |
-| 6-Turn Stateful Continuity | **`5 / 5` (`100.0%`)** | `5 / 5` (`100.0%`) | `5 / 5` (`100.0%`) |
-| 40-Layer Engine Load Time (`boot_wall_s`) | **`11.83s`** *(`30.13s` wall)* | `26.79s` *(`27.61s` wall)* | `16.91s` *(`17.57s` wall)* |
-| GPU Weights VRAM | `20.64 GiB` *(`dense=16b`)* | `18.29 GiB` *(`dense=8b`)* | `17.70 GiB` *(`dense=4b`)* |
-| Host RAM PLE / Engram Footprint | **`9.83 GiB`** *(`frk1-mmap` GateRQ 4b, embedded)* | `19.37 GiB` *(`INT8_ROW128` RAM sidecar)* | `19.37 GiB` *(`INT8_ROW128` RAM sidecar)* |
-| Decode Throughput `tg256` (`50→256` tok) | `65.93 tok/s` *(up to `75.87 tok/s` in suite)* | `129.44 tok/s` *(up to `129.70 tok/s`)* | `148.49 tok/s` *(up to `148.85 tok/s`)* |
+#### A. Non-Saturated `QuantSep-2m` Suite (`a245ef51`, `--kv-quant bf16` Weight Isolation)
 
-- **Quality parity, fast engine load & half the host RAM:** Frank `nl/` achieves **`16/16` math** (beating `XeBit4.2-Rung4`'s `15/16`), **`12/12` strict JSON**, **`5/5` 6-turn stateful tracking**, and **`15/16` executable Python** (`kth_largest` missed); its only needle miss was a safety refusal on the 2K "vault launch key" prompt while retrieving 4K/8K/12K needles verbatim up to `15,001` prompt tokens. Engine load is **`2.26×` faster** than `XeBit4.9` (`11.83s` vs `26.79s`), and the embedded 128-shard `GateRQ` 4-bit PLE table mounts directly from `model.frk1` at **`9.83 GiB` host-mmap (`0 B` GPU VRAM)** — **`1.97×` less host RAM** than XeBit's `19.37 GiB` prefaulted `INT8_ROW128` sidecar (`ngram_int8_row128.bin`).
-- **Honest diagnosis of the B70 decode speed gap (`65.93` vs `129.44–148.49 tok/s`):** Frank's first-pass `xe-serve` backend is currently ~2× slower than XeBit on Battlemage decode for two specific implementation reasons, not a format limit: (1) all `473` `FP8` spine tensors are currently decoded into BF16 (`dense=16b`), doubling spine HBM traffic vs XeBit's `dense=8b` W8A16 INT8 / `dense=4b` paths (and accounting for the `30.13s` total wall boot via a double-open of `model.frk1`), and (2) the initial OpenCL MoE kernel (`qwen4_frk1_nvfp4`) compiles at `256-GRF` (half the Xe2 EU occupancy of `128-GRF`) with unfused `W2` + top-k reduce + shared-expert launches. Wiring the spine into `dense=8b` and fusing MoE into `128-GRF` 0-spill kernels is actively in progress.
+Part 1 scores `4,096` decode/verify tokens across 4 orthogonal probes (`code_ast`, `comp_math`, `agent_30t`, `rare_ple_qsa`, spanning both `pos < 2051` dense attention and `pos >= 2051` QSA top-512 sparse attention) over the full `V=248,320` vocabulary; Part 2 runs 51 hard, zero-refusal discriminative items (10 multi-bug code tasks / 73 unit assertions, 9 math/CoT CSPs, 16K + 32K multi-hop aggregation, 4×5-turn schema-drift agentic trajectories).
+
+| Metric (`QuantSep-2m`, `--kv-quant bf16`) | **`Frank NL` (`4.55 bpw`, `nl/`)** | `XeBit4.9` (`4.9 bpw`) | `XeBit4.2-Rung4` (`4.2 bpw`) |
+| :--- | :---: | :---: | :---: |
+| **Part 1 Overall PPL (`n=4,092`, ↓)** | **`1.8595`** *(dense `2.1340` / sparse `1.6172`)* | `1.8417` *(`2.1067` / `1.6070`)* | `1.8794` *(`2.1548` / `1.6362`)* |
+| **Worst-5% / Worst-1% Tail NLL (↓)** | `6.3146` / **`9.9914` (#1)** | `6.3005` / `10.0439` | `6.4558` / `10.2158` |
+| **Full-Vocab `JSD` vs `XeBit4.9` (`V=248K`, ↓)** | **`8.72 mnat`** *(`94.5–94.6%` Top-1, `0.57–0.72%` CF@1n)* | `0.00 mnat` *(anchor)* | `9.78 mnat` *(`94.3–94.4%` Top-1, `0.69–0.75%` CF@1n)* |
+| **Part 2 Hard Code Assertions (`73` asserts, `10` tasks)** | **`51 / 73` (`69.9%`, #1)** *(`5/10` tasks)* | `45 / 73` (`61.6%`) *(`5/10`)* | `41 / 73` (`56.2%`) *(`3/10`)* |
+| Part 2 Math & CoT CSP (`9` tasks) | `3 / 9` *(`cot 2/3`)* | `4 / 9` *(`cot 2/3`)* | `5 / 9` *(`cot 2/3`)* |
+| Part 2 16K + 32K Long-Ctx Multi-Hop (`12` sub-tasks) | `8 / 12` (`66.7%`) | `8 / 12` (`66.7%`) | `8 / 12` (`66.7%`) |
+| Part 2 4×5-Turn Schema-Drift Agentic (`20` turns / `66` fields) | **`20 / 20` (`66 / 66`)** | `20 / 20` (`66 / 66`) | `20 / 20` (`66 / 66`) |
+| **Part 2 Overall Binary (`51` items, McNemar `p=1.0`)** | **`36 / 51` (`70.6%`)** | `37 / 51` (`72.5%`) | `36 / 51` (`70.6%`) |
+| **GPU Weights VRAM / Host RAM PLE** | **`19.33 GiB`** / **`9.83 GiB`** *(4b `GateRQ`, embedded)* | `18.29 GiB` / `19.37 GiB` *(INT8 sidecar)* | `17.70 GiB` / `19.37 GiB` *(INT8 sidecar)* |
+| **Decode `tg256` / Prefill `16K` & `32K` (`tok/s`)** | **`123.89`** / `6,854` & `7,186` | `129.42` / `8,202` & `9,361` | `149.27` / `8,680` & `9,572` |
+
+#### B. 53-Task H2H Suite (`--kv-quant int8`) & First-Pass → `a245ef51` Kernel Optimization Jump
+
+On the original 53-task suite (`--max-seq 32768 --kv-quant int8 --no-think`), upgrading `xe-serve`'s `FRK1` backend from first-pass (`dense=16b` BF16 spine + unfused `256-GRF` OpenCL MoE) to **`a245ef51`** (`dense=8b` W8A16 `int8_had128` spine + `128-GRF` 0-spill fused `q4_frk1_nvfp4_w2_reduce_sh` + `256-GRF` 0-spill XMX DPAS prefill + exact `int64` Qwen4 PLE hash multipliers):
+
+- **53-task quality:** `51/53` (`96.2%`) → **`53/53` (`100.0%`)** (`16/16` executable Python, `16/16` math, `12/12` strict JSON, `4/4` needle 2K/4K/8K/12K, `5/5` 6-turn) — beating both `XeBit4.9` (`52/53`) and `XeBit4.2-Rung4` (`52/53`). On the identical 256-token `README.md[:2500]` `--kv-quant bf16` probe, `a245ef51` achieves **`PPL = 6.2117`** (`had128` default; `6.0886` BF16 spine with **`0.0000 mnat` / 0-ULP bit-exact** fused vs unfused W2), beating both `XeBit4.9` (`6.4782`) and `XeBit4.2-Rung4` (`6.2194`).
+- **Live B70 speed, boot & VRAM:** decode jumped **`1.93–1.99×`** from `65.93 tok/s` to **`127.07 tok/s`** HTTP e2e (`128.16–131.04 tok/s` CLI pure decode, matching `XeBit4.9`'s `129.44 tok/s`), 15,001-token needle prefill jumped **`11.9×`** (`21.77s → 1.828s` = **`8,206 tok/s` e2e**), wall boot dropped **`2.00×`** (`30.13s → 15.07s`, `14.51s` load incl. `9.83 GiB` PLE prefault — faster than both `XeBit4.9` `27.61s` and `XeBit4.2` `17.57s`), and GPU weights dropped `-1.31 GiB` (`20.64 → 19.33 GiB`) while keeping **`9.83 GiB`** embedded `GateRQ` 4-bit PLE (`1.97×` less host RAM than XeBit's `19.37 GiB` sidecar). Note: `XeBit4.2-Rung4` (`dense=4b`) remains ~`17%` faster on `tg256` (`149.27` vs `123.89–127.07 tok/s`) and ~`25%` faster on 32K prefill (`9,572` vs `7,186 tok/s`) due to its 4-bit dense spine vs Frank's Law-5 `dense=8b` spine.
 
 ---
 
-### 4. 30B-Layer Kernels (`Marlin PTX` vs `Triton` vs `cuBLAS BF16`) & Co-Designed `ManifoldKV v5` Stack
+### 4. GPU Mass-Quantizer Speed (`2728528`), Serving Kernels (`Marlin PTX` vs `Triton`) & `ManifoldKV v5`
+
+#### A. Vectorized GPU Quantizer Microbench (`17` Realistic 30B / 35B MoE / PLE Stages)
+
+Receipts: [`results/bench_quant_speed_before_xpu.json`](results/bench_quant_speed_before_xpu.json), [`results/bench_quant_speed_after_xpu.json`](results/bench_quant_speed_after_xpu.json), [`results/bench_quant_speed_after_cuda.json`](results/bench_quant_speed_after_cuda.json) · Harness: [`scripts/bench_quant_speed.py`](scripts/bench_quant_speed.py). Vectorizing GPU `NVFP4`/`MXFP4`/`MXFP6`/`INT4` (`frank/mode_n.py`, `frank/mode_m.py`, `frank/quant_triton.py`), batching 256-expert MoE slabs, overlapping `StreamingFRK1Writer` I/O, and adding `--calib-cache` + single-pass multi-tier `quantize_hf_model_multi_tier`:
+
+- **Intel Arc Pro B70 XPU (17 stages total):** **`15,266.6 → 4,644.9 ms` (`3.29×` faster end-to-end)** with bit-exact / `<=1e-4` quality parity and zero Law 1–6 violations (`89 passed, 0 failed` in `pytest`):
+  - Dense 30B MLP `NVFP4` (`[19968×6656]` & `[6656×19968]`): **`31.0–47.7×` faster** (`1,456.4 → 30.5 ms` w/ `hdiag+snap`) and **`4.78–4.95×` lower peak VRAM** (`4,750 → 960 MB`).
+  - Dense 30B MLP `MXFP4+H32` / `MXFP6+H32` / `INT4-G128`: **`15.9–19.7×` faster** (`170–205 ms → 8.6–12.0 ms`).
+  - 256-Expert MoE `NVFP4` (`[256,1024,2048]` gate_up / `[256,2048,512]` down): **`6.36×` / `7.92×` faster** (`3,564.6 → 560.8 ms` and `1,787.6 → 225.6 ms`).
+  - `GateRQ 4-bit` PLE shard (`[1,250,028 × 128]`): **`2.66×` faster** (`278.8 → 104.9 ms`).
+- **NVIDIA RTX 3060 12 GB CUDA:** eliminated baseline OOMs across all 17 stages (**`OOM → 8,065.2 ms`** total).
+
+#### B. Serving Kernels (`Marlin PTX` vs `Triton`) & Co-Designed `ManifoldKV v5` Stack
 
 <p align="center">
   <img src="figs/fig3_systems_and_memory.png" alt="Live Stock vLLM 0.36.0 Batch Scaling, Marlin PTX Kernel Latency Drop Dumbbell, and Single-GPU 24 GB Memory Wall with GateRQ PLE and ManifoldKV v5" width="100%">
@@ -374,8 +396,8 @@ Every organ in Frank comes from real systems or math work from the late-2026 qua
 ## Running Tests & Reproducing Figures
 
 ```bash
-# 1. Automated firewall, container, kernel, streaming, SVD compensator, and vLLM Marlin PTX tests
-pytest -q tests/test_frank.py tests/test_frank_prod.py
+# 1. Automated firewall, container, kernel, streaming, SVD compensator, quant-speed, and vLLM Marlin PTX tests
+pytest -q tests/test_frank.py tests/test_frank_prod.py tests/test_quant_speed.py
 
 # 2. Regenerate publication & public competitor showcase figures from verified JSON receipts
 python scripts/make_figures.py
@@ -392,30 +414,33 @@ python scripts/make_qwen4_microbench_graphic.py
 frank/
 ├── frank/
 │   ├── laws.py          # 6 Non-Composition Laws firewall & R141 prefill/verify guards
-│   ├── container.py     # FRK1 SHA-256 aligned binary container & O(1 layer) streaming writer/reader
-│   ├── mode_n.py        # Mode-N NVFP4 (4/6 + ScaleSearch + QUASAR) & INT4 (uint4b8)
-│   ├── mode_m.py        # Mode-M OCP MXFP4 / MXFP6-E3M2 with block-local H_32 & Midmax
+│   ├── container.py     # FRK1 SHA-256 aligned binary container & async O(1 layer) streaming writer/reader
+│   ├── mode_n.py        # Vectorized Mode-N NVFP4 (4/6 + ScaleSearch + QUASAR) & INT4 (uint4b8)
+│   ├── mode_m.py        # Vectorized Mode-M OCP MXFP4 / MXFP6-E3M2 with block-local H_32 & Midmax
 │   ├── mode_c.py        # Mode-C 0x3600 4 KiB cold-MoE expert slabs (Law-2 gated M < 32)
+│   ├── quant_triton.py  # Fused Triton quantization kernels for fast GPU packing
 │   ├── compensator.py   # Closed-form X-weighted BF16 SVD & nonlinear kaiPTQ residual compensators
 │   ├── zipf_mckp.py     # Tiered Zipf-MCKP lm_head with UniSpec hot-vocab pinning
 │   ├── calibrate.py     # f64 Woodbury Schur Replay, GPTAQ, guarded Qronos, FEED, MACaQ, EXLR8 polish
 │   ├── codesign.py      # Offline RoPE-free ManifoldKV R_v / MLA latent rotation absorption
 │   ├── kernels.py       # Zero-sync Triton M=1..32+ kernels & Law-6 spec_verify_linear
-│   ├── hf_quantize.py   # O(1 layer) safetensors streaming quantizer, presets, & GateRQ PLE
+│   ├── hf_quantize.py   # O(1 layer) safetensors streaming quantizer, --calib-cache, multi-tier & GateRQ PLE
 │   ├── vram_ladder.py   # VRAM-tier ladder planner (48 GB / 32 GB / 24 GB + ManifoldKV budgets)
 │   ├── hf_loader.py     # In-process FrankLinear / ZipfMCKPLMHead PyTorch loader
 │   ├── vllm_quant.py    # Zero-fork stock vLLM V1 plugin, per-layer Marlin PTX repack, & FrankModelLoader
 │   ├── eval_agentic.py  # 6-domain + 100-turn tail-risk (KL, TV, CVaR 1%, cflip, LDD, ΔPPL) harness
 │   └── cli.py           # `frank quantize / inspect / eval` and `frank-serve` CLIs
 ├── scripts/
-│   ├── make_figures.py                # Reproduces figs/fig0..3 directly from verified 30B/35B JSON receipts
-│   ├── make_muse_showcase.py          # Reproduces figs/fig_muse_30b_showcase.png
-│   ├── make_qwen4_showcase.py         # Reproduces figs/fig_qwen4_35b_showcase.png
+│   ├── make_figures.py                  # Reproduces figs/fig0..3 directly from verified 30B/35B JSON receipts
+│   ├── make_muse_showcase.py            # Reproduces figs/fig_muse_30b_showcase.png
+│   ├── make_qwen4_showcase.py           # Reproduces figs/fig_qwen4_35b_showcase.png
 │   ├── make_qwen4_microbench_graphic.py # Reproduces figs/fig_qwen4_35b_microbenches_vs_parts.png
-│   └── bench_xe_serve_qwen4_h2h.py    # 53-task native B70 xe-serve H2H microbench (Frank vs XeBit)
-├── results/             # Verified L4 receipts + b70_xe_serve_qwen4_h2h_microbenches.json
+│   ├── bench_quant_speed.py             # 17-stage GPU quantization speed & peak-VRAM profiler (XPU/CUDA)
+│   ├── bench_quantsep_2m.py             # Non-saturated QuantSep-2m B70 xe-serve H2H harness (--kv-quant bf16)
+│   └── bench_xe_serve_qwen4_h2h.py      # 53-task native B70 xe-serve H2H microbench (Frank vs XeBit)
+├── results/             # Verified L4, B70 QuantSep-2m, B70 H2H, and XPU/CUDA quant-speed JSON receipts
 ├── figs/                # fig0..3 + fig_muse_30b_showcase.png, fig_qwen4_35b_showcase.png, fig_qwen4_35b_microbenches_vs_parts.png
-└── tests/               # test_frank.py, test_frank_prod.py (unit, adversarial, streaming, Marlin PTX & CG suites)
+└── tests/               # test_frank.py, test_frank_prod.py, test_quant_speed.py (89 passing tests)
 ```
 
 ---
