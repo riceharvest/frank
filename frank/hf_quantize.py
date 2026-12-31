@@ -2504,6 +2504,26 @@ def quantize_hf_model(
             tokenizer.save_pretrained(str(out_path))
         except Exception:
             pass
+    # Copy VLM processor / generation config files from source checkpoint so vLLM boots VLMs cleanly
+    if isinstance(model_or_path, (str, Path)):
+        import shutil
+        src_dir = Path(model_or_path)
+        if src_dir.is_dir():
+            for fname in (
+                "preprocessor_config.json",
+                "processor_config.json",
+                "image_processor_config.json",
+                "video_preprocessor_config.json",
+                "generation_config.json",
+                "chat_template.jinja",
+            ):
+                src_f = src_dir / fname
+                dst_f = out_path / fname
+                if src_f.is_file() and not dst_f.exists():
+                    try:
+                        shutil.copy2(src_f, dst_f)
+                    except Exception:
+                        pass
 
     wall_time = time.perf_counter() - t_start
     comp_ratio = (
@@ -3958,7 +3978,16 @@ def quantize_hf_model_streaming(
                 return rec_fp8
 
             if eff_mode == FrankMode.MODE_N_NVFP4:
-                if calib_mode_norm == "full" and x_q_cal is not None and x_q_cal.shape[0] >= 4:
+                # When X-weighted BF16 SVD residual compensation is active on large layers
+                # (T < K), pair fast ScaleSearch+QUASAR NVFP4 directly with the closed-form SVD
+                # compensator (avoids rank-deficient T<<K Schur/Qronos drift & runs 12x faster!).
+                run_schur = (
+                    calib_mode_norm == "full"
+                    and x_q_cal is not None
+                    and x_q_cal.shape[0] >= 4
+                    and not (use_svd_comp_on_mlp and is_large_linear and int(x_q_cal.shape[0]) < int(w_f32.shape[1]))
+                )
+                if run_schur:
                     sr = schur_replay_gptaq_quantize(
                         w_f32,
                         x_q=x_q_cal.to(dev),
@@ -4724,6 +4753,26 @@ def quantize_hf_model_streaming(
             tokenizer.save_pretrained(str(out_path))
         except Exception:
             pass
+    # Copy VLM processor / generation config files from source checkpoint so vLLM boots VLMs cleanly
+    if isinstance(model_or_path, (str, Path)):
+        import shutil
+        src_dir = Path(model_or_path)
+        if src_dir.is_dir():
+            for fname in (
+                "preprocessor_config.json",
+                "processor_config.json",
+                "image_processor_config.json",
+                "video_preprocessor_config.json",
+                "generation_config.json",
+                "chat_template.jinja",
+            ):
+                src_f = src_dir / fname
+                dst_f = out_path / fname
+                if src_f.is_file() and not dst_f.exists():
+                    try:
+                        shutil.copy2(src_f, dst_f)
+                    except Exception:
+                        pass
 
     wall_time = time.perf_counter() - t_start
     comp_ratio = (

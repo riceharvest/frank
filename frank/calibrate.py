@@ -775,12 +775,10 @@ def schur_replay_gptaq_quantize(
         qronos_target: Optional[torch.Tensor] = None
         if x_ref is not None:
             if use_qronos:
+                # Guard: never run rank-deficient FP32 Woodbury Qronos when T < K on huge layers
+                # (1/lam - alpha*Z^T Z suffers FP32 cancellation and pushes weights out of E2M1 range).
                 if woodbury_fac is not None and (n * k) > 16_000_000:
-                    w_lam, w_alpha, w_z = woodbury_fac
-                    rhs_f = 2.0 * torch.matmul(y_ref.T, x_scaled) / max(1, xq_f.shape[0])
-                    b_rhs = rhs_f + float(lam) * w_scaled
-                    wz_f = w_z.to(torch.float32)
-                    qronos_target = (1.0 / float(w_lam)) * b_rhs - float(w_alpha) * torch.matmul(torch.matmul(b_rhs, wz_f.T), wz_f)
+                    qronos_target = None
                 else:
                     xs64 = x_scaled.to(torch.float64)
                     y_ref64 = y_ref.to(torch.float64)
@@ -793,6 +791,10 @@ def schur_replay_gptaq_quantize(
                         qronos_target = (1.0 / w_lam) * b_rhs - w_alpha * torch.matmul(torch.matmul(b_rhs, w_z.T), w_z)
                     else:
                         qronos_target = torch.matmul(b_rhs, h_inv)
+                    # Adversarial range guard: reject Qronos target if it inflates max weight magnitude > 1.25x
+                    w_amax = float(w_scaled.abs().amax().item())
+                    if w_amax > 0.0 and float(qronos_target.abs().amax().item()) > 1.25 * w_amax:
+                        qronos_target = None
             else:
                 xs64 = x_scaled.to(torch.float64)
                 dx64 = ((xref_f - xq_f) / d.unsqueeze(0)).to(torch.float64)
