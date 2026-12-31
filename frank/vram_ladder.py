@@ -1087,7 +1087,9 @@ def render_hf_ladder_card(
     lines = [
         "---",
         f"base_model: {base_model_id}",
+        "base_model_relation: quantized",
         "library_name: transformers",
+        "pipeline_tag: text-generation",
         "tags:",
         "  - frank",
         "  - frk1",
