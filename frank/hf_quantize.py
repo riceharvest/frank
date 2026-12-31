@@ -4238,14 +4238,14 @@ def quantize_hf_model_streaming(
                 return rec_fp8
 
             if eff_mode == FrankMode.MODE_N_NVFP4:
-                # When X-weighted BF16 SVD residual compensation is active on large layers
-                # (T < K), pair fast ScaleSearch+QUASAR NVFP4 directly with the closed-form SVD
-                # compensator (avoids rank-deficient T<<K Schur/Qronos drift & runs 12x faster!).
+                # Never run slow rank-deficient Schur/Qronos on large layers when T < K
+                # (12x slower AND worse KL due to rank-deficient Hessian!). Use activation-weighted
+                # ScaleSearch+QUASAR (`hessian_diag = mean(X^2)`) directly instead!
                 run_schur = (
                     calib_mode_norm == "full"
                     and x_q_cal is not None
                     and x_q_cal.shape[0] >= 4
-                    and not (use_svd_comp_on_mlp and is_large_linear and int(x_q_cal.shape[0]) < int(w_f32.shape[1]))
+                    and not (is_large_linear and int(x_q_cal.shape[0]) < int(w_f32.shape[1]))
                 )
                 if run_schur:
                     sr = schur_replay_gptaq_quantize(
@@ -4259,7 +4259,10 @@ def quantize_hf_model_streaming(
                     )
                     qt: Any = sr.qtensor
                 else:
-                    qt = quantize_nvfp4(w_f32, s_global=sg, fusion_group=gid)
+                    h_diag = None
+                    if x_q_cal is not None and x_q_cal.ndim == 2 and x_q_cal.shape[1] == w_f32.shape[1]:
+                        h_diag = x_q_cal.to(device=dev, dtype=torch.float32).pow(2).mean(dim=0)
+                    qt = quantize_nvfp4(w_f32, s_global=sg, fusion_group=gid, hessian_diag=h_diag)
 
                 # Closed-form X-weighted BF16 SVD residual compensator on 4-bit MLP projections
                 if use_svd_comp_on_mlp and extra_comp_out is not None and _extract_expert_index(mod_name) is None:

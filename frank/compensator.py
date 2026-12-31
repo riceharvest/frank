@@ -341,7 +341,7 @@ def fit_linear_svd_compensator(
     rank: int = 64,
     dtype: torch.dtype = torch.bfloat16,
     s_floor_ratio: float = 0.25,
-    niter: int = 4,
+    niter: int = 2,
 ) -> Tuple[FrankLinearCompensator | None, Dict[str, float]]:
     """Closed-form activation-weighted low-rank SVD residual compensator (`W - W_q ≈ B @ A`).
 
