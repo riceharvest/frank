@@ -702,6 +702,12 @@ class FrankLinearMethod(_VLLM_LINEAR_METHOD_BASE):
         act_dtype = getattr(layer, "_frank_params_dtype", torch.bfloat16)
         # Fast exact path: FrankModelLoader already attached bit-exact FRK1 buffers!
         if getattr(layer, "_frank_preloaded_frk1", False):
+            if getattr(layer, "_frank_use_marlin", False):
+                dev = layer.frank_marlin_qweight.device
+                if getattr(layer, "frank_comp_a", None) is not None and layer.frank_comp_a.device != dev:
+                    layer.frank_comp_a = layer.frank_comp_a.to(dev).contiguous()
+                    layer.frank_comp_b = layer.frank_comp_b.to(dev).contiguous()
+                return
             w_dummy = getattr(layer, "weight", None)
             dev = w_dummy.device if w_dummy is not None else layer.frank_w_packed.device
             if layer.frank_w_packed.device != dev:
@@ -1092,6 +1098,8 @@ def _attach_preloaded_frk1_to_layer(
     layer._frank_preloaded_frk1 = True
     if "weight" in layer._parameters:
         del layer._parameters["weight"]
+    # Repack immediately per-layer while free VRAM is abundant (avoids 254 MiB peak OOM at end of load)
+    _maybe_repack_layer_for_marlin(layer, dev, getattr(layer, "_frank_params_dtype", torch.bfloat16))
     return True
 
 
@@ -1103,7 +1111,10 @@ def _attach_compensators_to_layer(
     """Attach one or fused block-diagonal BF16 linear compensators onto a vLLM Frank layer."""
     if not any(c is not None for _, c in comps):
         return
-    dev = layer.frank_w_packed.device
+    buf = getattr(layer, "frank_marlin_qweight", None)
+    if buf is None:
+        buf = layer.frank_w_packed
+    dev = buf.device
     if len(comps) == 1:
         _, pair = comps[0]
         assert pair is not None
@@ -1352,7 +1363,11 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
 
             from .hf_quantize import _is_vision_tensor
 
-            model_has_vision = bool(getattr(model, "has_vision", False) or hasattr(model, "vision_encoder") or hasattr(model, "vision_tower"))
+            model_has_vision = bool(
+                getattr(model, "has_vision", False)
+                or getattr(model, "vision_encoder", None) is not None
+                or getattr(model, "vision_tower", None) is not None
+            )
 
             def _remaining_weights():
                 for tname in tm_by_name:
