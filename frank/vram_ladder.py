@@ -451,7 +451,9 @@ class VRAMTierRecipe:
     cold_mode_c_n16: int
     compensator_rank: int
     fisher_fp8_frac: float
+    promoted_fp8_layers: List[int]
     marlin_pure: bool
+    serve_speed_tier: str
     lm_head_policy: str
     # Exact offloading policy
     offload_engram_ple: bool
@@ -485,6 +487,26 @@ class VRAMTierRecipe:
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
+
+
+def select_u_shape_fp8_layers(num_layers: int, frac: float, *, always_include_l0: bool = True) -> List[int]:
+    """Select deterministic edge-prioritized layer indices `[0, 1, L-1, 2, L-2, ...]` for FP8 promotion."""
+    n = max(0, int(num_layers))
+    if n == 0:
+        return []
+    k = int(round(max(0.0, min(1.0, float(frac))) * n))
+    if always_include_l0:
+        k = max(1, k)
+    k = min(n, k)
+    order: List[int] = [0]
+    lo, hi = 1, n - 1
+    while lo <= hi:
+        order.append(lo)
+        lo += 1
+        if lo <= hi:
+            order.append(hi)
+            hi -= 1
+    return sorted(order[:k])
 
 
 def _compensator_bytes(profile: ModelArchitectureProfile, rank: int) -> int:
@@ -592,7 +614,11 @@ def plan_vram_tier(
     drafter_b = int(round(float(unispec_drafter_mb) * MIB))
     fixed_overhead_b = headroom_b + gdn_b + drafter_b
 
-    kv_candidates = [k for k in KV_MODES if allow_manifold_kv or not k[5]]
+    kv_candidates_all = [k for k in KV_MODES if allow_manifold_kv or not k[5]]
+    # For optimal serving quality (marlin_only=True), avoid crushing KV to 2b2b on long context;
+    # only allow 2b2b when falling back to ultra-tight non-Marlin / Mode-C tiers.
+    kv_candidates_clean = [k for k in kv_candidates_all if k[0] != "manifold_s4d_2b2b"] or kv_candidates_all
+    kv_candidates = kv_candidates_all
     ple_opts = (
         [bool(offload_engram_ple)]
         if offload_engram_ple is not None
@@ -605,7 +631,7 @@ def plan_vram_tier(
     )
     emb_opts = [False, True] if (allow_embed_offload and profile.embed_tokens_params > 0) else [False]
 
-    def _search(regimes: Sequence[_WeightRegime]) -> Optional[Tuple[Any, ...]]:
+    def _search(regimes: Sequence[_WeightRegime], kv_pool: Sequence[Tuple[str, float, float, float, float, bool]]) -> Optional[Tuple[Any, ...]]:
         best_score = -1e9
         found: Optional[Tuple[Any, ...]] = None
         for reg in regimes:
@@ -626,7 +652,7 @@ def plan_vram_tier(
                         if static_b >= vram_bytes:
                             continue
                         free_for_kv = vram_bytes - static_b
-                        for kv_name, _, _, _, kv_q, uses_mkv in kv_candidates:
+                        for kv_name, _, _, _, kv_q, uses_mkv in kv_pool:
                             achieved_ctx = _max_ctx_that_fits(profile, free_for_kv, kv_name, batch_size, req_ctx)
                             if achieved_ctx < eff_min_ctx:
                                 continue
@@ -635,11 +661,12 @@ def plan_vram_tier(
                             if leftover < 0:
                                 continue
 
-                            # Greedily spend leftover GPU bytes on BF16 SVD compensators + Fisher-top FP8-row!
+                            # Cap BF16 SVD compensator at rank=64 (past rank=64 returns flatten;
+                            # spend remaining bytes promoting high-error layers to Marlin FP8-row!)
                             comp_rank = 0
                             comp_b = 0
                             if reg.interior_codec in ("nvfp4", "mxfp4", "int4") and profile.compensable_linear_count > 0:
-                                for r_cand in (128, 96, 64, 32, 16):
+                                for r_cand in (64, 32, 16):
                                     cb = _compensator_bytes(profile, r_cand)
                                     if cb <= max(0, leftover - min(256 * MIB, int(0.02 * vram_bytes))):
                                         comp_rank = r_cand
@@ -674,18 +701,27 @@ def plan_vram_tier(
                             # Composite serving-quality score:
                             #   - Full target context strongly prioritized
                             #   - Strict regime monotonicity: fp8-full > fp8-row-marlin > near-lossless-marlin+svd+fp8 > balanced > mode-c
-                            #   - KV >= manifold_4b3b strongly preferred over 3b3b/2b2b at long context (prevents needle retrieval drop!)
+                            #   - While weights are mixed NVFP4+FP8, prefer spending leftover GB promoting sensitive layers to FP8-row
+                            #     rather than upgrading FP8/4b4b KV -> BF16 KV (BF16 KV gives <0.1 mnat vs ~5-15 mnat from FP8 MoE layers!).
+                            #   - Keep KV >= manifold_4b3b strongly favored over 3b3b/2b2b on long context.
                             ctx_cov = achieved_ctx / float(max(1, req_ctx))
                             ctx_bonus = 10.0 if achieved_ctx >= req_ctx else (5.0 * ctx_cov if achieved_ctx >= min_goal_ctx else 1.5 * ctx_cov)
-                            svd_bonus = 0.015 * (min(comp_rank, 128) / 128.0) ** 0.7 if comp_rank > 0 else 0.0
-                            fp8_bonus = 0.018 * fisher_frac
-                            kv_weight = 0.75 if kv_q >= 0.90 else 0.55
+                            svd_bonus = 0.014 * (min(comp_rank, 64) / 64.0) ** 0.7 if comp_rank > 0 else 0.0
+                            fp8_bonus = 0.024 * fisher_frac
+                            # Strictly monotonic KV utility:
+                            #   bf16 >= fp8 > manifold_4b4b > manifold_4b3b >> manifold_3b3b > 2b2b
+                            # While weights are still mixed NVFP4+FP8, spending leftover GB on FP8 weight
+                            # promotion beats upgrading FP8/4b4b KV -> BF16 KV, while NEVER dropping below 4b3b
+                            # unless 4b3b cannot fit!
+                            kv_eff = kv_q if reg.interior_codec == "fp8" else min(kv_q, 0.962 if kv_name == "bf16" else kv_q)
+                            kv_penalty = 0.0 if kv_q >= 0.90 else (0.35 if kv_q >= 0.85 else 0.55)
+                            kv_score = 0.55 * kv_eff - kv_penalty
                             offload_tiebreak = (
                                 (-0.002 if o_ple else 0.0)
                                 + (-0.004 if o_vis else 0.0)
                                 + (-0.003 if o_emb else 0.0)
                             )
-                            score = ctx_bonus + 4.0 * (reg.quality_score + svd_bonus + fp8_bonus) + kv_weight * kv_q + offload_tiebreak
+                            score = ctx_bonus + 4.0 * (reg.quality_score + svd_bonus + fp8_bonus) + kv_score + offload_tiebreak
 
                             if score > best_score:
                                 best_score = score
@@ -712,12 +748,15 @@ def plan_vram_tier(
         return found
 
     if marlin_only:
-        best_cfg = _search([r for r in _WEIGHT_REGIMES if r.marlin_pure])
-        # Fall back to non-Marlin Mode-C only if no Marlin-pure regime fits at all (e.g. 16 GB / 12 GB MoE)
+        best_cfg = _search([r for r in _WEIGHT_REGIMES if r.marlin_pure], kv_candidates_clean)
         if best_cfg is None:
-            best_cfg = _search([r for r in _WEIGHT_REGIMES if not r.marlin_pure])
+            best_cfg = _search([r for r in _WEIGHT_REGIMES if r.marlin_pure], kv_candidates_all)
+        if best_cfg is None:
+            best_cfg = _search([r for r in _WEIGHT_REGIMES if not r.marlin_pure], kv_candidates_clean)
+        if best_cfg is None:
+            best_cfg = _search([r for r in _WEIGHT_REGIMES if not r.marlin_pure], kv_candidates_all)
     else:
-        best_cfg = _search(_WEIGHT_REGIMES)
+        best_cfg = _search(_WEIGHT_REGIMES, kv_candidates_all)
 
     # Last-resort fallback for MoE models on ultra-tight VRAM (e.g. 12 GB / 16 GB): cold MoE expert CPU offload
     if best_cfg is None and profile.is_moe and allow_cold_moe_cpu_offload:
@@ -780,7 +819,9 @@ def plan_vram_tier(
             cold_mode_c_n16=44,
             compensator_rank=0,
             fisher_fp8_frac=0.0,
+            promoted_fp8_layers=[],
             marlin_pure=False,
+            serve_speed_tier="infeasible",
             lm_head_policy="zipf_compact",
             offload_engram_ple=profile.engram_ple_params > 0,
             offload_vision=profile.vision_params > 0,
@@ -889,6 +930,22 @@ def plan_vram_tier(
     if moe_off > 0:
         notes.append(f"LAST RESORT: {int(round(moe_off * 100))}% cold MoE experts CPU-offloaded (PCIe decode penalty)")
 
+    promoted_layers = (
+        list(range(profile.num_layers))
+        if reg.interior_codec == "fp8"
+        else select_u_shape_fp8_layers(
+            profile.num_layers,
+            fisher_frac,
+            always_include_l0=(reg.preset in ("lossless-max", "near-lossless")),
+        )
+    )
+    if moe_off > 0:
+        speed_tier = "cpu_moe_offload_slow"
+    elif reg.marlin_pure:
+        speed_tier = "marlin_100pct"
+    else:
+        speed_tier = "mixed_fallback"
+
     return VRAMTierRecipe(
         tier_label=tier_label,
         vram_gb=float(vram_gb),
@@ -902,7 +959,9 @@ def plan_vram_tier(
         cold_mode_c_n16=reg.cold_mode_c_n16,
         compensator_rank=int(comp_rank),
         fisher_fp8_frac=float(fisher_frac),
+        promoted_fp8_layers=promoted_layers,
         marlin_pure=bool(reg.marlin_pure),
+        serve_speed_tier=speed_tier,
         lm_head_policy=reg.lm_head_policy,
         offload_engram_ple=bool(o_ple),
         offload_vision=bool(o_vis),

@@ -937,7 +937,7 @@ class FrankLinearMethod(_VLLM_LINEAR_METHOD_BASE):
 
 
 class FrankFusedMoEMethod(_VLLM_FUSED_MOE_METHOD_BASE):
-    """vLLM FusedMoE method executing Frank 3D packed NVFP4 experts via stock vLLM Marlin/FP4 MoE."""
+    """vLLM FusedMoE method executing Frank 3D packed NVFP4 or FP8-row experts via stock vLLM Marlin/FP4/FP8 MoE."""
 
     def __init__(
         self,
@@ -956,6 +956,9 @@ class FrankFusedMoEMethod(_VLLM_FUSED_MOE_METHOD_BASE):
         self.moe_kernel: Any = None
         self.nvfp4_backend: Any = None
         self.experts_cls: Any = None
+        self.fp8_backend: Any = None
+        self.fp8_experts_cls: Any = None
+        self._active_kind: str = "nvfp4"
         if _HAVE_VLLM_RUNTIME:
             from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
                 select_nvfp4_moe_backend,
@@ -1067,6 +1070,103 @@ class FrankFusedMoEMethod(_VLLM_FUSED_MOE_METHOD_BASE):
         self.moe_kernel.fused_experts.keep_constants(layer)
         self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
+    def _build_fp8_moe_kernel(self, layer: nn.Module) -> None:
+        from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
+            make_fp8_moe_kernel,
+            make_fp8_moe_quant_config,
+        )
+
+        self.moe_quant_config = make_fp8_moe_quant_config(
+            fp8_backend=self.fp8_backend,
+            w1_scale=layer.w13_weight_scale,
+            w2_scale=layer.w2_weight_scale,
+            a1_scale=None,
+            a2_scale=None,
+            per_out_ch_quant=True,
+            swiglu_limit=getattr(layer, "swiglu_limit", None),
+            gemm1_alpha=getattr(layer, "swiglu_alpha", None),
+            gemm1_beta=getattr(layer, "swiglu_beta", None),
+            layer=layer,
+        )
+        assert self.fp8_experts_cls is not None
+        self.moe_kernel = make_fp8_moe_kernel(
+            moe_quant_config=self.moe_quant_config,
+            moe_config=self.moe,
+            experts_cls=self.fp8_experts_cls,
+            fp8_backend=self.fp8_backend,
+            routing_tables=layer._expert_routing_tables(),
+        )
+        self.moe_kernel.fused_experts.keep_constants(layer)
+        self.moe_kernel.fused_experts.process_weights_after_loading(layer)
+
+    def attach_frk1_fp8_experts(
+        self,
+        layer: nn.Module,
+        w13_fp8: torch.Tensor,
+        w13_scales: torch.Tensor,
+        w2_fp8: torch.Tensor,
+        w2_scales: torch.Tensor,
+    ) -> bool:
+        """Directly attach pre-quantized 3D FP8-row MoE experts via stock vLLM Marlin W8A16 FP8 MoE (1 B/param!)."""
+        from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
+            convert_to_fp8_moe_kernel_format,
+            create_fp8_quant_key,
+            select_fp8_moe_backend,
+        )
+        from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
+        from vllm.model_executor.utils import replace_parameter
+
+        e_cnt = int(layer.num_experts)
+        h_dim = int(layer.hidden_size)
+        n_inter = int(layer.intermediate_size_per_partition)
+        w13_shards = 2 if getattr(self.moe, "is_act_and_mul", True) else 1
+        if (
+            w13_fp8.numel() != e_cnt * w13_shards * n_inter * h_dim
+            or w2_fp8.numel() != e_cnt * h_dim * n_inter
+            or w13_scales.numel() != e_cnt * w13_shards * n_inter
+            or w2_scales.numel() != e_cnt * h_dim
+        ):
+            return False
+
+        if self.fp8_backend is None:
+            w_key = create_fp8_quant_key(static=True, group_shape=GroupShape.PER_CHANNEL)
+            self.fp8_backend, self.fp8_experts_cls = select_fp8_moe_backend(
+                config=self.moe,
+                weight_key=w_key,
+                activation_key=None,
+            )
+        if self.fp8_experts_cls is None:
+            return False
+
+        dev = layer.w13_weight.device
+        if dev.type == "meta":
+            dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        layer.orig_dtype = getattr(layer, "params_dtype", torch.bfloat16)
+
+        w13_t = w13_fp8.view(torch.float8_e4m3fn).view(e_cnt, w13_shards * n_inter, h_dim).to(dev).contiguous()
+        w2_t = w2_fp8.view(torch.float8_e4m3fn).view(e_cnt, h_dim, n_inter).to(dev).contiguous()
+        w13_s = w13_scales.to(device=dev, dtype=torch.float32).view(e_cnt, w13_shards * n_inter).contiguous()
+        w2_s = w2_scales.to(device=dev, dtype=torch.float32).view(e_cnt, h_dim).contiguous()
+
+        w13_k, w2_k, w13_sk, w2_sk = convert_to_fp8_moe_kernel_format(
+            fp8_backend=self.fp8_backend,
+            layer=layer,
+            w13=w13_t,
+            w2=w2_t,
+            w13_scale=w13_s,
+            w2_scale=w2_s,
+            w13_input_scale=None,
+            w2_input_scale=None,
+        )
+        replace_parameter(layer, "w13_weight", w13_k)
+        layer.register_parameter("w13_weight_scale", nn.Parameter(w13_sk, requires_grad=False))
+        replace_parameter(layer, "w2_weight", w2_k)
+        layer.register_parameter("w2_weight_scale", nn.Parameter(w2_sk, requires_grad=False))
+        self._active_kind = "fp8"
+        layer._frank_moe_preloaded = True
+        self._build_fp8_moe_kernel(layer)
+        return True
+
     def attach_frk1_experts(
         self,
         layer: nn.Module,
@@ -1134,7 +1234,10 @@ class FrankFusedMoEMethod(_VLLM_FUSED_MOE_METHOD_BASE):
     def process_weights_after_loading(self, layer: nn.Module) -> None:
         if getattr(layer, "_frank_moe_preloaded", False):
             if self.moe_kernel is None:
-                self._build_moe_kernel(layer)
+                if self._active_kind == "fp8":
+                    self._build_fp8_moe_kernel(layer)
+                else:
+                    self._build_moe_kernel(layer)
             return
         # Online quantization path from BF16 w13_weight / w2_weight
         e_cnt = int(layer.num_experts)
@@ -1297,13 +1400,9 @@ class FrankQuantizationConfig(_VLLM_QUANT_BASE):
 
     def get_quant_method(self, layer: nn.Module, prefix: str) -> Optional[Any]:
         if _VLLM_ROUTED_EXPERTS and isinstance(layer, _VLLM_ROUTED_EXPERTS):
-            from .hf_quantize import _extract_layer_index
-
-            lidx = _extract_layer_index(prefix)
-            protect_spine = self.preset in ("lossless-max", "near-lossless")
-            # Layer-0 MoE gate_up_proj is FP8-protected under near-lossless/lossless-max (Law 5);
-            # serve Layer 0 via UnquantizedFusedMoEMethod and Layers 1..L-1 via Marlin NVFP4 FusedMoE!
-            if self._is_layer_protected(prefix) or (protect_spine and lidx == 0):
+            # Route ALL non-protected RoutedExperts (including Layer 0 and Fisher-promoted FP8 MoE layers!)
+            # to FrankFusedMoEMethod, which dispatches NVFP4 -> Marlin NVFP4 MoE and FP8-row -> Marlin W8A16 FP8 MoE (1 B/param!).
+            if self._is_layer_protected(prefix):
                 if _VLLM_UNQUANTIZED_FUSED_MOE_METHOD is not None:
                     return _VLLM_UNQUANTIZED_FUSED_MOE_METHOD(layer.moe_config)
                 return None
@@ -1711,6 +1810,21 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                                 if qm.attach_frk1_experts(mod, o13, o2):
                                     attached_keys.update((w13_key, w2_key))
                                     break
+                            else:
+                                # Direct Marlin W8A16 FP8 MoE attach (handles FP8-promoted layers AND mixed L0 FP8+NVFP4!)
+                                t13 = _extract_frk1_packed_tuple(o13)
+                                t2 = _extract_frk1_packed_tuple(o2)
+                                is_13_fp8 = (t13 is not None and t13[0] == FrankMode.FP8_BLK128)
+                                is_2_fp8 = (t2 is not None and t2[0] == FrankMode.FP8_BLK128)
+                                if is_13_fp8 and (is_2_fp8 or isinstance(o2, NVFP4Tensor)):
+                                    w13_fp8, w13_sc = t13[1], t13[2]  # type: ignore[index]
+                                    if is_2_fp8:
+                                        w2_fp8, w2_sc = t2[1], t2[2]  # type: ignore[index]
+                                    else:
+                                        w2_fp8, w2_sc = _quantize_signed_e4m3_rows(o2.dequantize(torch.float32))
+                                    if qm.attach_frk1_fp8_experts(mod, w13_fp8, w13_sc, w2_fp8, w2_sc):
+                                        attached_keys.update((w13_key, w2_key))
+                                        break
                     if not getattr(mod, "_frank_moe_preloaded", False):
                         qm._materialize_fallback_weights(mod)
                     continue

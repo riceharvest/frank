@@ -75,6 +75,7 @@ from .mode_n import (
     compute_shared_s_global,
     quantize_int4_uint4b8,
     quantize_nvfp4,
+    quantize_nvfp4_rtn,
 )
 from .zipf_mckp import ZipfMCKPVocab, quantize_zipf_mckp_vocab
 
@@ -1806,9 +1807,14 @@ def quantize_hf_model(
             if lidx in edge_mlp_layer_indices:
                 continue
             rf = row_fisher_map.get(q_mod)
-            score = float(rf.mean().item()) if rf is not None else float(
-                work_params[f"{q_mod}.weight"].to(torch.float32).pow(2).mean().item()
+            w_f32 = work_params[f"{q_mod}.weight"].to(torch.float32)
+            # Real quantization-error sensitivity weighted by activation Fisher when available!
+            q_err = (
+                (w_f32 - quantize_nvfp4_rtn(w_f32).dequantize(dtype=torch.float32)).pow(2)
+                if (w_f32.ndim == 2 and w_f32.shape[1] % 32 == 0)
+                else w_f32.pow(2)
             )
+            score = float((q_err * rf.unsqueeze(1)).mean().item()) if rf is not None else float(q_err.mean().item())
             mid_down_candidates.append((score, f"{q_mod}.weight"))
         if mid_down_candidates:
             mid_down_candidates.sort(key=lambda x: x[0], reverse=True)
@@ -2346,15 +2352,31 @@ def quantize_hf_model(
 
         # 7b. 3D packed MoE expert tensors `[E, N, K]` (e.g. Qwen4-35B-A3B `*.mlp.experts.{gate_up_proj,down_proj}`)
         if w.ndim == 3 and ".experts." in pname and (w.shape[2] % 32 == 0):
+            from .vram_ladder import select_u_shape_fp8_layers
+
             e_cnt, n_out, k_in = int(w.shape[0]), int(w.shape[1]), int(w.shape[2])
             lidx_cur = _extract_layer_index(pname)
-            is_l0_gu = protect_spine and (lidx_cur == 0) and ("gate_up" in pname or "gate_proj" in pname or "up_proj" in pname)
-            if is_l0_gu:
+            _vr_active = locals().get("vram_recipe_dict") or locals().get("_resolved_vram_recipe")
+            promoted_moe_set = set(
+                int(x)
+                for x in (
+                    (_vr_active or {}).get("promoted_fp8_layers")
+                    or (
+                        select_u_shape_fp8_layers(
+                            arch.num_layers, float(fisher_fp8_frac), always_include_l0=protect_spine
+                        )
+                        if (fisher_fp8_frac is not None and float(fisher_fp8_frac) > 0.0)
+                        else ([0] if protect_spine else [])
+                    )
+                )
+            )
+            is_fp8_moe = (lidx_cur in promoted_moe_set) or (q_mode == FrankMode.FP8_BLK128)
+            if is_fp8_moe:
                 w2d = w.reshape(e_cnt * n_out, k_in).to(device=dev, dtype=torch.float32)
                 rec_3d = make_fp8_row_frk1_record(
                     pname,
                     w2d,
-                    role="moe_packed_3d_l0_fp8",
+                    role="moe_packed_3d_l0_fp8" if lidx_cur == 0 else "moe_packed_3d_fp8",
                     extra_meta={"packed_3d_shape": [e_cnt, n_out, k_in]},
                 )
                 layer_specs.append(
@@ -3604,9 +3626,16 @@ def quantize_hf_model_streaming(
             loaded_one = reader.load_tensors([wname], target_dtype=dtype)
             _record_loaded_batch(loaded_one)
             t_one = loaded_one[wname]
-            score = float(t_one.to(torch.float32).pow(2).mean().item())
+            w_f32 = t_one.to(torch.float32)
+            # Real NVFP4 quantization-error sensitivity instead of naive weight L2 norm!
+            q_err = (
+                (w_f32 - quantize_nvfp4_rtn(w_f32).dequantize(dtype=torch.float32)).pow(2)
+                if (w_f32.ndim == 2 and w_f32.shape[1] % 32 == 0)
+                else w_f32.pow(2)
+            )
+            score = float(q_err.mean().item())
             mid_down_candidates.append((score, wname))
-            del loaded_one, t_one
+            del loaded_one, t_one, w_f32, q_err
         if mid_down_candidates:
             mid_down_candidates.sort(key=lambda x: x[0], reverse=True)
             frac = float(fisher_fp8_frac) if use_marlin_fp8_elevation else 0.5
@@ -4265,15 +4294,31 @@ def quantize_hf_model_streaming(
 
         # 7b. 3D packed MoE expert tensors `[E, N, K]` (e.g. Qwen4-35B-A3B `*.mlp.experts.{gate_up_proj,down_proj}`)
         if w.ndim == 3 and ".experts." in pname and (w.shape[2] % 32 == 0):
+            from .vram_ladder import select_u_shape_fp8_layers
+
             e_cnt, n_out, k_in = int(w.shape[0]), int(w.shape[1]), int(w.shape[2])
             lidx_cur = _extract_layer_index(pname)
-            is_l0_gu = protect_spine and (lidx_cur == 0) and ("gate_up" in pname or "gate_proj" in pname or "up_proj" in pname)
-            if is_l0_gu:
+            _vr_active = locals().get("vram_recipe_dict") or locals().get("_resolved_vram_recipe")
+            promoted_moe_set = set(
+                int(x)
+                for x in (
+                    (_vr_active or {}).get("promoted_fp8_layers")
+                    or (
+                        select_u_shape_fp8_layers(
+                            arch.num_layers, float(fisher_fp8_frac), always_include_l0=protect_spine
+                        )
+                        if (fisher_fp8_frac is not None and float(fisher_fp8_frac) > 0.0)
+                        else ([0] if protect_spine else [])
+                    )
+                )
+            )
+            is_fp8_moe = (lidx_cur in promoted_moe_set) or (q_mode == FrankMode.FP8_BLK128)
+            if is_fp8_moe:
                 w2d = w.reshape(e_cnt * n_out, k_in).to(device=dev, dtype=torch.float32)
                 rec_3d = make_fp8_row_frk1_record(
                     pname,
                     w2d,
-                    role="moe_packed_3d_l0_fp8",
+                    role="moe_packed_3d_l0_fp8" if lidx_cur == 0 else "moe_packed_3d_fp8",
                     extra_meta={"packed_3d_shape": [e_cnt, n_out, k_in]},
                 )
                 layer_specs.append(

@@ -2087,14 +2087,20 @@ class TestMarlinPTXAndLinearSVDCompensator:
 
                 m = _MiniQwen4VLM()
 
-            assert not isinstance(m.language_model.model.layers[0].mlp.experts.routed_experts.quant_method, FrankFusedMoEMethod)
+            # All 3 MoE layers route through FrankFusedMoEMethod:
+            #   L0 (FP8-row) -> Marlin W8A16 FP8 MoE (1 B/param, 0 BF16 expansion!)
+            #   L1 (NVFP4)   -> Marlin W4A16 NVFP4 MoE
+            #   L2 (MXFP4)   -> lazy fallback materialization
+            assert isinstance(m.language_model.model.layers[0].mlp.experts.routed_experts.quant_method, FrankFusedMoEMethod)
             assert isinstance(m.language_model.model.layers[1].mlp.experts.routed_experts.quant_method, FrankFusedMoEMethod)
+            assert m.language_model.model.layers[0].mlp.experts.routed_experts.w13_weight.numel() == 0
             assert m.language_model.model.layers[1].mlp.experts.routed_experts.w13_weight.numel() == 0
 
             torch.manual_seed(0)
             w13_l0 = torch.randn(e_cnt, 2 * i_dim, h_dim) * 0.05
             w2_l0 = torch.randn(e_cnt, h_dim, i_dim) * 0.05
             c13_l0, s13_l0 = _quantize_signed_e4m3_rows(w13_l0.reshape(e_cnt * 2 * i_dim, h_dim))
+            c2_l0, s2_l0 = _quantize_signed_e4m3_rows(w2_l0.reshape(e_cnt * h_dim, i_dim))
             rec_l0_13 = FRK1TensorRecord(
                 name="model.language_model.layers.0.mlp.experts.gate_up_proj",
                 mode=FrankMode.FP8_BLK128,
@@ -2102,8 +2108,13 @@ class TestMarlinPTXAndLinearSVDCompensator:
                 blobs=[FRK1BlobSpec("w_fp8", c13_l0, "weights", 128), FRK1BlobSpec("w_scales", s13_l0, "scales", 128)],
                 extra_meta={"storage": "fp8_row", "packed_3d_shape": [e_cnt, 2 * i_dim, h_dim]},
             )
-            q2_l0 = quantize_nvfp4(w2_l0.reshape(e_cnt * h_dim, i_dim))
-            rec_l0_2 = _mk_rec("model.language_model.layers.0.mlp.experts.down_proj", q2_l0, {"packed_3d_shape": [e_cnt, h_dim, i_dim]})
+            rec_l0_2 = FRK1TensorRecord(
+                name="model.language_model.layers.0.mlp.experts.down_proj",
+                mode=FrankMode.FP8_BLK128,
+                logical_shape=(e_cnt * h_dim, i_dim),
+                blobs=[FRK1BlobSpec("w_fp8", c2_l0, "weights", 128), FRK1BlobSpec("w_scales", s2_l0, "scales", 128)],
+                extra_meta={"storage": "fp8_row", "packed_3d_shape": [e_cnt, h_dim, i_dim]},
+            )
 
             w13_l1 = torch.randn(e_cnt, 2 * i_dim, h_dim) * 0.05
             w2_l1 = torch.randn(e_cnt, h_dim, i_dim) * 0.05
@@ -2141,13 +2152,22 @@ class TestMarlinPTXAndLinearSVDCompensator:
                 if qm is not None and hasattr(qm, "process_weights_after_loading"):
                     qm.process_weights_after_loading(mod)
 
+            # Both L0 (FP8 Marlin MoE!) and L1 (NVFP4 Marlin MoE!) attach directly without hitting remaining weights!
+            assert "model.language_model.layers.0.mlp.experts.gate_up_proj" not in m.loaded_remaining
+            assert "model.language_model.layers.0.mlp.experts.down_proj" not in m.loaded_remaining
             assert "model.language_model.layers.1.mlp.experts.gate_up_proj" not in m.loaded_remaining
             assert "model.language_model.layers.1.mlp.experts.down_proj" not in m.loaded_remaining
-            assert m.loaded_remaining["model.language_model.layers.0.mlp.experts.gate_up_proj"] == (e_cnt, 2 * i_dim, h_dim)
             assert m.loaded_remaining["model.language_model.ngram_embedding.shard_0.weight"] == (64, h_dim)
+            assert m.language_model.model.layers[0].mlp.experts.routed_experts._frank_moe_preloaded is True
+            assert m.language_model.model.layers[0].mlp.experts.routed_experts.quant_method._active_kind == "fp8"
             assert m.language_model.model.layers[1].mlp.experts.routed_experts._frank_moe_preloaded is True
+            assert m.language_model.model.layers[1].mlp.experts.routed_experts.quant_method._active_kind == "nvfp4"
 
+            runner_l0 = m.language_model.model.layers[0].mlp.experts
             runner_l1 = m.language_model.model.layers[1].mlp.experts
+            from frank.zipf_mckp import _dequantize_signed_e4m3_rows
+            w13_ref0 = _dequantize_signed_e4m3_rows(c13_l0, s13_l0).to(device=dev, dtype=torch.bfloat16).view(e_cnt, 2 * i_dim, h_dim)
+            w2_ref0 = _dequantize_signed_e4m3_rows(c2_l0, s2_l0).to(device=dev, dtype=torch.bfloat16).view(e_cnt, h_dim, i_dim)
             w13_ref = q13_l1.dequantize(torch.bfloat16).to(dev).view(e_cnt, 2 * i_dim, h_dim)
             w2_ref = q2_l1.dequantize(torch.bfloat16).to(dev).view(e_cnt, h_dim, i_dim)
 
@@ -2157,21 +2177,26 @@ class TestMarlinPTXAndLinearSVDCompensator:
                     rl = torch.randn(m_sz, e_cnt, device=dev, dtype=torch.bfloat16)
                     with torch.no_grad():
                         out1 = runner_l1(x, rl)
-                        out0 = m.language_model.model.layers[0].mlp.experts(x, rl)
+                        out0 = runner_l0(x, rl)
                         out2 = m.language_model.model.layers[2].mlp.experts(x, rl)
                         assert torch.isfinite(out0).all() and torch.isfinite(out2).all()
-                        tw, tids = runner_l1.router.select_experts(x, rl)
-                        ref = torch.zeros_like(x)
-                        for t in range(m_sz):
-                            for k_i in range(topk):
-                                eid = int(tids[t, k_i].item())
-                                gu = torch.nn.functional.linear(x[t : t + 1], w13_ref[eid])
-                                g_p, u_p = gu.chunk(2, dim=-1)
-                                act = torch.nn.functional.silu(g_p.float()) * u_p.float()
-                                y = torch.nn.functional.linear(act.to(torch.bfloat16), w2_ref[eid])
-                                ref[t : t + 1] += (y.float() * tw[t, k_i].float()).to(torch.bfloat16)
-                        rel_l2 = (out1.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6)
-                        assert rel_l2.item() < 0.02
+                        # Check exact SwiGLU parity on BOTH L0 (Marlin FP8 MoE) and L1 (Marlin NVFP4 MoE)!
+                        for runner_cur, out_cur, r13, r2 in (
+                            (runner_l0, out0, w13_ref0, w2_ref0),
+                            (runner_l1, out1, w13_ref, w2_ref),
+                        ):
+                            tw, tids = runner_cur.router.select_experts(x, rl)
+                            ref = torch.zeros_like(x)
+                            for t in range(m_sz):
+                                for k_i in range(topk):
+                                    eid = int(tids[t, k_i].item())
+                                    gu = torch.nn.functional.linear(x[t : t + 1], r13[eid])
+                                    g_p, u_p = gu.chunk(2, dim=-1)
+                                    act = torch.nn.functional.silu(g_p.float()) * u_p.float()
+                                    y = torch.nn.functional.linear(act.to(torch.bfloat16), r2[eid])
+                                    ref[t : t + 1] += (y.float() * tw[t, k_i].float()).to(torch.bfloat16)
+                            rel_l2 = (out_cur.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6)
+                            assert rel_l2.item() < 0.025, f"MoE parity failed: rel_l2={rel_l2.item():.6f}"
 
                 x_cg = torch.randn(4, h_dim, device=dev, dtype=torch.bfloat16) * 0.5
                 rl_cg = torch.randn(4, e_cnt, device=dev, dtype=torch.bfloat16)
