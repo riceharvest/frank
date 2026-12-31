@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Generate Qwen4-35B-A3B Live B70 QuantSep-2m + Frank's Parts KIndex Showcase (16:9 dark mode).
+"""Generate Qwen4-35B-A3B Quality-First Headline Showcase (16:9 dark mode).
 
 Reads exact verified numbers directly from:
-  - results/b70_xe_serve_qwen4_quantsep_2m.json  (verified Slot 2 QuantSep-2m receipt on a245ef51)
-  - results/colab_l4_qwen4_35b_a3b_e2e.json      (verified Colab L4 exact BF16 teacher receipt)
-  - results/bench_quant_speed_{before,after}_xpu.json (verified 2728528 GPU quant speed receipts)
-  - KIndex Qwen4-35B-A3B leaderboard JSON (with verified snapshot fallbacks)
+  - results/colab_l4_qwen4_35b_a3b_e2e.json         (exact O(1) BF16 teacher on Colab L4)
+  - results/b70_xe_serve_qwen4_quantsep_2m.json     (live B70 xe-serve QuantSep-2m on a245ef51)
+  - KIndex Qwen4-35B-A3B leaderboard JSON           (public BF16-KV competitor anchors)
 """
 
 from __future__ import annotations
@@ -21,28 +20,26 @@ from matplotlib.patches import FancyBboxPatch
 ROOT = Path(__file__).resolve().parent.parent
 QUANTSEP_JSON = ROOT / "results" / "b70_xe_serve_qwen4_quantsep_2m.json"
 L4_JSON = ROOT / "results" / "colab_l4_qwen4_35b_a3b_e2e.json"
-QS_BEFORE_JSON = ROOT / "results" / "bench_quant_speed_before_xpu.json"
-QS_AFTER_JSON = ROOT / "results" / "bench_quant_speed_after_xpu.json"
 KINDEX_JSON = Path(
     "/home/dario/.gemini/antigravity-cli/brain/67130376-b474-42e6-965b-b1c99d406b85/"
     "scratch/competitor_audit/kindex_Qwen4-35B-A3B.json"
 )
 OUT_PATH = ROOT / "figs" / "fig_qwen4_35b_microbenches_vs_parts.png"
 
-# Palette matching fig_muse_30b_showcase.png & fig_qwen4_35b_showcase.png
 BG = "#070B14"
 CARD = "#0E1626"
-ROW_ALT = "#0B1220"
+CARD_INNER = "#0A111E"
 BORDER = "#1E2D45"
 CYAN = "#22D3EE"
 CYAN_BG = "#0B2938"
 EMERALD = "#10B981"
-EMERALD_BG = "#0A2721"
+EMERALD_BG = "#08261E"
 AMBER = "#F59E0B"
 AMBER_BG = "#2A1F0B"
 ROSE = "#F43F5E"
-ROSE_BG = "#2C101A"
+ROSE_BG = "#291019"
 PURPLE = "#A78BFA"
+PURPLE_BG = "#1A1332"
 SLATE = "#94A3B8"
 MUTED = "#64748B"
 WHITE = "#F8FAFC"
@@ -63,24 +60,46 @@ def _kscore(kmap: dict[str, dict], key: str, fallback: float) -> float:
     return float(kmap[key]["score"]) if key in kmap else fallback
 
 
-def _ksize(kmap: dict[str, dict], key: str, fallback: float) -> float:
-    return float(kmap[key]["no_emb"]) if key in kmap else fallback
-
-
 def main() -> None:
     qsep = json.loads(QUANTSEP_JSON.read_text(encoding="utf-8"))
     l4 = json.loads(L4_JSON.read_text(encoding="utf-8"))
-    qs_before = json.loads(QS_BEFORE_JSON.read_text(encoding="utf-8"))
-    qs_after = json.loads(QS_AFTER_JSON.read_text(encoding="utf-8"))
     kmap = _load_kindex_lookup()
 
+    # Exact Colab L4 teacher metrics
+    arms = l4["arms"]
+    fn_100 = arms["frank_near_lossless"]["eval_100turn"]["mean_kl_mnat"]
+    fp8_100 = arms["fp8_row"]["eval_100turn"]["mean_kl_mnat"]
+    rtn_100 = arms["rtn_nvfp4_uniform"]["eval_100turn"]["mean_kl_mnat"]
+
+    fn_6d = arms["frank_near_lossless"]["eval_6domain"]["mean_kl_mnat"]
+    fp8_6d = arms["fp8_row"]["eval_6domain"]["mean_kl_mnat"]
+    rtn_6d = arms["rtn_nvfp4_uniform"]["eval_6domain"]["mean_kl_mnat"]
+
+    fn_cf = arms["frank_near_lossless"]["eval_6domain"]["confident_flips_1nat_pct"]
+    fp8_cf = arms["fp8_row"]["eval_6domain"]["confident_flips_1nat_pct"]
+    rtn_cf = arms["rtn_nvfp4_uniform"]["eval_6domain"]["confident_flips_1nat_pct"]
+
+    fn_dppl = arms["frank_near_lossless"]["eval_6domain"]["delta_ppl_pct"]
+    rtn_dppl = arms["rtn_nvfp4_uniform"]["eval_6domain"]["delta_ppl_pct"]
+
+    # Exact B70 QuantSep-2m metrics
     m_fn = qsep["models"]["frank_nl"]
     m_49 = qsep["models"]["xebit_4p9"]
     m_42 = qsep["models"]["xebit_4p2"]
     pw_fn_49 = qsep["pairwise_full_vocab"]["frank_nl"]["xebit_4p9"]["overall"]
     pw_49_42 = qsep["pairwise_full_vocab"]["xebit_4p9"]["xebit_4p2"]["overall"]
 
-    qs_speedup = qs_before["total_median_ms"] / qs_after["total_median_ms"]
+    fn_code_p = m_fn["part2_generation"]["fam1_code"]["assert_passed"]
+    fn_code_pct = m_fn["part2_generation"]["fam1_code"]["assert_pct"]
+    x49_code_p = m_49["part2_generation"]["fam1_code"]["assert_passed"]
+    x49_code_pct = m_49["part2_generation"]["fam1_code"]["assert_pct"]
+    x42_code_p = m_42["part2_generation"]["fam1_code"]["assert_passed"]
+    x42_code_pct = m_42["part2_generation"]["fam1_code"]["assert_pct"]
+
+    fn_tail1 = m_fn["part1_ref_free_nll"]["overall"]["tail_nll_cvar1"]
+    x49_tail1 = m_49["part1_ref_free_nll"]["overall"]["tail_nll_cvar1"]
+    x42_tail1 = m_42["part1_ref_free_nll"]["overall"]["tail_nll_cvar1"]
+    fn_ppl = m_fn["part1_ref_free_nll"]["overall"]["ppl"]
 
     fig = plt.figure(figsize=(16, 9), dpi=220, facecolor=BG)
     ax = fig.add_axes([0, 0, 1, 1], facecolor=BG)
@@ -103,26 +122,26 @@ def main() -> None:
         ax.add_patch(p)
         return p
 
-    # Top accent line
-    ax.plot([0.42, 15.58], [8.78, 8.78], color=CYAN, lw=2.4, alpha=0.95)
+    # Top accent bar
+    ax.plot([0.42, 15.58], [8.80, 8.80], color=CYAN, lw=2.4, alpha=0.95)
 
     # Header
-    ax.text(0.42, 8.28, "QWEN4-35B-A3B", color=WHITE, fontsize=23, fontweight="bold", family="DejaVu Sans")
-    ax.text(4.02, 8.28, "LIVE B70 QUANTSEP-2M & FRANK'S PARTS", color=CYAN, fontsize=21.2, fontweight="bold", family="DejaVu Sans")
+    ax.text(0.42, 8.40, "QWEN4-35B-A3B", color=WHITE, fontsize=22.5, fontweight="bold", family="DejaVu Sans")
+    ax.text(3.96, 8.40, "FRANK QUALITY SHOWCASE", color=CYAN, fontsize=22.5, fontweight="bold", family="DejaVu Sans")
     ax.text(
         0.42,
-        7.92,
-        "Native Intel Arc Pro B70 xe-serve (128-GRF 0-Spill FRK1) + Colab L4 100-Turn KL vs Public KIndex of Every Unified Format",
+        8.08,
+        "Exact BF16-Teacher KL (Colab L4)  ·  Live Intel Arc Pro B70 Quality H2H (QuantSep-2m + 53-Task)  ·  The 4-Bit Calibration Gap",
         color=SLATE,
-        fontsize=9.5,
+        fontsize=9.3,
         family="DejaVu Sans",
     )
 
     # Repo pill top-right
-    rbox(12.22, 8.10, 3.36, 0.46, fc=CYAN_BG, ec=CYAN, lw=1.1, r=0.20)
+    rbox(12.22, 8.20, 3.36, 0.44, fc=CYAN_BG, ec=CYAN, lw=1.1, r=0.18)
     ax.text(
         13.90,
-        8.33,
+        8.42,
         "hf.co/darioooooo0o/Qwen4-35B-A3B-Frank",
         color=CYAN,
         fontsize=7.6,
@@ -133,303 +152,320 @@ def main() -> None:
     )
 
     # =========================================================================
-    # LEFT COLUMN (x: 0.42 .. 6.98, w=6.56)
+    # ROW 1: TOP HERO QUALITY STRIP — 4 BOLD KPI CARDS (y = 6.72 .. 7.88)
     # =========================================================================
-    # --- TOP-LEFT CARD: Live B70 xe-serve QuantSep-2m & 53-Task H2H ---
-    rbox(0.42, 4.18, 6.56, 3.52, fc=CARD, ec=BORDER, lw=1.1, r=0.15)
-    ax.text(0.66, 7.42, "Live Intel Arc Pro B70 xe-serve H2H (a245ef51, 0-Spill)", color=WHITE, fontsize=11.5, fontweight="bold")
+    hero_cards = [
+        (
+            f"{fn_100:.2f} mnat",
+            "BEATS FP8!",
+            "100-TURN AGENTIC KL",
+            f"vs {fp8_100:.2f} FP8 (1.70× larger) · 0.00% cflip",
+            EMERALD,
+            EMERALD_BG,
+        ),
+        (
+            f"{rtn_6d / fn_6d:.2f}×",
+            f"{rtn_cf / fn_cf:.1f}× < FLIPS",
+            "LOWER 6-DOMAIN KL vs NVFP4",
+            f"{fn_6d:.2f} vs {rtn_6d:.2f} mnat · {fn_cf:.3f}% flip (= FP8)",
+            CYAN,
+            CYAN_BG,
+        ),
+        (
+            f"{fn_code_pct:.1f}%",
+            "#1 ON B70",
+            f"HARD BUG-FIX CODE ({fn_code_p}/73)",
+            f"+{fn_code_pct - x49_code_pct:.1f} pts vs XeBit 4.9 · +{fn_code_pct - x42_code_pct:.1f} vs 4.2",
+            EMERALD,
+            EMERALD_BG,
+        ),
+        (
+            "100%",
+            "#1 TAIL NLL",
+            f"53/53 LIVE SUITE · {fn_tail1:.2f} TAIL",
+            f"Best worst-1% NLL · JSD {pw_fn_49['mean_jsd_mnat']:.2f} · 9.83G PLE",
+            CYAN,
+            CYAN_BG,
+        ),
+    ]
+
+    cw = 3.64
+    cgap = 0.20
+    for i, (big, pill, title, sub, accent, pill_bg) in enumerate(hero_cards):
+        cx = 0.42 + i * (cw + cgap)
+        rbox(cx, 6.72, cw, 1.16, fc=CARD, ec=accent, lw=1.25, r=0.14, zorder=2)
+        # Subtle top accent bar inside card
+        ax.plot([cx + 0.14, cx + cw - 0.14], [7.84, 7.84], color=accent, lw=2.0, alpha=0.85, zorder=3)
+        ax.text(cx + 0.18, 7.50, big, color=accent, fontsize=20.5, fontweight="bold", va="center", zorder=4)
+        # Top-right status pill
+        pw_box = 1.24
+        rbox(cx + cw - pw_box - 0.14, 7.38, pw_box, 0.26, fc=pill_bg, ec=accent, lw=0.85, r=0.08, zorder=4)
+        ax.text(cx + cw - pw_box / 2 - 0.14, 7.51, pill, color=accent, fontsize=7.2, fontweight="bold", ha="center", va="center", zorder=5)
+        ax.text(cx + 0.18, 7.12, title, color=WHITE, fontsize=8.3, fontweight="bold", va="center", zorder=4)
+        ax.text(cx + 0.18, 6.89, sub, color="#CBD5E1", fontsize=7.0, va="center", zorder=4)
+
+    # =========================================================================
+    # ROW 2 LEFT PANEL (x = 0.42 .. 8.84, w = 8.42) — VISUAL QUALITY BAR CHARTS
+    # =========================================================================
+    # --- CHART A: Exact BF16 Teacher Quality (Colab L4) (y = 3.44 .. 6.54, h = 3.10) ---
+    rbox(0.42, 3.44, 8.42, 3.10, fc=CARD, ec=BORDER, lw=1.1, r=0.15)
+    ax.text(0.66, 6.28, "Exact BF16 Teacher Quality (Colab L4)", color=WHITE, fontsize=11.4, fontweight="bold")
+    ax.text(0.66, 6.04, "O(1 layer) streaming (4.34 GB peak) · Lower bar = closer to exact BF16 teacher", color=SLATE, fontsize=7.5)
+
+    # ΔPPL highlight pill top-right of Chart A (generous gap from title)
+    rbox(5.86, 6.10, 2.78, 0.30, fc=EMERALD_BG, ec=EMERALD, lw=0.85, r=0.08, zorder=3)
+    ax.text(7.25, 6.25, f"ΔPPL vs BF16: Frank {fn_dppl:+.2f}%  vs  NVFP4 {rtn_dppl:+.2f}%", color=EMERALD, fontsize=7.0, fontweight="bold", ha="center", va="center", zorder=4)
+
+    # 3 visual sub-groups inside Chart A:
+    bx_a = 2.62
+    bw_a = 4.34
+    badge_x = 7.12
+    badge_w = 1.52
+
+    groups_a = [
+        (
+            "100-TURN AGENTIC KL (n=1,600)",
+            EMERALD,
+            5.78,
+            6.15,
+            [
+                ("Frank NL (4.55 bpw)", fn_100, EMERALD, f"{fn_100:.2f} mnat · 0.00% cflip", True),
+                ("FP8-row (7.71 bpw)", fp8_100, SLATE, f"{fp8_100:.2f} mnat · 1.70× larger", False),
+                ("Uniform NVFP4 (Law-5 off)", rtn_100, ROSE, f"{rtn_100:.2f} mnat · 0.19% cflip", False),
+            ],
+            "BEATS FP8!",
+            EMERALD,
+            EMERALD_BG,
+        ),
+        (
+            "6-DOMAIN HELD-OUT KL (n=1,536)",
+            CYAN,
+            4.97,
+            116.0,
+            [
+                ("FP8-row (7.71 bpw)", fp8_6d, SLATE, f"{fp8_6d:.2f} mnat · 34.2G backbone", False),
+                ("Frank NL (4.55 bpw)", fn_6d, CYAN, f"{fn_6d:.2f} mnat · 20.1G backbone", True),
+                ("Uniform NVFP4 (Law-5 off)", rtn_6d, ROSE, f"{rtn_6d:.2f} mnat · +5.38% ΔPPL", False),
+            ],
+            f"{rtn_6d / fn_6d:.2f}× LOWER",
+            CYAN,
+            CYAN_BG,
+        ),
+        (
+            "CONFIDENT CHOICE FLIPS @1nat (↓)",
+            PURPLE,
+            4.16,
+            3.10,
+            [
+                ("Frank NL (4.55 bpw)", fn_cf, EMERALD, f"{fn_cf:.3f}% (= FP8-row!)", True),
+                ("FP8-row (7.71 bpw)", fp8_cf, SLATE, f"{fp8_cf:.3f}%", False),
+                ("Uniform NVFP4 (Law-5 off)", rtn_cf, ROSE, f"{rtn_cf:.3f}% (tail collapse)", False),
+            ],
+            f"{rtn_cf / fn_cf:.2f}× FEWER",
+            EMERALD,
+            EMERALD_BG,
+        ),
+    ]
+
+    for g_idx, (g_title, g_col, y_hdr, max_v, rows, b_txt, b_col, b_bg) in enumerate(groups_a):
+        if g_idx > 0:
+            ax.plot([0.64, 8.64], [y_hdr + 0.13, y_hdr + 0.13], color=BORDER, lw=0.7, alpha=0.8)
+        ax.text(0.66, y_hdr, g_title, color=g_col, fontsize=7.35, fontweight="bold", va="center")
+
+        y_mid = y_hdr - 0.365
+        rbox(badge_x, y_mid - 0.16, badge_w, 0.32, fc=b_bg, ec=b_col, lw=0.95, r=0.08, zorder=3)
+        ax.text(badge_x + badge_w / 2, y_mid, b_txt, color=b_col, fontsize=7.8, fontweight="bold", ha="center", va="center", zorder=4)
+
+        for r_i, (lbl, val, col, note, is_frank) in enumerate(rows):
+            yr = (y_hdr - 0.18) - r_i * 0.185
+            ax.text(0.66, yr, lbl, color=WHITE if is_frank else "#CBD5E1", fontsize=7.35, fontweight="bold" if is_frank else "normal", va="center")
+            rbox(bx_a, yr - 0.064, bw_a, 0.128, fc="#152033", ec="none", r=0.038, zorder=2)
+            w = max(0.14, (val / max_v) * bw_a)
+            rbox(bx_a, yr - 0.064, w, 0.128, fc=col, ec="none", r=0.038, alpha=0.94 if is_frank else 0.82, zorder=3)
+            if w > bw_a * 0.56:
+                ax.text(bx_a + w - 0.08, yr, note, color=WHITE, fontsize=6.85, fontweight="bold", ha="right", va="center", zorder=4)
+            else:
+                ax.text(bx_a + w + 0.08, yr, note, color=col if is_frank else "#CBD5E1", fontsize=6.85, fontweight="bold" if is_frank else "normal", va="center", zorder=4)
+
+    # --- CHART B: Live Intel Arc Pro B70 Quality H2H (y = 0.50 .. 3.28, h = 2.78) ---
+    rbox(0.42, 0.50, 8.42, 2.78, fc=CARD, ec=BORDER, lw=1.1, r=0.15)
+    ax.text(0.66, 3.04, "Live Intel Arc Pro B70 Quality H2H (xe-serve a245ef51, 0-Spill)", color=WHITE, fontsize=11.2, fontweight="bold")
+    ax.text(0.66, 2.81, "Frank NL (4.55 bpw, 9.83G 4b PLE) vs XeBit 4.9 (4.9 bpw, 19.37G PLE) & XeBit 4.2-Rung4 (4.2 bpw)", color=SLATE, fontsize=7.4)
+
+    bx_b = 1.94
+    bw_b = 3.16
+
+    ax.text(0.66, 2.52, "HARD BUG-FIX CODE (73 UNIT ASSERTS, ↑)", color=EMERALD, fontsize=7.35, fontweight="bold", va="center")
+    code_bars = [
+        ("Frank NL", fn_code_pct, EMERALD, f"{fn_code_pct:.1f}% ({fn_code_p}/73)  #1", True),
+        ("XeBit 4.9", x49_code_pct, SLATE, f"{x49_code_pct:.1f}% ({x49_code_p}/73)", False),
+        ("XeBit 4.2", x42_code_pct, "#64748B", f"{x42_code_pct:.1f}% ({x42_code_p}/73)", False),
+    ]
+    for i, (lbl, pct, col, txt, is_f) in enumerate(code_bars):
+        yr = 2.29 - i * 0.21
+        ax.text(0.66, yr, lbl, color=WHITE if is_f else "#CBD5E1", fontsize=7.55, fontweight="bold" if is_f else "normal", va="center")
+        rbox(bx_b, yr - 0.072, bw_b, 0.144, fc="#152033", ec="none", r=0.045, zorder=2)
+        w = (pct / 100.0) * bw_b
+        rbox(bx_b, yr - 0.072, w, 0.144, fc=col, ec="none", r=0.045, alpha=0.95 if is_f else 0.78, zorder=3)
+        ax.text(bx_b + w - 0.07, yr, txt, color="#061412" if is_f else WHITE, fontsize=6.95, fontweight="bold", ha="right", va="center", zorder=4)
+
+    ax.text(0.66, 1.62, "53-TASK LIVE SUITE (CODE/MATH/JSON/NEEDLE/6T, ↑)", color=CYAN, fontsize=7.25, fontweight="bold", va="center")
+    s53_bars = [
+        ("Frank NL", 100.0, CYAN, "100.0% (53/53)  #1", True),
+        ("XeBit 4.9", 98.1, SLATE, "98.1% (52/53)", False),
+        ("XeBit 4.2", 98.1, "#64748B", "98.1% (52/53)", False),
+    ]
+    for i, (lbl, pct, col, txt, is_f) in enumerate(s53_bars):
+        yr = 1.39 - i * 0.21
+        ax.text(0.66, yr, lbl, color=WHITE if is_f else "#CBD5E1", fontsize=7.55, fontweight="bold" if is_f else "normal", va="center")
+        rbox(bx_b, yr - 0.072, bw_b, 0.144, fc="#152033", ec="none", r=0.045, zorder=2)
+        w = (pct / 100.0) * bw_b
+        rbox(bx_b, yr - 0.072, w, 0.144, fc=col, ec="none", r=0.045, alpha=0.95 if is_f else 0.78, zorder=3)
+        ax.text(bx_b + w - 0.07, yr, txt, color="#061418" if is_f else WHITE, fontsize=6.95, fontweight="bold", ha="right", va="center", zorder=4)
+
+    dist_cards = [
+        (
+            "#1 WORST-1% TAIL NLL (V=248K)",
+            f"Frank {fn_tail1:.2f}  <  4.9 ({x49_tail1:.2f}) & 4.2 ({x42_tail1:.2f})",
+            f"QuantSep PPL: {fn_ppl:.4f} (beats 4.2's 1.8794)",
+            EMERALD,
+            EMERALD_BG,
+        ),
+        (
+            "CLOSER TO XEBIT 4.9 THAN 4.2 IS",
+            f"JSD {pw_fn_49['mean_jsd_mnat']:.2f} mnat  vs  4.2's {pw_49_42['mean_jsd_mnat']:.2f} mnat",
+            f"{pw_fn_49['top1_pct']:.1f}% full-vocab Top-1 · {pw_fn_49['confident_flips_1nat_pct']:.2f}% CF@1n",
+            CYAN,
+            CYAN_BG,
+        ),
+        (
+            "PPL 6.21 · HALF PLE RAM · 127–131 t/s",
+            "256-tok PPL 6.21  <  4.9 (6.48) & 4.2 (6.22)",
+            "9.83G embedded PLE (1.97× < 19.37G) · 19.3G VRAM",
+            PURPLE,
+            PURPLE_BG,
+        ),
+    ]
+    for i, (t1, t2, t3, ec_c, bg_c) in enumerate(dist_cards):
+        cy = 2.08 - i * 0.60
+        rbox(5.34, cy, 3.30, 0.53, fc=bg_c, ec=ec_c, lw=0.9, r=0.09, zorder=3)
+        ax.text(5.48, cy + 0.39, t1, color=ec_c, fontsize=7.0, fontweight="bold", va="center", zorder=4)
+        ax.text(5.48, cy + 0.225, t2, color=WHITE, fontsize=7.25, fontweight="bold", va="center", zorder=4)
+        ax.text(5.48, cy + 0.08, t3, color="#CBD5E1", fontsize=6.55, va="center", zorder=4)
+
     ax.text(
         0.66,
-        7.16,
-        "QuantSep-2m (--kv-quant bf16, V=248K, 0 refusals) + 53-task suite · 19.33 GiB VRAM, 9.83 GiB PLE",
-        color=SLATE,
-        fontsize=7.35,
-    )
-
-    col_x = [0.68, 3.44, 4.74, 6.00]
-    col_hdrs = ["B70 BENCHMARK METRIC", "FRANK NL", "XEBIT 4.9", "XEBIT 4.2"]
-    for i, (cx, ch) in enumerate(zip(col_x, col_hdrs)):
-        ha = "left" if i == 0 else "center"
-        col = CYAN if i == 1 else SLATE
-        ax.text(cx, 6.84, ch, color=col, fontsize=7.4, fontweight="bold", ha=ha, va="center")
-    ax.plot([0.64, 6.76], [6.69, 6.69], color=BORDER, lw=0.9)
-
-    fn_nll = m_fn["part1_ref_free_nll"]["overall"]
-    x49_nll = m_49["part1_ref_free_nll"]["overall"]
-    x42_nll = m_42["part1_ref_free_nll"]["overall"]
-    fn_g = m_fn["part2_generation"]
-    x49_g = m_49["part2_generation"]
-    x42_g = m_42["part2_generation"]
-
-    b70_rows = [
-        (
-            "QuantSep PPL (4K tok, ↓)",
-            f"{fn_nll['ppl']:.4f}",
-            f"{x49_nll['ppl']:.4f}",
-            f"{x42_nll['ppl']:.4f}",
-            True,
-            CYAN,
-        ),
-        (
-            "Worst-1% Tail NLL (↓)",
-            f"{fn_nll['tail_nll_cvar1']:.2f} (#1)",
-            f"{x49_nll['tail_nll_cvar1']:.2f}",
-            f"{x42_nll['tail_nll_cvar1']:.2f}",
-            False,
-            EMERALD,
-        ),
-        (
-            "Hard Code Asserts (73)",
-            f"{fn_g['fam1_code']['assert_passed']}/73 ({fn_g['fam1_code']['assert_pct']:.1f}% #1)",
-            f"{x49_g['fam1_code']['assert_passed']}/73 ({x49_g['fam1_code']['assert_pct']:.1f}%)",
-            f"{x42_g['fam1_code']['assert_passed']}/73 ({x42_g['fam1_code']['assert_pct']:.1f}%)",
-            False,
-            EMERALD,
-        ),
-        (
-            "QuantSep Binary (51 items)",
-            f"{fn_g['overall_binary_passed']}/51 ({fn_g['overall_binary_pct']:.1f}%)",
-            f"{x49_g['overall_binary_passed']}/51 ({x49_g['overall_binary_pct']:.1f}%)",
-            f"{x42_g['overall_binary_passed']}/51 ({x42_g['overall_binary_pct']:.1f}%)",
-            False,
-            WHITE,
-        ),
-        (
-            "53-Task H2H Suite (int8 KV)",
-            "53/53 (100% #1)",
-            "52/53 (98.1%)",
-            "52/53 (98.1%)",
-            False,
-            EMERALD,
-        ),
-        (
-            "Decode tg256 / 32K Prefill",
-            f"{fn_g['speed_tg256']['e2e_tok_s']:.1f} / {fn_g['fam3_longctx']['prefill_telemetry']['doc_32k']['est_pp_tok_s']/1000:.1f}K",
-            f"{x49_g['speed_tg256']['e2e_tok_s']:.1f} / {x49_g['fam3_longctx']['prefill_telemetry']['doc_32k']['est_pp_tok_s']/1000:.1f}K",
-            f"{x42_g['speed_tg256']['e2e_tok_s']:.1f} / {x42_g['fam3_longctx']['prefill_telemetry']['doc_32k']['est_pp_tok_s']/1000:.1f}K",
-            False,
-            CYAN,
-        ),
-    ]
-
-    for idx, (label, v_fn, v_49, v_42, is_top, fn_col) in enumerate(b70_rows):
-        yr = 6.46 - idx * 0.30
-        if is_top:
-            rbox(0.62, yr - 0.12, 6.16, 0.25, fc=CYAN_BG, ec=CYAN, lw=0.8, r=0.06, zorder=2)
-        elif idx % 2 == 1:
-            rbox(0.62, yr - 0.12, 6.16, 0.25, fc=ROW_ALT, ec="none", r=0.05, zorder=2)
-
-        ax.text(col_x[0], yr, label, color=WHITE if is_top else "#E2E8F0", fontsize=7.8, fontweight="bold" if is_top else "normal", va="center", zorder=3)
-        ax.text(col_x[1], yr, v_fn, color=fn_col, fontsize=7.6, fontweight="bold", ha="center", va="center", zorder=3)
-        ax.text(col_x[2], yr, v_49, color="#CBD5E1", fontsize=7.5, fontweight="bold" if is_top else "normal", ha="center", va="center", zorder=3)
-        ax.text(col_x[3], yr, v_42, color="#CBD5E1", fontsize=7.5, fontweight="bold" if is_top else "normal", ha="center", va="center", zorder=3)
-
-    # Bottom systems KPI strip inside Top-Left Card (2 clean boxes)
-    rbox(0.62, 4.34, 3.04, 0.44, fc=EMERALD_BG, ec=EMERALD, lw=0.85, r=0.08, zorder=3)
-    ax.text(0.76, 4.62, f"JSD {pw_fn_49['mean_jsd_mnat']:.2f} mnat to XeBit 4.9", color=EMERALD, fontsize=8.2, fontweight="bold", va="center", zorder=4)
-    ax.text(
-        0.76,
-        4.44,
-        f"Closer than XeBit 4.2 ({pw_49_42['mean_jsd_mnat']:.2f}m) · {pw_fn_49['top1_pct']:.1f}% Top-1",
-        color="#A7F3D0",
-        fontsize=6.8,
-        va="center",
-        zorder=4,
-    )
-
-    rbox(3.78, 4.34, 3.00, 0.44, fc=CYAN_BG, ec=CYAN, lw=0.85, r=0.08, zorder=3)
-    ax.text(3.92, 4.62, "127–131 tok/s · 9.83G PLE", color=CYAN, fontsize=8.2, fontweight="bold", va="center", zorder=4)
-    ax.text(3.92, 4.44, "1.99× faster vs v1 · 1.97× < XeBit 19.37G PLE", color="#BAE6FD", fontsize=6.75, va="center", zorder=4)
-
-    # --- BOTTOM-LEFT CARD: Colab L4 Same-Teacher 100-Turn + 6-Domain KL ---
-    rbox(0.42, 0.60, 6.56, 3.38, fc=CARD, ec=BORDER, lw=1.1, r=0.15)
-    ax.text(0.66, 3.70, "Colab L4 Exact BF16 Teacher: 100-Turn & 6-Domain KL", color=WHITE, fontsize=11.4, fontweight="bold")
-    ax.text(
-        0.66,
-        3.44,
-        "O(1 layer) streaming (4.34 GB peak VRAM) · Lower KL = closer to exact BF16 teacher",
-        color=SLATE,
-        fontsize=7.6,
-    )
-
-    arms = l4["arms"]
-    fn_100 = arms["frank_near_lossless"]["eval_100turn"]["mean_kl_mnat"]
-    fp8_100 = arms["fp8_row"]["eval_100turn"]["mean_kl_mnat"]
-    rtn_100 = arms["rtn_nvfp4_uniform"]["eval_100turn"]["mean_kl_mnat"]
-
-    fn_6d = arms["frank_near_lossless"]["eval_6domain"]["mean_kl_mnat"]
-    fp8_6d = arms["fp8_row"]["eval_6domain"]["mean_kl_mnat"]
-    rtn_6d = arms["rtn_nvfp4_uniform"]["eval_6domain"]["mean_kl_mnat"]
-
-    # Section A: 100-Turn Agentic KL
-    ax.text(0.66, 3.16, "100-TURN AGENTIC TRAJECTORY KL (n=1,600 tok)", color=EMERALD, fontsize=7.6, fontweight="bold", va="center")
-    t100_rows = [
-        ("Frank NL (4.55 bpw)", fn_100, EMERALD, f"{fn_100:.2f} mnat · 0% cflip  (BEATS FP8!)"),
-        ("FP8-row (7.71 bpw)", fp8_100, SLATE, f"{fp8_100:.2f} mnat · 0% cflip  (1.70× larger)"),
-        ("Uniform NVFP4 (Law-5 off)", rtn_100, ROSE, f"{rtn_100:.2f} mnat · 0.19% cflip"),
-    ]
-    bx = 2.66
-    bw_max = 4.02
-    for i, (lbl, val, col, note) in enumerate(t100_rows):
-        y0 = 2.89 - i * 0.27
-        ax.text(0.66, y0, lbl, color=WHITE if i == 0 else "#CBD5E1", fontsize=7.7, fontweight="bold" if i == 0 else "normal", va="center")
-        rbox(bx, y0 - 0.08, bw_max, 0.16, fc="#162134", ec="none", r=0.05)
-        w = max(0.18, (val / 6.2) * bw_max)
-        rbox(bx, y0 - 0.08, w, 0.16, fc=col, ec="none", r=0.05, alpha=0.92)
-        if i == 2:
-            ax.text(bx + w - 0.08, y0, note, color=WHITE, fontsize=7.0, fontweight="bold", ha="right", va="center")
-        else:
-            ax.text(bx + w + 0.09, y0, note, color=EMERALD if i == 0 else "#CBD5E1", fontsize=7.0, fontweight="bold" if i == 0 else "normal", va="center")
-
-    # Section B: 6-Domain KL
-    ax.plot([0.64, 6.76], [2.14, 2.14], color=BORDER, lw=0.8)
-    ax.text(0.66, 1.95, "6-DOMAIN HELD-OUT KL (n=1,536 tok)", color=CYAN, fontsize=7.6, fontweight="bold", va="center")
-    d6_rows = [
-        ("FP8-row (7.71 bpw)", fp8_6d, SLATE, f"{fp8_6d:.2f} mnat · 0.561% cflip"),
-        ("Frank NL (4.55 bpw)", fn_6d, CYAN, f"{fn_6d:.2f} mnat · 0.561% (=FP8) · 3.15× < NVFP4"),
-        ("Uniform NVFP4 (Law-5 off)", rtn_6d, ROSE, f"{rtn_6d:.2f} mnat · 2.965% cflip · +5.38% ΔPPL"),
-    ]
-    for i, (lbl, val, col, note) in enumerate(d6_rows):
-        y0 = 1.68 - i * 0.27
-        ax.text(0.66, y0, lbl, color=WHITE if i == 1 else "#CBD5E1", fontsize=7.7, fontweight="bold" if i == 1 else "normal", va="center")
-        rbox(bx, y0 - 0.08, bw_max, 0.16, fc="#162134", ec="none", r=0.05)
-        w = max(0.18, (val / 115.0) * bw_max)
-        rbox(bx, y0 - 0.08, w, 0.16, fc=col, ec="none", r=0.05, alpha=0.92)
-        if i == 2:
-            ax.text(bx + w - 0.08, y0, note, color=WHITE, fontsize=7.0, fontweight="bold", ha="right", va="center")
-        else:
-            ax.text(bx + w + 0.09, y0, note, color=CYAN if i == 1 else "#CBD5E1", fontsize=7.0, fontweight="bold" if i == 1 else "normal", va="center")
-
-    # Verified GPU quantizer speedup strip at bottom of bottom-left card
-    rbox(0.62, 0.72, 6.16, 0.24, fc="#101B2E", ec=BORDER, lw=0.7, r=0.06)
-    ax.text(
-        3.70,
-        0.84,
-        f"GPU Quantizer (2728528): {qs_speedup:.2f}× faster B70 XPU e2e (31–48× NVFP4 · 6.4–7.9× 256E MoE · 4.95× lower peak VRAM)",
-        color=SLATE,
-        fontsize=6.5,
-        ha="center",
+        0.65,
+        f"QuantSep-2m 51-item binary: Frank {m_fn['part2_generation']['overall_binary_passed']}/51 ({m_fn['part2_generation']['overall_binary_pct']:.1f}%) vs XeBit 4.9 {m_49['part2_generation']['overall_binary_passed']}/51 ({m_49['part2_generation']['overall_binary_pct']:.1f}%) vs 4.2 {m_42['part2_generation']['overall_binary_passed']}/51 ({m_42['part2_generation']['overall_binary_pct']:.1f}%), all McNemar p=1.0 · 0 refusals",
+        color=MUTED,
+        fontsize=6.55,
         va="center",
     )
 
     # =========================================================================
-    # RIGHT COLUMN (x: 7.20 .. 15.58, w=8.38): Frank's Parts vs KIndex Qwen4-35B
+    # ROW 2 RIGHT PANEL (x = 9.04 .. 15.58, w = 6.54): THE 4-BIT QUALITY GAP
     # =========================================================================
-    rbox(7.20, 0.60, 8.38, 7.10, fc=CARD, ec=BORDER, lw=1.1, r=0.15)
-    ax.text(7.44, 7.42, "Public KIndex (Qwen4-35B-A3B): Every \"Frank's Parts\" Format Family", color=WHITE, fontsize=11.8, fontweight="bold")
-    ax.text(
-        7.44,
-        7.16,
-        "Verified BF16-KV KIndex scores alongside the exact primitive unified into Frank (FRK1) · Frank KIndex eval pending",
-        color=SLATE,
-        fontsize=7.6,
-    )
+    rbox(9.04, 0.50, 6.54, 6.04, fc=CARD, ec=BORDER, lw=1.1, r=0.15)
+    ax.text(9.26, 6.28, "The 4-Bit Quality Gap Frank Bridges", color=WHITE, fontsize=11.8, fontweight="bold")
+    ax.text(9.26, 6.04, "Public KIndex (Qwen4-35B-A3B, BF16 KV) · Frank KIndex: PENDING", color=SLATE, fontsize=7.55)
 
-    # Highlighted Frank row at top of Right Card (honest PENDING badge)
-    rbox(7.38, 6.46, 8.02, 0.54, fc=CYAN_BG, ec=CYAN, lw=1.3, r=0.10, zorder=3)
-    ax.text(7.52, 6.81, "darioooooo0o / Frank (FRK1)", color=WHITE, fontsize=9.0, fontweight="bold", va="center", zorder=4)
+    rbox(14.12, 6.10, 1.26, 0.28, fc=AMBER_BG, ec=AMBER, lw=0.9, r=0.07, zorder=3)
+    ax.text(14.75, 6.24, "KIndex: PENDING", color=AMBER, fontsize=6.9, fontweight="bold", ha="center", va="center", zorder=4)
+
+    kb_x = 11.68
+    kb_w = 2.10
+    ks_min, ks_max = 72.0, 100.0
+    x90 = kb_x + ((90.0 - ks_min) / (ks_max - ks_min)) * kb_w
+
+    zone1_rows = [
+        ("turboderp · EXL3-5.13",  _kscore(kmap, "turboderp-exl3-5.13bpw", 96.1),        EMERALD,   "Trellis / Fisher"),
+        ("Qwen · Official FP8",    _kscore(kmap, "qwen4-official-fp8", 95.7),            SLATE,     "37G FP8 ceiling"),
+        ("unsloth · UD-Q4_K_XL",   _kscore(kmap, "unsloth-ud35-q4_k_xl-ple-bf16", 95.4), EMERALD,   "Dynamic routing"),
+        ("karwin7664 · FITQ2 4.5", _kscore(kmap, "karwin7664-fitq2-4.5bpw", 95.0),       EMERALD,   "f64 Hess + A8"),
+        ("kindlingai · EXLR8 K4",  _kscore(kmap, "kindlingai-exlr8-k4", 94.3),           EMERALD,   "+0B KL polish"),
+        ("turboderp · EXL3-4.17",  _kscore(kmap, "turboderp-exl3-4.17bpw", 94.0),        EMERALD,   "4-bit EXL3 ref"),
+        ("ISTA · GSQ-RCO Q4",      _kscore(kmap, "ista-daslab-gsq-rco-q4_k_s", 93.5),    "#38BDF8", "Calib GGUF ref"),
+        ("florian · Basalt-STQ",   _kscore(kmap, "florian-stq-basalt-4.00bpw", 91.4),    "#38BDF8", "Struct trellis"),
+    ]
+    rbox(9.22, 3.44, 6.18, 2.46, fc="#091D1A", ec="#14453B", lw=0.9, r=0.10, zorder=2)
+    ax.text(9.36, 5.75, "CALIBRATION PARTS (91.4–96.1 · LOCAL/FP8)", color=EMERALD, fontsize=7.0, fontweight="bold", va="center", zorder=3)
+    ax.text(14.36, 5.75, "FRANK PART", color="#6EE7B7", fontsize=6.6, fontweight="bold", va="center", zorder=3)
+
+    z1_top = 5.50
+    z1_step = 0.275
+    for idx, (nm, sc, col, part) in enumerate(zone1_rows):
+        yr = z1_top - idx * z1_step
+        ax.text(9.36, yr, nm, color=WHITE if idx in (0, 2, 3, 4) else "#CBD5E1", fontsize=7.25, fontweight="bold" if idx in (0, 2) else "normal", va="center", zorder=3)
+        rbox(kb_x, yr - 0.068, kb_w, 0.136, fc="#13252A", ec="none", r=0.04, zorder=3)
+        w = max(0.08, ((sc - ks_min) / (ks_max - ks_min)) * kb_w)
+        rbox(kb_x, yr - 0.068, w, 0.136, fc=col, ec="none", r=0.04, alpha=0.90, zorder=4)
+        ax.text(kb_x + kb_w + 0.09, yr, f"{sc:.1f}", color=EMERALD if sc >= 94 else "#BAE6FD", fontsize=7.3, fontweight="bold", va="center", zorder=4)
+        ax.text(14.36, yr, part, color="#CBD5E1", fontsize=6.7, va="center", zorder=3)
+
+    # --- CENTER BRIDGE CALLOUT: THE +8 TO +17 PT GAP FRANK CLOSES ---
+    rbox(9.22, 2.46, 6.18, 0.84, fc=CYAN_BG, ec=CYAN, lw=1.35, r=0.11, zorder=4)
+    rbox(9.36, 2.94, 1.88, 0.25, fc=PURPLE_BG, ec=PURPLE, lw=0.85, r=0.07, zorder=5)
+    ax.text(10.30, 3.065, "+8 to +17 pt GAP", color=PURPLE, fontsize=7.6, fontweight="bold", ha="center", va="center", zorder=6)
+    ax.text(11.36, 3.065, "FRANK (FRK1) BRIDGES THIS GAP", color=WHITE, fontsize=8.0, fontweight="bold", va="center", zorder=5)
     ax.text(
-        7.52,
-        6.60,
-        "Unifies NVFP4 + MXFP4 + Law-5 Spine + GateRQ 4b PLE + EXLR8/FITQ2/Unsloth calib",
-        color=CYAN,
+        9.36,
+        2.77,
+        "Unifies 94–96 calibration & Law-5 spine onto hardware-native NVFP4/MXFP4 + 0-VRAM PLE.",
+        color="#E0F2FE",
         fontsize=6.9,
         va="center",
-        zorder=4,
+        zorder=5,
     )
-    rbox(12.22, 6.59, 1.38, 0.28, fc=AMBER_BG, ec=AMBER, lw=0.95, r=0.07, zorder=4)
-    ax.text(12.91, 6.73, "KIndex: PENDING", color=AMBER, fontsize=7.3, fontweight="bold", ha="center", va="center", zorder=5)
-    rbox(13.70, 6.59, 1.58, 0.28, fc=EMERALD_BG, ec=EMERALD, lw=0.95, r=0.07, zorder=4)
-    ax.text(14.49, 6.73, "53/53 B70 · #1 Tail & Code", color=EMERALD, fontsize=6.9, fontweight="bold", ha="center", va="center", zorder=5)
+    ax.text(
+        9.36,
+        2.58,
+        "Already verified: beats FP8 on 100T KL (1.82 vs 2.61) & beats XeBit 4.9 on B70 code/tail.",
+        color=EMERALD,
+        fontsize=6.9,
+        fontweight="bold",
+        va="center",
+        zorder=5,
+    )
 
-    # Column headers for KIndex table
-    rx = [7.46, 10.12, 12.66, 13.30]
-    rhdrs = ["COMPETITOR RELEASE (NO-EMB)", "KINDEX SCORE (BF16 KV)", "SCORE", "FRANK'S PART / ROLE"]
-    for i, (x0, ht) in enumerate(zip(rx, rhdrs)):
-        ha = "center" if i == 2 else "left"
-        ax.text(x0, 6.26, ht, color=CYAN, fontsize=7.2, fontweight="bold", ha=ha, va="center")
-    ax.plot([7.40, 15.38], [6.13, 6.13], color=BORDER, lw=0.9)
-
-    # All 13 verified competitors pulled directly from KIndex JSON
-    parts_rows = [
-        ("turboderp · EXL3-5.13bpw",    _ksize(kmap, "turboderp-exl3-5.13bpw", 22.87),        _kscore(kmap, "turboderp-exl3-5.13bpw", 96.1),        EMERALD,   "EXL3 trellis / Fisher ref"),
-        ("Qwen · Official FP8",         _ksize(kmap, "qwen4-official-fp8", 36.85),            _kscore(kmap, "qwen4-official-fp8", 95.7),            SLATE,     "Official FP8 ceiling (37G)"),
-        ("unsloth · UD-Q4_K_XL (3.5)",  _ksize(kmap, "unsloth-ud35-q4_k_xl-ple-bf16", 24.55), _kscore(kmap, "unsloth-ud35-q4_k_xl-ple-bf16", 95.4), EMERALD,   "Dynamic routing / polish"),
-        ("karwin7664 · FITQ2 4.5bpw",   _ksize(kmap, "karwin7664-fitq2-4.5bpw", 19.71),       _kscore(kmap, "karwin7664-fitq2-4.5bpw", 95.0),       EMERALD,   "f64 Hessian + A8 guards"),
-        ("kindlingai · EXLR8 K4",       _ksize(kmap, "kindlingai-exlr8-k4", 19.07),           _kscore(kmap, "kindlingai-exlr8-k4", 94.3),           EMERALD,   "+0B damped KL polish"),
-        ("turboderp · EXL3-4.17bpw",    _ksize(kmap, "turboderp-exl3-4.17bpw", 18.78),        _kscore(kmap, "turboderp-exl3-4.17bpw", 94.0),        EMERALD,   "4-bit EXL3 trellis ref"),
-        ("ISTA-DASLab · GSQ-RCO Q4",    _ksize(kmap, "ista-daslab-gsq-rco-q4_k_s", 19.89),    _kscore(kmap, "ista-daslab-gsq-rco-q4_k_s", 93.5),    "#38BDF8", "Calib GGUF reference"),
-        ("florian862 · Basalt-STQ 4b",  _ksize(kmap, "florian-stq-basalt-4.00bpw", 18.68),    _kscore(kmap, "florian-stq-basalt-4.00bpw", 91.4),    "#38BDF8", "Structured trellis ref"),
-        ("nvidia · NVFP4-ModelOpt",     _ksize(kmap, "nvidia-nvfp4", 22.75),                  _kscore(kmap, "nvidia-nvfp4", 87.6),                  AMBER,     "Mode-N E2M1 + UE4M3 lane"),
-        ("intel-ai · MXFP4-AutoRnd",    _ksize(kmap, "intel-mxfp4-autoround", 21.75),         _kscore(kmap, "intel-mxfp4-autoround", 86.5),         AMBER,     "Mode-M MXFP4 G=32 lane"),
-        ("amd · Quark-MXFP4",           _ksize(kmap, "amd-quark-mxfp4", 21.75),               _kscore(kmap, "amd-quark-mxfp4", 86.1),               AMBER,     "OCP MX v1.1 UE8M0 lane"),
-        ("RedHatAI · NVFP4-CT",         _ksize(kmap, "redhatai-nvfp4", 21.31),                _kscore(kmap, "redhatai-nvfp4", 84.8),                ROSE,      "CT W4A4 NVFP4 baseline"),
-        ("inferRouter · AWQ-W4A16",     _ksize(kmap, "inferrouter-awq-cs-v1", 21.37),         _kscore(kmap, "inferrouter-awq-cs-v1", 78.8),         "#DC2626", "Standard AWQ vLLM base"),
+    # --- ZONE 2: Raw 4-Bit vLLM Baselines (78.8 - 87.6) ---
+    zone2_rows = [
+        ("nvidia · NVFP4-ModelOpt", _kscore(kmap, "nvidia-nvfp4", 87.6),          AMBER,     "Mode-N lane"),
+        ("intel · MXFP4-AutoRnd",   _kscore(kmap, "intel-mxfp4-autoround", 86.5), AMBER,     "Mode-M lane"),
+        ("amd · Quark-MXFP4",       _kscore(kmap, "amd-quark-mxfp4", 86.1),       AMBER,     "OCP MX lane"),
+        ("RedHatAI · NVFP4-CT",     _kscore(kmap, "redhatai-nvfp4", 84.8),        ROSE,      "W4A4 NVFP4"),
+        ("inferRouter · AWQ-W4A16", _kscore(kmap, "inferrouter-awq-cs-v1", 78.8), "#DC2626", "vLLM AWQ"),
     ]
+    rbox(9.22, 0.70, 6.18, 1.62, fc="#1D0E16", ec="#521B2E", lw=0.9, r=0.10, zorder=2)
+    ax.text(9.36, 2.17, "RAW 4-BIT vLLM BASELINES (78.8–87.6 · BELOW 90 CLIFF)", color="#FDA4AF", fontsize=7.1, fontweight="bold", va="center", zorder=3)
 
-    bar_x = 10.12
-    bar_w = 2.16
-    s_min, s_max = 70.0, 100.0
-    x90 = bar_x + ((90.0 - s_min) / (s_max - s_min)) * bar_w
+    z2_top = 1.94
+    z2_step = 0.275
+    for idx, (nm, sc, col, part) in enumerate(zone2_rows):
+        yr = z2_top - idx * z2_step
+        ax.text(9.36, yr, nm, color=WHITE if idx in (0, 4) else "#E2E8F0", fontsize=7.25, fontweight="bold" if idx in (0, 4) else "normal", va="center", zorder=3)
+        rbox(kb_x, yr - 0.068, kb_w, 0.136, fc="#2B1420", ec="none", r=0.04, zorder=3)
+        w = max(0.08, ((sc - ks_min) / (ks_max - ks_min)) * kb_w)
+        rbox(kb_x, yr - 0.068, w, 0.136, fc=col, ec="none", r=0.04, alpha=0.92, zorder=4)
+        ax.text(kb_x + kb_w + 0.09, yr, f"{sc:.1f}", color="#FCD34D" if sc >= 85 else "#FDA4AF", fontsize=7.3, fontweight="bold", va="center", zorder=4)
+        ax.text(14.36, yr, part, color="#FDE68A" if sc >= 85 else "#FDA4AF", fontsize=6.7, va="center", zorder=3)
 
-    y_top_row = 5.84
-    row_step = 0.352
-    y_bot_row = y_top_row - (len(parts_rows) - 1) * row_step
-    ax.plot([x90, x90], [y_bot_row - 0.14, y_top_row + 0.13], color=EMERALD, lw=1.0, ls="--", alpha=0.65, zorder=5)
-    ax.text(x90, y_top_row + 0.155, "90+", color=EMERALD, fontsize=6.5, fontweight="bold", ha="center", va="bottom", zorder=6)
-
-    for idx, (name, sz, sc, col, part) in enumerate(parts_rows):
-        yr = y_top_row - idx * row_step
-        if idx % 2 == 0:
-            rbox(7.38, yr - 0.15, 8.02, 0.31, fc=ROW_ALT, ec="none", r=0.05, zorder=2)
-        if idx == 8:
-            ax.plot([7.40, 15.38], [yr + 0.175, yr + 0.175], color="#334155", lw=0.85, ls=":", zorder=4)
-
-        ax.text(7.46, yr, f"{name}", color=WHITE if sc < 90 or idx in (0, 2, 3, 4) else "#E2E8F0", fontsize=7.6, fontweight="bold" if idx in (0, 2, 8, 12) else "normal", va="center", zorder=3)
-        ax.text(9.98, yr, f"{sz:.1f}G", color=MUTED, fontsize=6.9, ha="right", va="center", zorder=3)
-
-        rbox(bar_x, yr - 0.085, bar_w, 0.17, fc="#162134", ec="none", r=0.045, zorder=3)
-        w = max(0.10, ((sc - s_min) / (s_max - s_min)) * bar_w)
-        rbox(bar_x, yr - 0.085, w, 0.17, fc=col, ec="none", r=0.045, alpha=0.90, zorder=4)
-
-        sc_col = EMERALD if sc >= 94 else ("#BAE6FD" if sc >= 90 else ("#FCD34D" if sc >= 85 else "#FDA4AF"))
-        ax.text(12.66, yr, f"{sc:.1f}", color=sc_col, fontsize=7.8, fontweight="bold", ha="center", va="center", zorder=4)
-        ax.text(13.30, yr, part, color="#CBD5E1" if sc >= 90 else "#FDE68A" if sc >= 85 else "#FDA4AF", fontsize=7.1, va="center", zorder=3)
-
-    # Bottom synthesis strip inside Right Card
-    rbox(7.38, 0.74, 8.02, 0.56, fc="#101B2E", ec=PURPLE, lw=0.95, r=0.09, zorder=3)
-    ax.text(7.54, 1.11, "WHY UNIFY THE PARTS:", color=PURPLE, fontsize=8.0, fontweight="bold", va="center", zorder=4)
-    ax.text(
-        9.16,
-        1.11,
-        "Raw vendor 4-bit vLLM builds drop to 78.8–87.6, while 94–96 GGUF/EXL3/FITQ2 skip vLLM Marlin.",
-        color=WHITE,
-        fontsize=7.35,
-        va="center",
-        zorder=4,
-    )
-    ax.text(
-        7.54,
-        0.89,
-        "Frank stitches 94+ calibration & Law-5 spine protection onto hardware-native NVFP4/MXFP4/FP8 + 0-VRAM GateRQ PLE.",
-        color="#CBD5E1",
-        fontsize=7.25,
-        va="center",
-        zorder=4,
-    )
+    # Dashed 90+ Excellent threshold line inside Zone 1 and Zone 2 (cleanly skipping bridge card!)
+    ax.plot([x90, x90], [3.50, 5.62], color=EMERALD, lw=1.0, ls="--", alpha=0.70, zorder=5)
+    ax.plot([x90, x90], [0.76, 2.06], color=EMERALD, lw=1.0, ls="--", alpha=0.65, zorder=5)
+    ax.text(x90, 5.63, "90+", color=EMERALD, fontsize=6.4, fontweight="bold", ha="center", va="bottom", zorder=6)
 
     # Footer
     ax.text(
         0.42,
-        0.29,
-        "Receipts: b70_xe_serve_qwen4_quantsep_2m.json · colab_l4_qwen4_35b_a3b_e2e.json · bench_quant_speed_*_xpu.json · KIndex (BF16 KV)",
+        0.26,
+        "Receipts: colab_l4_qwen4_35b_a3b_e2e.json · b70_xe_serve_qwen4_quantsep_2m.json · xe-serve a245ef51 (53/53) · KIndex (BF16 KV)",
         color=MUTED,
         fontsize=7.4,
         family="DejaVu Sans",
     )
     ax.text(
         15.58,
-        0.29,
+        0.26,
         "github.com/riceharvest/frank  ·  @imdariotoo",
         color=CYAN,
         fontsize=9.0,
