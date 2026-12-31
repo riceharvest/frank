@@ -1798,6 +1798,46 @@ def quantize_hf_model(
 
     elevated_down_proj_weights = set()
     use_marlin_fp8_elevation = (fisher_fp8_frac is not None and float(fisher_fp8_frac) > 0.0)
+    # Measured per-layer 3D MoE NVFP4 quantization-error ranking for FP8 promotion!
+    # Always protects L0 (+ last layer if k>=2), then promotes the highest-error interior MoE layers
+    # (capturing attention-adjacent error spikes in hybrid GDN+attention MoEs like Qwen4!).
+    promoted_moe_fp8_layers: set[int] = set()
+    if q_mode == FrankMode.FP8_BLK128:
+        promoted_moe_fp8_layers = set(range(arch.num_layers))
+    else:
+        moe_3d_scores: Dict[int, float] = {}
+        for pname_m, wm in work_params.items():
+            if wm.ndim == 3 and ".experts." in pname_m and (wm.shape[2] % 32 == 0):
+                li_m = _extract_layer_index(pname_m)
+                if li_m is None:
+                    continue
+                # Fast deterministic subsample across experts (up to 32 experts) for O(1) ms error score
+                step_e = max(1, int(wm.shape[0]) // 32)
+                sub_w = wm[::step_e].reshape(-1, int(wm.shape[2])).to(torch.float32)
+                err_m = float((sub_w - quantize_nvfp4_rtn(sub_w).dequantize(dtype=torch.float32)).pow(2).mean().item())
+                moe_3d_scores[li_m] = moe_3d_scores.get(li_m, 0.0) + err_m
+        if moe_3d_scores:
+            target_k = (
+                int(round(max(0.0, min(1.0, float(fisher_fp8_frac))) * len(moe_3d_scores)))
+                if use_marlin_fp8_elevation
+                else (1 if protect_spine else 0)
+            )
+            if protect_spine and 0 in moe_3d_scores:
+                target_k = max(1, target_k)
+                promoted_moe_fp8_layers.add(0)
+            if target_k >= 2 and (arch.num_layers - 1) in moe_3d_scores:
+                promoted_moe_fp8_layers.add(arch.num_layers - 1)
+            rem_slots = max(0, target_k - len(promoted_moe_fp8_layers))
+            if rem_slots > 0:
+                ranked_moe = sorted(
+                    ((sc, li) for li, sc in moe_3d_scores.items() if li not in promoted_moe_fp8_layers),
+                    reverse=True,
+                )
+                for _, li in ranked_moe[:rem_slots]:
+                    promoted_moe_fp8_layers.add(li)
+        elif protect_spine:
+            promoted_moe_fp8_layers.add(0)
+
     if elevate_down_proj_fisher or use_marlin_fp8_elevation:
         mid_down_candidates: List[Tuple[float, str]] = []
         for q_mod in arch.quantizable_linears:
@@ -2352,25 +2392,9 @@ def quantize_hf_model(
 
         # 7b. 3D packed MoE expert tensors `[E, N, K]` (e.g. Qwen4-35B-A3B `*.mlp.experts.{gate_up_proj,down_proj}`)
         if w.ndim == 3 and ".experts." in pname and (w.shape[2] % 32 == 0):
-            from .vram_ladder import select_u_shape_fp8_layers
-
             e_cnt, n_out, k_in = int(w.shape[0]), int(w.shape[1]), int(w.shape[2])
             lidx_cur = _extract_layer_index(pname)
-            _vr_active = locals().get("vram_recipe_dict") or locals().get("_resolved_vram_recipe")
-            promoted_moe_set = set(
-                int(x)
-                for x in (
-                    (_vr_active or {}).get("promoted_fp8_layers")
-                    or (
-                        select_u_shape_fp8_layers(
-                            arch.num_layers, float(fisher_fp8_frac), always_include_l0=protect_spine
-                        )
-                        if (fisher_fp8_frac is not None and float(fisher_fp8_frac) > 0.0)
-                        else ([0] if protect_spine else [])
-                    )
-                )
-            )
-            is_fp8_moe = (lidx_cur in promoted_moe_set) or (q_mode == FrankMode.FP8_BLK128)
+            is_fp8_moe = (lidx_cur in promoted_moe_fp8_layers) or (q_mode == FrankMode.FP8_BLK128)
             if is_fp8_moe:
                 w2d = w.reshape(e_cnt * n_out, k_in).to(device=dev, dtype=torch.float32)
                 rec_3d = make_fp8_row_frk1_record(
@@ -3613,6 +3637,45 @@ def quantize_hf_model_streaming(
             edge_mlp_layer_indices.add(arch.num_layers - 1)
 
     use_marlin_fp8_elevation = (fisher_fp8_frac is not None and float(fisher_fp8_frac) > 0.0)
+    # Streaming O(1-layer) measured per-layer 3D MoE NVFP4 quantization-error ranking!
+    promoted_moe_fp8_layers: set[int] = set()
+    if q_mode == FrankMode.FP8_BLK128:
+        promoted_moe_fp8_layers = set(range(arch.num_layers))
+    elif use_marlin_fp8_elevation:
+        moe_3d_keys = [k for k in all_param_keys if ".experts." in k and ("gate_up_proj" in k or "down_proj" in k)]
+        moe_3d_scores: Dict[int, float] = {}
+        for mk in moe_3d_keys:
+            li_m = _extract_layer_index(mk)
+            if li_m is None:
+                continue
+            loaded_m = reader.load_tensors([mk], target_dtype=dtype)
+            _record_loaded_batch(loaded_m)
+            wm = loaded_m[mk]
+            if wm.ndim == 3 and (wm.shape[2] % 32 == 0):
+                step_e = max(1, int(wm.shape[0]) // 16)
+                sub_w = wm[::step_e].reshape(-1, int(wm.shape[2])).to(torch.float32)
+                err_m = float((sub_w - quantize_nvfp4_rtn(sub_w).dequantize(dtype=torch.float32)).pow(2).mean().item())
+                moe_3d_scores[li_m] = moe_3d_scores.get(li_m, 0.0) + err_m
+                del sub_w
+            del loaded_m, wm
+        if moe_3d_scores:
+            target_k = int(round(max(0.0, min(1.0, float(fisher_fp8_frac))) * len(moe_3d_scores)))
+            if protect_spine and 0 in moe_3d_scores:
+                target_k = max(1, target_k)
+                promoted_moe_fp8_layers.add(0)
+            if target_k >= 2 and (arch.num_layers - 1) in moe_3d_scores:
+                promoted_moe_fp8_layers.add(arch.num_layers - 1)
+            rem_slots = max(0, target_k - len(promoted_moe_fp8_layers))
+            if rem_slots > 0:
+                ranked_moe = sorted(
+                    ((sc, li) for li, sc in moe_3d_scores.items() if li not in promoted_moe_fp8_layers),
+                    reverse=True,
+                )
+                for _, li in ranked_moe[:rem_slots]:
+                    promoted_moe_fp8_layers.add(li)
+    elif protect_spine:
+        promoted_moe_fp8_layers.add(0)
+
     elevated_down_proj_weights = set()
     if elevate_down_proj_fisher or use_marlin_fp8_elevation:
         mid_down_candidates: List[Tuple[float, str]] = []
@@ -4294,25 +4357,9 @@ def quantize_hf_model_streaming(
 
         # 7b. 3D packed MoE expert tensors `[E, N, K]` (e.g. Qwen4-35B-A3B `*.mlp.experts.{gate_up_proj,down_proj}`)
         if w.ndim == 3 and ".experts." in pname and (w.shape[2] % 32 == 0):
-            from .vram_ladder import select_u_shape_fp8_layers
-
             e_cnt, n_out, k_in = int(w.shape[0]), int(w.shape[1]), int(w.shape[2])
             lidx_cur = _extract_layer_index(pname)
-            _vr_active = locals().get("vram_recipe_dict") or locals().get("_resolved_vram_recipe")
-            promoted_moe_set = set(
-                int(x)
-                for x in (
-                    (_vr_active or {}).get("promoted_fp8_layers")
-                    or (
-                        select_u_shape_fp8_layers(
-                            arch.num_layers, float(fisher_fp8_frac), always_include_l0=protect_spine
-                        )
-                        if (fisher_fp8_frac is not None and float(fisher_fp8_frac) > 0.0)
-                        else ([0] if protect_spine else [])
-                    )
-                )
-            )
-            is_fp8_moe = (lidx_cur in promoted_moe_set) or (q_mode == FrankMode.FP8_BLK128)
+            is_fp8_moe = (lidx_cur in promoted_moe_fp8_layers) or (q_mode == FrankMode.FP8_BLK128)
             if is_fp8_moe:
                 w2d = w.reshape(e_cnt * n_out, k_in).to(device=dev, dtype=torch.float32)
                 rec_3d = make_fp8_row_frk1_record(

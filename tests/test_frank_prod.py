@@ -2246,15 +2246,13 @@ class TestMarlinPTXAndLinearSVDCompensator:
         assert q4_ladder["16GB"].offload_vision is True
         assert q4_ladder["24GB"].achieved_ctx == 262144  # full 256k context on 24GB via PLE offload + ManifoldKV!
         assert q4_ladder["48GB"].quality_score >= q4_ladder["32GB"].quality_score >= q4_ladder["24GB"].quality_score
-        # Offloading vision on 24GB directly frees VRAM (keeping embed on GPU or upgrading FP8/KV)!
+        # Offloading vision on 24GB directly frees VRAM -> strictly higher FP8 MoE promotion than keeping vision on GPU!
         q4_24_novis = build_vram_ladder("qwen4-35b-a3b", vram_tiers_gb=(24,), offload_vision=True)[0]
-        assert q4_24_novis.offload_vision is True
-        assert (
-            q4_24_novis.fisher_fp8_frac > q4_ladder["24GB"].fisher_fp8_frac
-            or q4_24_novis.kv_cache_gib > q4_ladder["24GB"].kv_cache_gib
-            or (q4_ladder["24GB"].offload_embed_tokens and not q4_24_novis.offload_embed_tokens)
-            or q4_24_novis.free_margin_gib > q4_ladder["24GB"].free_margin_gib
-        )
+        q4_24_vis = build_vram_ladder("qwen4-35b-a3b", vram_tiers_gb=(24,), offload_vision=False)[0]
+        assert q4_24_novis.offload_vision is True and q4_24_vis.offload_vision is False
+        assert q4_24_novis.fisher_fp8_frac > q4_24_vis.fisher_fp8_frac
+        assert q4_ladder["24GB"].fisher_fp8_frac >= 0.10 and len(q4_ladder["24GB"].promoted_fp8_layers) >= 5
+        assert q4_ladder["32GB"].fisher_fp8_frac >= 0.60 and len(q4_ladder["32GB"].promoted_fp8_layers) >= 24
 
         # CLI `frank ladder` smoke check
         assert frank_cli_main(["ladder", "qwen4-35b-a3b", "--vram-tiers", "48,32,24,16"]) == 0

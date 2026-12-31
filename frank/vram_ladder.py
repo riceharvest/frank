@@ -698,24 +698,22 @@ def plan_vram_tier(
                             if total_gpu > vram_bytes:
                                 continue
 
-                            # Composite serving-quality score:
-                            #   - Full target context strongly prioritized
-                            #   - Strict regime monotonicity: fp8-full > fp8-row-marlin > near-lossless-marlin+svd+fp8 > balanced > mode-c
-                            #   - While weights are mixed NVFP4+FP8, prefer spending leftover GB promoting sensitive layers to FP8-row
-                            #     rather than upgrading FP8/4b4b KV -> BF16 KV (BF16 KV gives <0.1 mnat vs ~5-15 mnat from FP8 MoE layers!).
-                            #   - Keep KV >= manifold_4b3b strongly favored over 3b3b/2b2b on long context.
+                            # Concave marginal-KL utility for Frank weight upgrades:
+                            #   - The worst 10-30% of layers drive the majority of KL; promoting them to Marlin FP8-row
+                            #     beats tiny KV differences (FP8 vs manifold_4b4b KV < 0.4 mnat) and GPU-resident vision!
+                            #   - Strictly monotonic KV preference: BF16 > FP8 > 4b4b > 4b3b >> 3b3b > 2b2b.
                             ctx_cov = achieved_ctx / float(max(1, req_ctx))
                             ctx_bonus = 10.0 if achieved_ctx >= req_ctx else (5.0 * ctx_cov if achieved_ctx >= min_goal_ctx else 1.5 * ctx_cov)
-                            svd_bonus = 0.014 * (min(comp_rank, 64) / 64.0) ** 0.7 if comp_rank > 0 else 0.0
-                            fp8_bonus = 0.024 * fisher_frac
-                            # Strictly monotonic KV utility:
-                            #   bf16 >= fp8 > manifold_4b4b > manifold_4b3b >> manifold_3b3b > 2b2b
-                            # While weights are still mixed NVFP4+FP8, spending leftover GB on FP8 weight
-                            # promotion beats upgrading FP8/4b4b KV -> BF16 KV, while NEVER dropping below 4b3b
-                            # unless 4b3b cannot fit!
-                            kv_eff = kv_q if reg.interior_codec == "fp8" else min(kv_q, 0.962 if kv_name == "bf16" else kv_q)
+                            svd_bonus = 0.015 * (min(comp_rank, 64) / 64.0) ** 0.7 if comp_rank > 0 else 0.0
+                            fp8_bonus = 0.036 * (fisher_frac ** 0.72) if fisher_frac > 0 else 0.0
+                            if reg.interior_codec == "fp8":
+                                kv_eff = kv_q
+                                kv_w = 0.55
+                            else:
+                                kv_eff = {"bf16": 0.964, "fp8": 0.960, "manifold_4b4b": 0.948, "manifold_4b3b": 0.935}.get(kv_name, kv_q)
+                                kv_w = 0.25
                             kv_penalty = 0.0 if kv_q >= 0.90 else (0.35 if kv_q >= 0.85 else 0.55)
-                            kv_score = 0.55 * kv_eff - kv_penalty
+                            kv_score = kv_w * kv_eff - kv_penalty
                             offload_tiebreak = (
                                 (-0.002 if o_ple else 0.0)
                                 + (-0.004 if o_vis else 0.0)
