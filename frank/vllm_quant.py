@@ -1430,6 +1430,12 @@ def _attach_compensators_to_layer(
 class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
     """vLLM `BaseModelLoader` for `--load-format frank` loading pre-quantized `model.frk1` with ZERO double-quant."""
 
+    def __init__(self, load_config: Any = None) -> None:
+        if _VLLM_BASE_MODEL_LOADER is not object:
+            super().__init__(load_config)
+        else:
+            self.load_config = load_config
+
     def download_model(self, model_config: Any) -> None:
         return None
 
@@ -1581,6 +1587,50 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                 elif base.startswith("model."):
                     cands.append("model.language_model." + base[len("model.") :])
                 return cands
+
+            host_mmap_ple = os.environ.get("FRANK_HOST_MMAP_PLE", "1").strip().lower() not in (
+                "0",
+                "false",
+                "no",
+                "off",
+            )
+            ple_mounted = 0
+            if host_mmap_ple:
+                from .hf_loader import FrankHostMmapEmbedding
+
+                for mod_name, mod in list(model.named_modules()):
+                    if not isinstance(mod, nn.Embedding):
+                        continue
+                    for cname in _candidate_prefixes(mod_name):
+                        ekey = f"{cname}.weight"
+                        tm = tm_by_name.get(ekey)
+                        if (
+                            tm is not None
+                            and tm.get("extra_meta", {}).get("role") == "engram_ple_4bit_mmap"
+                            and int(tm["mode"]) == int(FrankMode.MODE_N_INT4_G128)
+                        ):
+                            bmap_meta = {str(bd["name"]): bd for bd in tm["blobs"]}
+                            if "w_packed" in bmap_meta and "w_scales" in bmap_meta:
+                                wp_bd = bmap_meta["w_packed"]
+                                ws_bd = bmap_meta["w_scales"]
+                                mmap_emb = FrankHostMmapEmbedding(
+                                    frk1_path=frk1_path,
+                                    w_packed_abs_offset=payload_start + int(wp_bd["rel_offset"]),
+                                    w_packed_nbytes=int(wp_bd["nbytes"]),
+                                    w_scales_abs_offset=payload_start + int(ws_bd["rel_offset"]),
+                                    w_scales_nbytes=int(ws_bd["nbytes"]),
+                                    num_embeddings=int(tm["logical_shape"][0]),
+                                    embedding_dim=int(tm["logical_shape"][1]),
+                                    group_size=int(tm["group_size"]),
+                                    dtype=target_dtype,
+                                )
+                                parent_path, _, leaf_attr = mod_name.rpartition(".")
+                                parent_mod = model.get_submodule(parent_path) if parent_path else model
+                                setattr(parent_mod, leaf_attr, mmap_emb)
+                                attached_keys.add(ekey)
+                                ple_mounted += 1
+                                break
+            model._frank_host_mmap_ple_count = ple_mounted
 
             for mod_name, mod in model.named_modules():
                 qm = getattr(mod, "quant_method", None)

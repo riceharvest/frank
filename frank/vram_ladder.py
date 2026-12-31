@@ -1,0 +1,1013 @@
+"""VRAM-Tier Quantization Ladder Solver for Frank (FRK1) + ManifoldKV + Offloading.
+
+Instead of coarse fixed-bpw ladders (Q4/Q5/Q6) that leave users guessing whether a model
+plus full context actually fits their GPU, this module solves the exact joint VRAM budget:
+
+    W_gpu(regime, comp_rank, fisher_mxfp6_frac)
+      + V_gpu(offload_vision)
+      + E_gpu(offload_engram_ple, offload_embed)
+      + KV_gpu(batch_size, ctx, kv_mode)
+      + GDN_gpu(batch_size)
+      + D_gpu(unispec_drafter)
+      + H_runtime(vram_gb, batch_size)
+      <= VRAM_bytes
+
+Design priorities (highest quality per GPU byte):
+  1. Offload zero/near-zero-latency sparse tables FIRST:
+     - Engram / PLE tables (`ngram_embedding.shard_*`, e.g. 40.96 GB BF16 -> 10.24 GB 4-bit
+       GateRQ host-mmap = 0 B GPU VRAM, O(1) row gather/token).
+     - Vision tower / encoder (`--language-model-only` or CPU vision prefill = 0 B GPU VRAM
+       during decode).
+     - Untied input `embed_tokens` (1-row gather/token) on tight tiers.
+  2. Never starve context: target >= 1x max model context (or >= min_ctx_ratio, default 0.75x)
+     by stepping KV cache cleanly (`bf16 -> fp8 -> manifold_4b4b -> manifold_4b3b -> manifold_3b3b
+     -> manifold_s4d_2b2b`) BEFORE degrading sensitive weight layers.
+  3. Spend every remaining GPU megabyte on the highest KL-per-MB upgrades:
+     - Protected spine (L0, last layer, shared expert, GDN/routers)
+     - Attention FP8 / MXFP6
+     - Interior NVFP4 + X-weighted BF16 SVD compensators (`rank = 16..128`)
+     - Fisher-top `down_proj` / interior MXFP6 elevation (`fisher_mxfp6_frac`)
+     - Higher-precision KV cache / GPU-resident vision if headroom remains
+  4. Cold MoE expert CPU offload is strictly a last resort when even `Mode-C` + compact KV
+     cannot fit the VRAM tier (reported transparently with `cold_moe_cpu_offload_frac`).
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+GIB = 1024 ** 3
+MIB = 1024 ** 2
+
+# Exact effective bytes-per-parameter (including scales & alignment) for Frank weight codecs.
+BYTES_PER_PARAM: Dict[str, float] = {
+    "bf16": 2.0000,
+    "fp8": 1.0080,         # FP8 E4M3 payload (1.0) + FP32 row scales (~0.004) + align
+    "mxfp6": 0.7850,       # 6b payload + 8b UE8M0 / 32 (6.25 bpw = 0.78125) + align
+    "nvfp4": 0.5660,       # 4b E2M1 + 8b E4M3 / 16 (4.50 bpw = 0.5625) + align
+    "mxfp4": 0.5350,       # 4b E2M1 + 8b UE8M0 / 32 (4.25 bpw = 0.53125) + align
+    "int4": 0.5200,        # 4b uint4b8 + FP16 / 128 (4.125 bpw = 0.5156) + align
+    "mode_c_n48": 0.3780,  # 3.00 bpw Mode-C 0x3600 slab
+    "mode_c_n44": 0.3470,  # 2.75 bpw Mode-C 0x3600 slab
+    "engram_4bit": 0.5200, # GateRQ 4-bit row-quantized Engram/PLE (host mmap)
+}
+
+# KV cache presets ordered from highest fidelity to highest compression.
+# Tuple: (name, k_bits, v_bits, scale_and_sink_overhead, quality_rank, needs_manifold_kv)
+KV_MODES: Tuple[Tuple[str, float, float, float, float, bool], ...] = (
+    ("bf16", 16.0, 16.0, 0.00, 1.00, False),
+    ("fp8", 8.0, 8.0, 0.02, 0.96, False),
+    ("manifold_4b4b", 4.0, 4.0, 0.06, 0.93, True),
+    ("manifold_4b3b", 4.0, 3.0, 0.06, 0.90, True),
+    ("manifold_3b3b", 3.0, 3.0, 0.07, 0.85, True),
+    ("manifold_4b2b", 4.0, 2.0, 0.07, 0.78, True),
+    ("manifold_s4d_2b2b", 2.0, 2.0, 0.10, 0.68, True),
+)
+
+DEFAULT_VRAM_TIERS_GB: Tuple[float, ...] = (96.0, 80.0, 64.0, 48.0, 32.0, 24.0, 16.0, 12.0, 8.0)
+
+
+@dataclass(frozen=True)
+class ModelArchitectureProfile:
+    """Exact parameter & KV geometry needed to solve VRAM-tier recipes without loading weights."""
+
+    name: str
+    model_type: str
+    num_layers: int
+    num_full_attn_layers: int
+    num_gdn_layers: int
+    hidden_size: int
+    num_attention_heads: int
+    num_kv_heads: int
+    head_dim: int
+    vocab_size: int
+    max_context: int
+    tie_word_embeddings: bool = False
+    # Exact parameter breakdown (in number of scalar parameters)
+    attn_params: int = 0
+    spine_fp8_params: int = 0      # GDN/linear_attn + shared experts + L0/last edge MLP
+    spine_bf16_params: int = 0     # norms + FP32/BF16 routers + small biases
+    interior_mlp_params: int = 0   # dense interior MLP OR routed MoE experts (L1..L-2)
+    lm_head_params: int = 0
+    embed_tokens_params: int = 0   # 0 if tied with lm_head
+    engram_ple_params: int = 0     # Engram / PLE lookup tables (host-mmap eligible!)
+    vision_params: int = 0         # Vision tower + projector (CPU-offloadable!)
+    is_moe: bool = False
+    num_experts: int = 0
+    # Compensator geometry: average (N + K) across compensable linear layers and layer count
+    compensable_linear_count: int = 0
+    compensable_avg_n_plus_k: int = 0
+    # Optional MLA compressed KV latent dimension (kv_lora_rank + qk_rope_head_dim); 0 = standard GQA
+    mla_latent_dim: int = 0
+    # Recurrent GDN/SSM state elements per layer per sequence
+    gdn_state_elems_per_layer: int = 0
+
+    @property
+    def total_params(self) -> int:
+        return (
+            self.attn_params
+            + self.spine_fp8_params
+            + self.spine_bf16_params
+            + self.interior_mlp_params
+            + self.lm_head_params
+            + self.embed_tokens_params
+            + self.engram_ple_params
+            + self.vision_params
+        )
+
+    @property
+    def lm_core_params(self) -> int:
+        """All non-vision, non-Engram/PLE language model parameters."""
+        return (
+            self.attn_params
+            + self.spine_fp8_params
+            + self.spine_bf16_params
+            + self.interior_mlp_params
+            + self.lm_head_params
+            + self.embed_tokens_params
+        )
+
+
+def profile_from_hf_config(
+    cfg: Mapping[str, Any],
+    *,
+    name: Optional[str] = None,
+) -> ModelArchitectureProfile:
+    """Derive exact parameter & KV geometry from any HuggingFace `config.json` dict."""
+    text_cfg = cfg.get("text_config", cfg)
+    vision_cfg = cfg.get("vision_config")
+
+    model_type = str(text_cfg.get("model_type", cfg.get("model_type", "unknown"))).lower()
+    num_layers = int(text_cfg.get("num_hidden_layers", cfg.get("num_hidden_layers", 32)))
+    hidden_size = int(text_cfg.get("hidden_size", cfg.get("hidden_size", 4096)))
+    num_q_heads = int(text_cfg.get("num_attention_heads", cfg.get("num_attention_heads", 32)))
+    num_kv_heads = int(text_cfg.get("num_key_value_heads", cfg.get("num_key_value_heads", num_q_heads)))
+    head_dim = int(text_cfg.get("head_dim", cfg.get("head_dim", hidden_size // max(1, num_q_heads))))
+    vocab_size = int(text_cfg.get("vocab_size", cfg.get("vocab_size", 151936)))
+    max_ctx = int(
+        text_cfg.get("max_position_embeddings", cfg.get("max_position_embeddings", 131072))
+        or 131072
+    )
+    tie_emb = bool(text_cfg.get("tie_word_embeddings", cfg.get("tie_word_embeddings", False)))
+
+    # Hybrid GDN / linear attention vs full softmax attention layer split
+    layer_types = text_cfg.get("layer_types")
+    if isinstance(layer_types, list) and len(layer_types) == num_layers:
+        num_gdn_layers = sum(
+            1 for lt in layer_types if any(k in str(lt).lower() for k in ("linear", "gdn", "deltanet", "mamba", "ssm"))
+        )
+        num_full_attn_layers = num_layers - num_gdn_layers
+    else:
+        full_interval = int(text_cfg.get("full_attention_interval", 0) or 0)
+        if full_interval > 1:
+            num_full_attn_layers = max(1, num_layers // full_interval)
+            num_gdn_layers = num_layers - num_full_attn_layers
+        else:
+            num_full_attn_layers = num_layers
+            num_gdn_layers = 0
+
+    # Attention projections per full-attention layer (Q, K, V, O + optional attn gate)
+    q_dim = num_q_heads * head_dim
+    kv_dim = num_kv_heads * head_dim
+    has_attn_gate = bool(text_cfg.get("attn_output_gate", False)) or ("qwen3_5" in model_type or "qwen4" in model_type or "muse" in model_type)
+    q_mult = 2 if has_attn_gate else 1
+    attn_per_layer = (q_mult * q_dim + 2 * kv_dim + q_dim) * hidden_size
+    attn_params = num_full_attn_layers * attn_per_layer
+
+    # GDN / linear-attention projections (protected FP8 spine, Law 5)
+    gdn_k_heads = int(text_cfg.get("linear_num_key_heads", num_q_heads) or num_q_heads)
+    gdn_v_heads = int(text_cfg.get("linear_num_value_heads", gdn_k_heads) or gdn_k_heads)
+    gdn_k_dim = int(text_cfg.get("linear_key_head_dim", head_dim) or head_dim)
+    gdn_v_dim = int(text_cfg.get("linear_value_head_dim", head_dim) or head_dim)
+    gdn_qkv_dim = 2 * gdn_k_heads * gdn_k_dim + gdn_v_heads * gdn_v_dim
+    gdn_out_dim = gdn_v_heads * gdn_v_dim
+    gdn_per_layer = (gdn_qkv_dim + gdn_out_dim + gdn_out_dim) * hidden_size + 2 * gdn_v_heads * hidden_size
+    gdn_params = num_gdn_layers * gdn_per_layer
+    gdn_state_elems = gdn_v_heads * gdn_k_dim * gdn_v_dim if num_gdn_layers > 0 else 0
+
+    # Dense MLP vs MoE routed + shared experts
+    num_experts = int(
+        text_cfg.get("num_experts", text_cfg.get("num_local_experts", text_cfg.get("n_routed_experts", 0))) or 0
+    )
+    is_moe = num_experts > 1
+    inter_size = int(text_cfg.get("intermediate_size", hidden_size * 4))
+    moe_inter = int(text_cfg.get("moe_intermediate_size", inter_size) or inter_size)
+    shared_inter = int(text_cfg.get("shared_expert_intermediate_size", 0) or 0)
+
+    if is_moe:
+        per_layer_routed = 3 * num_experts * moe_inter * hidden_size
+        per_layer_shared = 3 * shared_inter * hidden_size
+        # Layer 0 routed gate_up_proj (2/3 of L0 routed) + all shared experts stay protected FP8 spine
+        l0_protected = (2 * num_experts * moe_inter * hidden_size) if num_layers >= 1 else 0
+        l0_down = (num_experts * moe_inter * hidden_size) if num_layers >= 1 else 0
+        interior_mlp_params = max(0, (num_layers - 1) * per_layer_routed) + l0_down
+        spine_fp8_params = gdn_params + num_layers * per_layer_shared + l0_protected
+        router_params = num_layers * num_experts * hidden_size
+        # Compensable dense/shared/attn linears (for BF16 SVD compensator sizing)
+        comp_count = num_full_attn_layers * 4 + (num_layers * 3 if shared_inter > 0 else 0)
+        comp_avg_nk = int(hidden_size + max(q_dim, shared_inter or hidden_size))
+    else:
+        per_layer_mlp = 3 * inter_size * hidden_size
+        edge_layers = min(2, num_layers)
+        interior_layers = max(0, num_layers - edge_layers)
+        spine_fp8_params = gdn_params + edge_layers * per_layer_mlp
+        interior_mlp_params = interior_layers * per_layer_mlp
+        router_params = 0
+        comp_count = interior_layers * 3 + num_full_attn_layers * 2
+        comp_avg_nk = hidden_size + inter_size
+
+    # Norms + routers + biases
+    spine_bf16_params = router_params + num_layers * 4 * hidden_size + 2 * hidden_size
+
+    # Vocab / lm_head
+    lm_head_params = vocab_size * hidden_size
+    embed_tokens_params = 0 if tie_emb else vocab_size * hidden_size
+
+    # Engram / PLE lookup tables (e.g. Qwen4 ngram_embedding.shard_0..127 or engram_vocab_size)
+    engram_ple_params = 0
+    ngram_vocab = int(
+        text_cfg.get("ngram_vocab_size", text_cfg.get("engram_vocab_size", text_cfg.get("ple_vocab_size", 0))) or 0
+    )
+    ngram_dim = int(
+        text_cfg.get("ngram_embedding_dim", text_cfg.get("engram_dim", text_cfg.get("ple_dim", hidden_size))) or hidden_size
+    )
+    ngram_shards = int(text_cfg.get("num_ngram_shards", text_cfg.get("ngram_num_shards", 1)) or 1)
+    if ngram_vocab > 0:
+        engram_ple_params = ngram_vocab * ngram_dim * max(1, ngram_shards)
+    elif "qwen4" in model_type and int(text_cfg.get("ngram_table_size", 0) or 0) > 0:
+        engram_ple_params = int(text_cfg["ngram_table_size"]) * ngram_dim
+
+    # Vision tower / encoder parameter estimate
+    vision_params = 0
+    if isinstance(vision_cfg, Mapping) and vision_cfg:
+        v_h = int(vision_cfg.get("hidden_size", 1152) or 1152)
+        v_i = int(vision_cfg.get("intermediate_size", v_h * 4) or (v_h * 4))
+        v_l = int(vision_cfg.get("depth", vision_cfg.get("num_hidden_layers", 27)) or 27)
+        vision_params = v_l * (4 * v_h * v_h + 3 * v_h * v_i) + 2 * v_h * hidden_size
+
+    # MLA compressed KV latent dimension (DeepSeek-V2/V3/R1)
+    kv_lora_rank = int(text_cfg.get("kv_lora_rank", 0) or 0)
+    qk_rope_dim = int(text_cfg.get("qk_rope_head_dim", 0) or 0)
+    mla_latent_dim = (kv_lora_rank + qk_rope_dim) if kv_lora_rank > 0 else 0
+
+    return ModelArchitectureProfile(
+        name=name or str(cfg.get("_name_or_path", model_type)),
+        model_type=model_type,
+        num_layers=num_layers,
+        num_full_attn_layers=max(1, num_full_attn_layers),
+        num_gdn_layers=num_gdn_layers,
+        hidden_size=hidden_size,
+        num_attention_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        vocab_size=vocab_size,
+        max_context=max_ctx,
+        tie_word_embeddings=tie_emb,
+        attn_params=attn_params,
+        spine_fp8_params=spine_fp8_params,
+        spine_bf16_params=spine_bf16_params,
+        interior_mlp_params=interior_mlp_params,
+        lm_head_params=lm_head_params,
+        embed_tokens_params=embed_tokens_params,
+        engram_ple_params=engram_ple_params,
+        vision_params=vision_params,
+        is_moe=is_moe,
+        num_experts=num_experts,
+        compensable_linear_count=comp_count,
+        compensable_avg_n_plus_k=comp_avg_nk,
+        mla_latent_dim=mla_latent_dim,
+        gdn_state_elems_per_layer=gdn_state_elems,
+    )
+
+
+def load_model_profile(model_or_config: str | Path | Mapping[str, Any]) -> ModelArchitectureProfile:
+    """Load a `ModelArchitectureProfile` from a config dict, local dir/config.json, built-in key, or HF repo ID."""
+    if isinstance(model_or_config, ModelArchitectureProfile):
+        return model_or_config
+    if isinstance(model_or_config, Mapping):
+        return profile_from_hf_config(model_or_config)
+    s = str(model_or_config).strip()
+    if s.lower() in BUILTIN_MODEL_PROFILES:
+        return BUILTIN_MODEL_PROFILES[s.lower()]
+    p = Path(s)
+    if p.is_dir() and (p / "config.json").is_file():
+        cfg = json.loads((p / "config.json").read_text(encoding="utf-8"))
+        return profile_from_hf_config(cfg, name=p.name)
+    if p.is_file() and p.suffix == ".json":
+        cfg = json.loads(p.read_text(encoding="utf-8"))
+        return profile_from_hf_config(cfg, name=p.parent.name or p.stem)
+    # Fallback: fetch config.json from HuggingFace Hub (tiny <20 KB JSON, no weights!)
+    from huggingface_hub import hf_hub_download
+
+    cfg_path = hf_hub_download(repo_id=s, filename="config.json")
+    cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+    return profile_from_hf_config(cfg, name=s)
+
+
+# Built-in exact profiles verified against real checkpoints (for instant offline planning / demos).
+BUILTIN_MODEL_PROFILES: Dict[str, ModelArchitectureProfile] = {
+    "qwen4-35b-a3b": ModelArchitectureProfile(
+        name="Qwen/Qwen4-35B-A3B",
+        model_type="qwen4_moe",
+        num_layers=40,
+        num_full_attn_layers=10,
+        num_gdn_layers=30,
+        hidden_size=2048,
+        num_attention_heads=16,
+        num_kv_heads=2,
+        head_dim=256,
+        vocab_size=248320,
+        max_context=262144,
+        tie_word_embeddings=False,
+        attn_params=10 * (4096 * 2 + 2 * 512 + 4096) * 2048,
+        spine_fp8_params=30 * (12288 * 2048) + 40 * (3 * 512 * 2048) + (2 * 256 * 512 * 2048),
+        spine_bf16_params=40 * 256 * 2048 + 40 * 4 * 2048,
+        interior_mlp_params=39 * (3 * 256 * 512 * 2048) + (256 * 512 * 2048),
+        lm_head_params=248320 * 2048,
+        embed_tokens_params=248320 * 2048,
+        engram_ple_params=20_480_000_000,  # 128 shards * 40.96 GB BF16 -> 10.24 GB 4-bit GateRQ host-mmap
+        vision_params=450_000_000,
+        is_moe=True,
+        num_experts=256,
+        compensable_linear_count=160,
+        compensable_avg_n_plus_k=4096,
+        gdn_state_elems_per_layer=32 * 128 * 128,
+    ),
+    "muse-glimmer-30b": ModelArchitectureProfile(
+        name="Muse-Glimmer-1.5-30B",
+        model_type="muse_glimmer",
+        num_layers=60,
+        num_full_attn_layers=12,
+        num_gdn_layers=48,
+        hidden_size=5120,
+        num_attention_heads=32,
+        num_kv_heads=8,
+        head_dim=128,
+        vocab_size=262144,
+        max_context=262144,
+        tie_word_embeddings=True,
+        attn_params=12 * (4096 * 2 + 2 * 1024 + 4096) * 5120,
+        spine_fp8_params=48 * (10240 * 5120) + 2 * (3 * 22528 * 5120),
+        spine_bf16_params=60 * 4 * 5120,
+        interior_mlp_params=58 * (3 * 22528 * 5120),  # Matches verified 25.2B no_emb (16.23 GB @ 5.16 bpw)
+        lm_head_params=262144 * 5120,
+        embed_tokens_params=0,
+        engram_ple_params=0,
+        vision_params=1_100_000_000,
+        is_moe=False,
+        num_experts=0,
+        compensable_linear_count=200,
+        compensable_avg_n_plus_k=27648,
+        gdn_state_elems_per_layer=32 * 128 * 128,
+    ),
+    "qwen3.5-27b": ModelArchitectureProfile(
+        name="Qwen/Qwen3.5-27B",
+        model_type="qwen3_5",
+        num_layers=64,
+        num_full_attn_layers=16,
+        num_gdn_layers=48,
+        hidden_size=5120,
+        num_attention_heads=24,
+        num_kv_heads=4,
+        head_dim=256,
+        vocab_size=248320,
+        max_context=262144,
+        tie_word_embeddings=False,
+        attn_params=16 * (6144 * 2 + 2 * 1024 + 6144) * 5120,
+        spine_fp8_params=48 * (12288 * 5120) + 2 * (3 * 17408 * 5120),
+        spine_bf16_params=64 * 4 * 5120,
+        interior_mlp_params=62 * (3 * 17408 * 5120),
+        lm_head_params=248320 * 5120,
+        embed_tokens_params=248320 * 5120,
+        engram_ple_params=0,
+        vision_params=450_000_000,
+        is_moe=False,
+        num_experts=0,
+        compensable_linear_count=218,
+        compensable_avg_n_plus_k=22528,
+        gdn_state_elems_per_layer=48 * 128 * 128,
+    ),
+}
+
+
+def compute_kv_cache_bytes(
+    profile: ModelArchitectureProfile,
+    context_len: int,
+    kv_mode: str,
+    batch_size: int = 1,
+) -> int:
+    """Exact KV cache byte footprint across full-attention layers for a given `(ctx, kv_mode, B)`."""
+    kv_spec = next((x for x in KV_MODES if x[0] == kv_mode), None)
+    if kv_spec is None:
+        raise ValueError(f"Unknown kv_mode {kv_mode!r}; expected one of {[x[0] for x in KV_MODES]}")
+    _, k_bits, v_bits, overhead, _, _ = kv_spec
+    if profile.mla_latent_dim > 0:
+        # MLA caches one compressed latent vector per token per layer (avg bitwidth of K/V)
+        avg_bits = 0.5 * (k_bits + v_bits)
+        bytes_per_tok_layer = profile.mla_latent_dim * (avg_bits / 8.0) * (1.0 + overhead)
+    else:
+        bytes_per_tok_layer = (
+            profile.num_kv_heads * profile.head_dim * ((k_bits + v_bits) / 8.0) * (1.0 + overhead)
+        )
+    return int(round(batch_size * max(1, int(context_len)) * profile.num_full_attn_layers * bytes_per_tok_layer))
+
+
+def compute_gdn_state_bytes(profile: ModelArchitectureProfile, batch_size: int = 1) -> int:
+    """Exact Law-5 BF16 recurrent state bytes for GDN/SSM layers (independent of context length)."""
+    if profile.num_gdn_layers <= 0 or profile.gdn_state_elems_per_layer <= 0:
+        return 0
+    return int(batch_size * profile.num_gdn_layers * profile.gdn_state_elems_per_layer * 2)
+
+
+def _runtime_headroom_bytes(vram_gb: float, batch_size: int) -> int:
+    """CUDA context + PyTorch allocator fragmentation + CUDA-graph + Marlin/activation workspace."""
+    base_gib = max(1.15, min(3.5, 0.075 * float(vram_gb)))
+    act_gib = 0.25 + 0.08 * max(0, int(batch_size) - 1)
+    return int(round((base_gib + act_gib) * GIB))
+
+
+@dataclass(frozen=True)
+class _WeightRegime:
+    name: str
+    preset: str
+    base_mode: str
+    attn_precision: str
+    interior_codec: str
+    spine_codec: str
+    lm_head_policy: str
+    lm_head_bpp: float
+    allow_cold_mode_c: bool
+    cold_mode_c_n16: int
+    quality_score: float
+
+
+# Ordered from highest fidelity to highest compression.
+_WEIGHT_REGIMES: Tuple[_WeightRegime, ...] = (
+    _WeightRegime("fp8-full", "lossless-max", "fp8", "bf16", "fp8", "fp8", "fp8_all", 1.008, False, 48, 0.996),
+    _WeightRegime("lossless-max", "lossless-max", "mxfp6", "bf16", "mxfp6", "fp8", "fp8_all", 1.008, False, 48, 0.986),
+    _WeightRegime("lossless-max-fp8attn", "lossless-max", "mxfp6", "fp8", "mxfp6", "fp8", "fp8_all", 1.008, False, 48, 0.976),
+    _WeightRegime("near-lossless", "near-lossless", "nvfp4", "fp8", "nvfp4", "fp8", "no_mode_c_tail", 0.780, False, 48, 0.940),
+    _WeightRegime("near-lossless-mxfp6attn", "near-lossless", "nvfp4", "mxfp6", "nvfp4", "fp8", "no_mode_c_tail", 0.780, False, 48, 0.925),
+    _WeightRegime("balanced-nvfp4", "balanced", "nvfp4", "mxfp6", "nvfp4", "fp8", "no_mode_c_tail", 0.780, False, 48, 0.905),
+    _WeightRegime("balanced-mxfp4", "balanced", "mxfp4", "mxfp6", "mxfp4", "fp8", "no_mode_c_tail", 0.780, False, 48, 0.880),
+    _WeightRegime("balanced-mode-c-48", "balanced", "nvfp4", "mxfp6", "mode_c_n48", "fp8", "no_mode_c_tail", 0.780, True, 48, 0.835),
+    _WeightRegime("max-compress-mode-c-44", "max-compress", "mxfp4", "mxfp4", "mode_c_n44", "fp8", "zipf_compact", 0.580, True, 44, 0.770),
+)
+
+
+@dataclass
+class VRAMTierRecipe:
+    """Exact VRAM-bucketed quantization + KV + offload recipe for one target GPU tier."""
+
+    tier_label: str
+    vram_gb: float
+    model_name: str
+    feasible: bool
+    # Resolved Frank quantize recipe
+    regime_name: str
+    preset: str
+    base_mode: str
+    attn_precision: str
+    allow_cold_mode_c: bool
+    cold_mode_c_n16: int
+    compensator_rank: int
+    fisher_mxfp6_frac: float
+    lm_head_policy: str
+    # Exact offloading policy
+    offload_engram_ple: bool
+    offload_vision: bool
+    offload_embed_tokens: bool
+    cold_moe_cpu_offload_frac: float
+    # Exact context & KV policy
+    kv_cache_dtype: str
+    uses_manifold_kv: bool
+    batch_size: int
+    target_ctx: int
+    achieved_ctx: int
+    ctx_coverage_pct: float
+    # Exact VRAM ledger (GiB)
+    weights_gpu_gib: float
+    compensators_gpu_gib: float
+    vision_gpu_gib: float
+    ple_gpu_gib: float
+    ple_host_gib: float
+    kv_cache_gib: float
+    gdn_state_gib: float
+    drafter_gpu_gib: float
+    runtime_headroom_gib: float
+    total_gpu_gib: float
+    free_margin_gib: float
+    effective_gpu_bpw: float
+    quality_score: float
+    quantize_cmd: str
+    serve_cmd: str
+    notes: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def _compensator_bytes(profile: ModelArchitectureProfile, rank: int) -> int:
+    if rank <= 0 or profile.compensable_linear_count <= 0 or profile.compensable_avg_n_plus_k <= 0:
+        return 0
+    # BF16 A[r, K] + B[N, r] => r * (N + K) * 2 bytes per compensated linear
+    return int(profile.compensable_linear_count * int(rank) * profile.compensable_avg_n_plus_k * 2)
+
+
+def _compute_gpu_weight_bytes(
+    profile: ModelArchitectureProfile,
+    regime: _WeightRegime,
+    *,
+    offload_engram_ple: bool,
+    offload_vision: bool,
+    offload_embed_tokens: bool,
+    cold_moe_cpu_offload_frac: float = 0.0,
+    fisher_mxfp6_frac: float = 0.0,
+    compensator_rank: int = 0,
+) -> Tuple[int, int, int, int, int]:
+    """Return `(lm_weights_gpu, comp_gpu, vision_gpu, ple_gpu, ple_host)` in exact bytes."""
+    # Only MoE models can use Mode-C cold expert slabs; dense models clamp Mode-C -> MXFP4
+    interior_codec = regime.interior_codec
+    if interior_codec.startswith("mode_c") and not profile.is_moe:
+        interior_codec = "mxfp4"
+
+    # For MoE with Mode-C: hot 25% of routed experts stay NVFP4, cold 75% use Mode-C
+    if profile.is_moe and interior_codec.startswith("mode_c"):
+        base_int_bpp = 0.25 * BYTES_PER_PARAM["nvfp4"] + 0.75 * BYTES_PER_PARAM[interior_codec]
+    else:
+        base_int_bpp = BYTES_PER_PARAM[interior_codec]
+
+    # Fisher-top elevation shifts a fraction of interior MLP/experts up to MXFP6
+    f_frac = max(0.0, min(1.0, float(fisher_mxfp6_frac)))
+    eff_int_bpp = (1.0 - f_frac) * base_int_bpp + f_frac * max(base_int_bpp, BYTES_PER_PARAM["mxfp6"])
+
+    gpu_int_frac = 1.0 - max(0.0, min(0.85, float(cold_moe_cpu_offload_frac))) if profile.is_moe else 1.0
+
+    attn_b = int(round(profile.attn_params * BYTES_PER_PARAM[regime.attn_precision]))
+    spine_b = int(round(profile.spine_fp8_params * BYTES_PER_PARAM[regime.spine_codec])) + int(
+        round(profile.spine_bf16_params * BYTES_PER_PARAM["bf16"])
+    )
+    interior_b = int(round(profile.interior_mlp_params * eff_int_bpp * gpu_int_frac))
+    lm_head_b = int(round(profile.lm_head_params * regime.lm_head_bpp))
+    embed_b = 0 if offload_embed_tokens else int(round(profile.embed_tokens_params * BYTES_PER_PARAM["fp8"]))
+
+    lm_weights_gpu = attn_b + spine_b + interior_b + lm_head_b + embed_b
+    comp_gpu = _compensator_bytes(profile, compensator_rank) if interior_codec in ("nvfp4", "mxfp4", "int4") else 0
+    vision_gpu = 0 if offload_vision else int(round(profile.vision_params * BYTES_PER_PARAM["fp8"]))
+    ple_total = int(round(profile.engram_ple_params * BYTES_PER_PARAM["engram_4bit"]))
+    ple_gpu = 0 if offload_engram_ple else ple_total
+    ple_host = ple_total if offload_engram_ple else 0
+    return lm_weights_gpu, comp_gpu, vision_gpu, ple_gpu, ple_host
+
+
+def _max_ctx_that_fits(
+    profile: ModelArchitectureProfile,
+    free_kv_bytes: int,
+    kv_mode: str,
+    batch_size: int,
+    cap_ctx: int,
+) -> int:
+    if free_kv_bytes <= 0:
+        return 0
+    step = 1024 if cap_ctx >= 1024 else max(1, int(cap_ctx))
+    b_per_step = compute_kv_cache_bytes(profile, step, kv_mode, batch_size=batch_size)
+    if b_per_step <= 0:
+        return int(cap_ctx)
+    max_c = int((free_kv_bytes // b_per_step) * step)
+    return min(int(cap_ctx), max(0, max_c))
+
+
+def plan_vram_tier(
+    profile: ModelArchitectureProfile,
+    vram_gb: float,
+    *,
+    target_ctx: Optional[int] = None,
+    min_ctx_ratio: float = 0.75,
+    min_ctx_floor: int = 8192,
+    batch_size: int = 1,
+    allow_manifold_kv: bool = True,
+    offload_engram_ple: Optional[bool] = None,
+    offload_vision: Optional[bool] = None,
+    allow_embed_offload: bool = True,
+    allow_cold_moe_cpu_offload: bool = True,
+    unispec_drafter_mb: float = 48.0,
+    runtime_headroom_gib: Optional[float] = None,
+) -> VRAMTierRecipe:
+    """Solve the highest-quality Frank + ManifoldKV + offload recipe for one exact GPU VRAM tier.
+
+    Guarantees at least `target_ctx` (default: full `profile.max_context`) whenever physically
+    feasible, stepping down KV precision via ManifoldKV before sacrificing weight quality, and
+    spending all leftover VRAM on BF16 SVD compensators and Fisher-top MXFP6 elevation.
+    """
+    vram_bytes = int(round(float(vram_gb) * GIB))
+    req_ctx = int(profile.max_context if target_ctx is None else min(int(target_ctx), profile.max_context))
+    eff_min_ctx = min(req_ctx, max(1, int(min_ctx_floor)))
+    min_goal_ctx = min(req_ctx, max(eff_min_ctx, int(round(req_ctx * float(min_ctx_ratio)))))
+    headroom_b = (
+        int(round(float(runtime_headroom_gib) * GIB))
+        if runtime_headroom_gib is not None
+        else _runtime_headroom_bytes(vram_gb, batch_size)
+    )
+    gdn_b = compute_gdn_state_bytes(profile, batch_size=batch_size)
+    drafter_b = int(round(float(unispec_drafter_mb) * MIB))
+    fixed_overhead_b = headroom_b + gdn_b + drafter_b
+
+    kv_candidates = [k for k in KV_MODES if allow_manifold_kv or not k[5]]
+    ple_opts = (
+        [bool(offload_engram_ple)]
+        if offload_engram_ple is not None
+        else ([True, False] if profile.engram_ple_params > 0 else [False])
+    )
+    vis_opts = (
+        [bool(offload_vision)]
+        if offload_vision is not None
+        else ([False, True] if profile.vision_params > 0 else [False])
+    )
+    emb_opts = [False, True] if (allow_embed_offload and profile.embed_tokens_params > 0) else [False]
+
+    best_score = -1e9
+    best_cfg: Optional[Tuple[Any, ...]] = None
+
+    # Search exact combinations over (weight_regime, kv_mode, offload_ple, offload_vision, offload_embed)
+    for reg in _WEIGHT_REGIMES:
+        if reg.interior_codec.startswith("mode_c") and not profile.is_moe:
+            continue
+        for o_ple in ple_opts:
+            for o_vis in vis_opts:
+                for o_emb in emb_opts:
+                    lm_b, _, vis_b, ple_b, ple_host_b = _compute_gpu_weight_bytes(
+                        profile,
+                        reg,
+                        offload_engram_ple=o_ple,
+                        offload_vision=o_vis,
+                        offload_embed_tokens=o_emb,
+                        cold_moe_cpu_offload_frac=0.0,
+                    )
+                    static_b = lm_b + vis_b + ple_b + fixed_overhead_b
+                    if static_b >= vram_bytes:
+                        continue
+                    free_for_kv = vram_bytes - static_b
+                    for kv_name, _, _, _, kv_q, uses_mkv in kv_candidates:
+                        achieved_ctx = _max_ctx_that_fits(profile, free_for_kv, kv_name, batch_size, req_ctx)
+                        if achieved_ctx < eff_min_ctx:
+                            continue
+                        kv_b = compute_kv_cache_bytes(profile, achieved_ctx, kv_name, batch_size=batch_size)
+                        leftover = vram_bytes - (static_b + kv_b)
+                        if leftover < 0:
+                            continue
+
+                        # Greedily spend leftover GPU bytes on BF16 SVD compensators + Fisher-top MXFP6!
+                        comp_rank = 0
+                        comp_b = 0
+                        if reg.interior_codec in ("nvfp4", "mxfp4", "int4"):
+                            for r_cand in (128, 96, 64, 32, 16):
+                                cb = _compensator_bytes(profile, r_cand)
+                                # Leave >= 2% VRAM or 256 MiB safety margin
+                                if cb <= max(0, leftover - min(256 * MIB, int(0.02 * vram_bytes))):
+                                    comp_rank = r_cand
+                                    comp_b = cb
+                                    break
+                        rem_after_comp = leftover - comp_b
+
+                        # Spend any further leftover bytes elevating Fisher-top interior weights -> MXFP6
+                        fisher_frac = 0.0
+                        if reg.interior_codec in ("nvfp4", "mxfp4", "int4") and profile.interior_mlp_params > 0:
+                            delta_bpp = BYTES_PER_PARAM["mxfp6"] - BYTES_PER_PARAM[reg.interior_codec]
+                            if delta_bpp > 0:
+                                full_upgrade_b = profile.interior_mlp_params * delta_bpp
+                                usable = max(0, rem_after_comp - min(256 * MIB, int(0.02 * vram_bytes)))
+                                fisher_frac = round(min(0.85, usable / max(1.0, full_upgrade_b)), 2)
+                                if fisher_frac < 0.05:
+                                    fisher_frac = 0.0
+
+                        # Recompute exact final weight bytes with upgrades
+                        lm_final, comp_final, vis_final, ple_final, ple_host_final = _compute_gpu_weight_bytes(
+                            profile,
+                            reg,
+                            offload_engram_ple=o_ple,
+                            offload_vision=o_vis,
+                            offload_embed_tokens=o_emb,
+                            fisher_mxfp6_frac=fisher_frac,
+                            compensator_rank=comp_rank,
+                        )
+                        total_gpu = lm_final + comp_final + vis_final + ple_final + kv_b + fixed_overhead_b
+                        if total_gpu > vram_bytes:
+                            continue
+
+                        # Composite quality score:
+                        #   - Strong bonus for achieving >= 100% (or >= min_goal_ctx) target context
+                        #   - Strict regime monotonicity: fp8-full > lossless-max > near-lossless+svd+mx6 > balanced > max-compress
+                        #   - Tiny preference for keeping vision/embed/PLE on GPU only when weights+ctx are equal
+                        ctx_cov = achieved_ctx / float(max(1, req_ctx))
+                        ctx_bonus = 10.0 if achieved_ctx >= req_ctx else (5.0 * ctx_cov if achieved_ctx >= min_goal_ctx else 1.5 * ctx_cov)
+                        svd_bonus = 0.016 * (min(comp_rank, 128) / 128.0) ** 0.7 if comp_rank > 0 else 0.0
+                        mxfp6_bonus = 0.014 * fisher_frac
+                        offload_tiebreak = (
+                            (-0.002 if o_ple else 0.0)
+                            + (-0.004 if o_vis else 0.0)
+                            + (-0.003 if o_emb else 0.0)
+                        )
+                        score = ctx_bonus + 4.0 * (reg.quality_score + svd_bonus + mxfp6_bonus) + 0.35 * kv_q + offload_tiebreak
+
+                        if score > best_score:
+                            best_score = score
+                            best_cfg = (
+                                reg,
+                                kv_name,
+                                uses_mkv,
+                                o_ple,
+                                o_vis,
+                                o_emb,
+                                0.0,
+                                comp_rank,
+                                fisher_frac,
+                                achieved_ctx,
+                                lm_final,
+                                comp_final,
+                                vis_final,
+                                ple_final,
+                                ple_host_final,
+                                kv_b,
+                                total_gpu,
+                                min(1.0, reg.quality_score + svd_bonus + mxfp6_bonus),
+                            )
+
+    # Last-resort fallback for MoE models on ultra-tight VRAM (e.g. 12 GB / 16 GB): cold MoE expert CPU offload
+    if best_cfg is None and profile.is_moe and allow_cold_moe_cpu_offload:
+        reg = _WEIGHT_REGIMES[-1]  # max-compress Mode-C
+        kv_name, _, _, _, kv_q, uses_mkv = kv_candidates[-1]
+        o_ple = profile.engram_ple_params > 0
+        o_vis = profile.vision_params > 0
+        o_emb = profile.embed_tokens_params > 0
+        for off_frac in (0.20, 0.35, 0.50, 0.65, 0.80):
+            lm_b, comp_b, vis_b, ple_b, ple_host_b = _compute_gpu_weight_bytes(
+                profile,
+                reg,
+                offload_engram_ple=o_ple,
+                offload_vision=o_vis,
+                offload_embed_tokens=o_emb,
+                cold_moe_cpu_offload_frac=off_frac,
+            )
+            static_b = lm_b + vis_b + ple_b + fixed_overhead_b
+            if static_b >= vram_bytes:
+                continue
+            achieved_ctx = _max_ctx_that_fits(profile, vram_bytes - static_b, kv_name, batch_size, req_ctx)
+            if achieved_ctx >= eff_min_ctx:
+                kv_b = compute_kv_cache_bytes(profile, achieved_ctx, kv_name, batch_size=batch_size)
+                total_gpu = static_b + kv_b
+                best_cfg = (
+                    reg,
+                    kv_name,
+                    uses_mkv,
+                    o_ple,
+                    o_vis,
+                    o_emb,
+                    off_frac,
+                    0,
+                    0.0,
+                    achieved_ctx,
+                    lm_b,
+                    comp_b,
+                    vis_b,
+                    ple_b,
+                    ple_host_b,
+                    kv_b,
+                    total_gpu,
+                    max(0.50, reg.quality_score - 0.15 * off_frac),
+                )
+                break
+
+    tier_label = f"{int(vram_gb)}GB" if float(vram_gb).is_integer() else f"{vram_gb:g}GB"
+
+    if best_cfg is None:
+        return VRAMTierRecipe(
+            tier_label=tier_label,
+            vram_gb=float(vram_gb),
+            model_name=profile.name,
+            feasible=False,
+            regime_name="infeasible",
+            preset="max-compress",
+            base_mode="mxfp4",
+            attn_precision="same",
+            allow_cold_mode_c=profile.is_moe,
+            cold_mode_c_n16=44,
+            compensator_rank=0,
+            fisher_mxfp6_frac=0.0,
+            lm_head_policy="zipf_compact",
+            offload_engram_ple=profile.engram_ple_params > 0,
+            offload_vision=profile.vision_params > 0,
+            offload_embed_tokens=profile.embed_tokens_params > 0,
+            cold_moe_cpu_offload_frac=1.0 if profile.is_moe else 0.0,
+            kv_cache_dtype=kv_candidates[-1][0],
+            uses_manifold_kv=kv_candidates[-1][5],
+            batch_size=int(batch_size),
+            target_ctx=req_ctx,
+            achieved_ctx=0,
+            ctx_coverage_pct=0.0,
+            weights_gpu_gib=0.0,
+            compensators_gpu_gib=0.0,
+            vision_gpu_gib=0.0,
+            ple_gpu_gib=0.0,
+            ple_host_gib=round(profile.engram_ple_params * BYTES_PER_PARAM["engram_4bit"] / GIB, 3),
+            kv_cache_gib=0.0,
+            gdn_state_gib=round(gdn_b / GIB, 3),
+            drafter_gpu_gib=round(drafter_b / GIB, 3),
+            runtime_headroom_gib=round(headroom_b / GIB, 3),
+            total_gpu_gib=0.0,
+            free_margin_gib=0.0,
+            effective_gpu_bpw=0.0,
+            quality_score=0.0,
+            quantize_cmd="",
+            serve_cmd="",
+            notes=[f"Model exceeds {tier_label} even at max-compress + {min_ctx_floor} ctx"],
+        )
+
+    (
+        reg,
+        kv_name,
+        uses_mkv,
+        o_ple,
+        o_vis,
+        o_emb,
+        moe_off,
+        comp_rank,
+        fisher_frac,
+        achieved_ctx,
+        lm_final,
+        comp_final,
+        vis_final,
+        ple_final,
+        ple_host_final,
+        kv_b,
+        total_gpu,
+        q_score,
+    ) = best_cfg
+
+    gpu_resident_params = max(
+        1,
+        profile.lm_core_params
+        - (profile.embed_tokens_params if o_emb else 0)
+        - int(round(profile.interior_mlp_params * moe_off)),
+    )
+    eff_bpw = ((lm_final + comp_final) * 8.0) / float(gpu_resident_params)
+
+    # Construct ready-to-run CLI commands
+    slug = profile.name.split("/")[-1]
+    out_dir = f"./{slug}-Frank-{tier_label}"
+    q_parts = [
+        f"frank quantize {profile.name}",
+        f"--out {out_dir}",
+        f"--target-vram {int(vram_gb) if float(vram_gb).is_integer() else vram_gb}",
+        f"--target-ctx {achieved_ctx}",
+        f"--preset {reg.preset}",
+        f"--attn-precision {reg.attn_precision}",
+    ]
+    if reg.base_mode in ("mxfp4", "mxfp6", "fp8"):
+        q_parts.append(f"--mode-m {reg.base_mode}")
+    elif reg.base_mode in ("nvfp4", "int4"):
+        q_parts.append(f"--mode-n {reg.base_mode}")
+    if reg.allow_cold_mode_c:
+        q_parts.append("--allow-cold-mode-c")
+    if o_vis:
+        q_parts.append("--offload-vision")
+
+    s_parts = [
+        f"vllm serve {out_dir}",
+        "--quantization frank",
+        "--load-format frank",
+        f"--max-model-len {achieved_ctx}",
+    ]
+    if o_vis and profile.vision_params > 0:
+        s_parts.append("--language-model-only")
+    if kv_name != "bf16":
+        s_parts.append(f"--kv-cache-dtype {kv_name}")
+    if o_ple and profile.engram_ple_params > 0:
+        s_parts.insert(0, "FRANK_HOST_MMAP_PLE=1")
+
+    notes: List[str] = []
+    if o_ple and profile.engram_ple_params > 0:
+        notes.append(f"Engram/PLE host-mmap 4-bit ({ple_host_final / GIB:.2f} GiB host, 0 GiB GPU)")
+    if o_vis and profile.vision_params > 0:
+        notes.append("Vision encoder offloaded (--language-model-only)")
+    if o_emb and profile.embed_tokens_params > 0:
+        notes.append("Untied embed_tokens CPU-offloaded")
+    if comp_rank > 0:
+        notes.append(f"X-weighted BF16 SVD compensators rank={comp_rank} ({comp_final / MIB:.0f} MiB)")
+    if fisher_frac > 0:
+        notes.append(f"Fisher-top {int(round(fisher_frac * 100))}% interior elevated to MXFP6")
+    if moe_off > 0:
+        notes.append(f"LAST RESORT: {int(round(moe_off * 100))}% cold MoE experts CPU-offloaded (PCIe decode penalty)")
+
+    return VRAMTierRecipe(
+        tier_label=tier_label,
+        vram_gb=float(vram_gb),
+        model_name=profile.name,
+        feasible=True,
+        regime_name=reg.name,
+        preset=reg.preset,
+        base_mode=reg.base_mode,
+        attn_precision=reg.attn_precision,
+        allow_cold_mode_c=reg.allow_cold_mode_c,
+        cold_mode_c_n16=reg.cold_mode_c_n16,
+        compensator_rank=int(comp_rank),
+        fisher_mxfp6_frac=float(fisher_frac),
+        lm_head_policy=reg.lm_head_policy,
+        offload_engram_ple=bool(o_ple),
+        offload_vision=bool(o_vis),
+        offload_embed_tokens=bool(o_emb),
+        cold_moe_cpu_offload_frac=float(moe_off),
+        kv_cache_dtype=kv_name,
+        uses_manifold_kv=bool(uses_mkv),
+        batch_size=int(batch_size),
+        target_ctx=req_ctx,
+        achieved_ctx=int(achieved_ctx),
+        ctx_coverage_pct=round(100.0 * achieved_ctx / float(max(1, req_ctx)), 1),
+        weights_gpu_gib=round(lm_final / GIB, 3),
+        compensators_gpu_gib=round(comp_final / GIB, 3),
+        vision_gpu_gib=round(vis_final / GIB, 3),
+        ple_gpu_gib=round(ple_final / GIB, 3),
+        ple_host_gib=round(ple_host_final / GIB, 3),
+        kv_cache_gib=round(kv_b / GIB, 3),
+        gdn_state_gib=round(gdn_b / GIB, 3),
+        drafter_gpu_gib=round(drafter_b / GIB, 3),
+        runtime_headroom_gib=round(headroom_b / GIB, 3),
+        total_gpu_gib=round(total_gpu / GIB, 3),
+        free_margin_gib=round((vram_bytes - total_gpu) / GIB, 3),
+        effective_gpu_bpw=round(eff_bpw, 3),
+        quality_score=round(q_score, 4),
+        quantize_cmd=" ".join(q_parts),
+        serve_cmd=" ".join(s_parts),
+        notes=notes,
+    )
+
+
+def build_vram_ladder(
+    model_or_profile: str | Path | Mapping[str, Any] | ModelArchitectureProfile,
+    *,
+    vram_tiers_gb: Sequence[float] = DEFAULT_VRAM_TIERS_GB,
+    target_ctx: Optional[int] = None,
+    min_ctx_ratio: float = 0.75,
+    min_ctx_floor: int = 8192,
+    batch_size: int = 1,
+    allow_manifold_kv: bool = True,
+    offload_engram_ple: Optional[bool] = None,
+    offload_vision: Optional[bool] = None,
+    allow_embed_offload: bool = True,
+    allow_cold_moe_cpu_offload: bool = True,
+    unispec_drafter_mb: float = 48.0,
+) -> List[VRAMTierRecipe]:
+    """Generate an ordered quality-maximizing VRAM ladder across GPU memory tiers."""
+    profile = load_model_profile(model_or_profile)
+    tiers = sorted({float(g) for g in vram_tiers_gb}, reverse=True)
+    return [
+        plan_vram_tier(
+            profile,
+            vram_gb=g,
+            target_ctx=target_ctx,
+            min_ctx_ratio=min_ctx_ratio,
+            min_ctx_floor=min_ctx_floor,
+            batch_size=batch_size,
+            allow_manifold_kv=allow_manifold_kv,
+            offload_engram_ple=offload_engram_ple,
+            offload_vision=offload_vision,
+            allow_embed_offload=allow_embed_offload,
+            allow_cold_moe_cpu_offload=allow_cold_moe_cpu_offload,
+            unispec_drafter_mb=unispec_drafter_mb,
+        )
+        for g in tiers
+    ]
+
+
+def format_vram_ladder(recipes: Sequence[VRAMTierRecipe]) -> str:
+    """Format a compact plain-text summary of a VRAM ladder."""
+    if not recipes:
+        return "(empty ladder)"
+    r0 = recipes[0]
+    lines = [
+        f"Frank VRAM-Tier Quant Ladder: {r0.model_name} (target_ctx={r0.target_ctx:,}, B={r0.batch_size})",
+    ]
+    for r in recipes:
+        if not r.feasible:
+            lines.append(f"  {r.tier_label:>4s} | INFEASIBLE ({'; '.join(r.notes)})")
+            continue
+        off_tags = []
+        if r.offload_engram_ple:
+            off_tags.append(f"PLE->host({r.ple_host_gib:.1f}G)")
+        if r.offload_vision:
+            off_tags.append("vis->off")
+        if r.offload_embed_tokens:
+            off_tags.append("emb->cpu")
+        if r.cold_moe_cpu_offload_frac > 0:
+            off_tags.append(f"moe_off={int(round(r.cold_moe_cpu_offload_frac*100))}%")
+        off_s = ",".join(off_tags) if off_tags else "all-gpu"
+        svd_s = f"+svd{r.compensator_rank}" if r.compensator_rank > 0 else ""
+        mx_s = f"+mx6({int(round(r.fisher_mxfp6_frac*100))}%)" if r.fisher_mxfp6_frac > 0 else ""
+        lines.append(
+            f"  {r.tier_label:>4s} | {r.regime_name}{svd_s}{mx_s} ({r.effective_gpu_bpw:.2f}bpw) "
+            f"| ctx={r.achieved_ctx // 1024}k/{r.target_ctx // 1024}k ({r.kv_cache_dtype} {r.kv_cache_gib:.2f}G) "
+            f"| GPU={r.total_gpu_gib:.2f}/{r.vram_gb:g}G (W={r.weights_gpu_gib + r.compensators_gpu_gib:.2f}G) "
+            f"| {off_s}"
+        )
+    return "\n".join(lines)

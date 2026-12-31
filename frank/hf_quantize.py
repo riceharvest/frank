@@ -1158,6 +1158,8 @@ def _resolve_mode_arg(mode: Union[FrankMode, str]) -> FrankMode:
         "mode_m_mxfp4_h32": FrankMode.MODE_M_MXFP4_H32,
         "mxfp6": FrankMode.MODE_M_MXFP6_H32,
         "mode_m_mxfp6_h32": FrankMode.MODE_M_MXFP6_H32,
+        "fp8": FrankMode.FP8_BLK128,
+        "fp8_blk128": FrankMode.FP8_BLK128,
     }
     if s not in mapping:
         raise ValueError(f"Unknown Frank mode {mode!r}; expected one of {sorted(mapping)}")
@@ -1194,12 +1196,48 @@ def quantize_hf_model(
     tokenizer: Any = None,
     use_zipf_mckp: bool = True,
     compensator_rank: Optional[int] = None,
+    target_vram_gb: Optional[float] = None,
+    target_ctx: Optional[int] = None,
+    offload_vision: Optional[bool] = None,
     streaming: Optional[bool] = None,
     max_ram_gib: Optional[float] = None,
     verbose: bool = True,
 ) -> HFQuantizeReport:
     """Quantize any HuggingFace CausalLM (path or nn.Module) into a FRK1 serving directory."""
     t_start = time.perf_counter()
+
+    # Optional VRAM-tier recipe auto-solver (`--target-vram <GB> [--target-ctx <int>]`)
+    vram_recipe_dict: Optional[Dict[str, Any]] = None
+    if target_vram_gb is not None:
+        from .vram_ladder import load_model_profile, plan_vram_tier, profile_from_hf_config
+
+        if isinstance(model_or_path, (str, Path)):
+            _prof = load_model_profile(model_or_path)
+        else:
+            _cfg_obj = getattr(model_or_path, "config", None)
+            _cfg_dict = _cfg_obj.to_dict() if (_cfg_obj is not None and hasattr(_cfg_obj, "to_dict")) else {}
+            _prof = profile_from_hf_config(_cfg_dict, name=model_or_path.__class__.__name__)
+        _vrec = plan_vram_tier(
+            _prof,
+            vram_gb=float(target_vram_gb),
+            target_ctx=target_ctx,
+            offload_vision=offload_vision,
+        )
+        vram_recipe_dict = _vrec.to_dict()
+        if preset is None:
+            preset = _vrec.preset
+        if mode is None:
+            mode = _vrec.base_mode
+        if attn_precision is None:
+            attn_precision = _vrec.attn_precision
+        if allow_cold_mode_c is None:
+            allow_cold_mode_c = _vrec.allow_cold_mode_c
+        if cold_mode_c_n16 is None and _vrec.allow_cold_mode_c:
+            cold_mode_c_n16 = _vrec.cold_mode_c_n16
+        if compensator_rank is None:
+            compensator_rank = _vrec.compensator_rank
+        if offload_vision is None:
+            offload_vision = _vrec.offload_vision
 
     # Route to O(1 layer) safetensors shard streaming when explicitly requested or when the
     # checkpoint disk footprint exceeds available RAM/VRAM budget.
@@ -1257,6 +1295,10 @@ def quantize_hf_model(
                 tokenizer=tokenizer,
                 use_zipf_mckp=use_zipf_mckp,
                 compensator_rank=compensator_rank,
+                target_vram_gb=target_vram_gb,
+                target_ctx=target_ctx,
+                offload_vision=offload_vision,
+                _resolved_vram_recipe=vram_recipe_dict,
                 max_ram_gib=max_ram_gib,
                 verbose=verbose,
             )
@@ -2539,6 +2581,11 @@ def quantize_hf_model(
         },
     }
 
+    if vram_recipe_dict is not None:
+        frk1_metadata["vram_recipe"] = vram_recipe_dict
+    if offload_vision:
+        frk1_metadata["offload_vision"] = True
+
     frk1_path = out_path / "model.frk1"
     byte_report = save_frk1(frk1_path, frk1_tensors, metadata=frk1_metadata)
 
@@ -3336,6 +3383,10 @@ def quantize_hf_model_streaming(
     tokenizer: Any = None,
     use_zipf_mckp: bool = True,
     compensator_rank: Optional[int] = None,
+    target_vram_gb: Optional[float] = None,
+    target_ctx: Optional[int] = None,
+    offload_vision: Optional[bool] = None,
+    _resolved_vram_recipe: Optional[Dict[str, Any]] = None,
     max_ram_gib: Optional[float] = None,
     verbose: bool = True,
     _peak_tracker: Optional[Dict[str, int]] = None,
@@ -4947,6 +4998,20 @@ def quantize_hf_model_streaming(
                 "num_shards": len(reader.shards),
             }
         )
+
+    if _resolved_vram_recipe is not None:
+        frk1_metadata["vram_recipe"] = _resolved_vram_recipe
+    elif target_vram_gb is not None:
+        from .vram_ladder import load_model_profile, plan_vram_tier
+
+        frk1_metadata["vram_recipe"] = plan_vram_tier(
+            load_model_profile(model_dir),
+            vram_gb=float(target_vram_gb),
+            target_ctx=target_ctx,
+            offload_vision=offload_vision,
+        ).to_dict()
+    if offload_vision:
+        frk1_metadata["offload_vision"] = True
 
     manifest: Dict[str, Any] = {
         "format": "FRK1",

@@ -2187,6 +2187,102 @@ class TestMarlinPTXAndLinearSVDCompensator:
                     torch.cuda.synchronize()
                     assert (cg_out.float() - eager.float()).abs().max().item() == 0.0
 
+    def test_vram_ladder_math_and_host_mmap_ple_mount(self, tmp_path: Path):
+        """Verify exact VRAM-tier ladder math, PLE/vision offload invariants, and 0-GPU-VRAM PLE mounting."""
+        import types
+        from frank.cli import main as frank_cli_main
+        from frank.container import save_frk1, to_frk1_record
+        from frank.hf_loader import FrankHostMmapEmbedding
+        from frank.mode_n import quantize_int4_uint4b8
+        from frank.vllm_quant import FrankModelLoader
+        from frank.vram_ladder import build_vram_ladder, format_vram_ladder
+
+        # 1. Verify strict VRAM budgets & Engram/PLE host-mmap on Qwen4-35B-A3B & Muse-30B
+        for key in ("qwen4-35b-a3b", "muse-glimmer-30b", "qwen3.5-27b"):
+            ladder = build_vram_ladder(key, vram_tiers_gb=(80, 48, 32, 24, 16, 12))
+            assert len(ladder) == 6
+            txt = format_vram_ladder(ladder)
+            assert "Frank VRAM-Tier Quant Ladder" in txt
+            for r in ladder:
+                if r.feasible:
+                    assert r.total_gpu_gib <= r.vram_gb + 1e-3, f"{key} {r.tier_label} exceeded VRAM!"
+                    assert r.achieved_ctx >= 8192
+                    assert r.quantize_cmd and r.serve_cmd
+
+        # Qwen4-35B-A3B specifically must offload its 10.24 GB 4-bit Engram/PLE to host on 24GB/32GB/48GB!
+        q4_ladder = {r.tier_label: r for r in build_vram_ladder("qwen4-35b-a3b", vram_tiers_gb=(48, 32, 24, 16))}
+        assert q4_ladder["24GB"].feasible is True
+        assert q4_ladder["24GB"].offload_engram_ple is True
+        assert q4_ladder["24GB"].ple_gpu_gib == 0.0
+        assert q4_ladder["24GB"].ple_host_gib > 9.0
+        assert q4_ladder["16GB"].offload_vision is True
+        assert q4_ladder["24GB"].achieved_ctx == 262144  # full 256k context on 24GB via PLE offload + ManifoldKV!
+        assert q4_ladder["48GB"].quality_score >= q4_ladder["32GB"].quality_score >= q4_ladder["24GB"].quality_score
+        # Offloading vision on 24GB directly frees VRAM that buys higher Fisher-MXFP6 fraction!
+        q4_24_novis = build_vram_ladder("qwen4-35b-a3b", vram_tiers_gb=(24,), offload_vision=True)[0]
+        assert q4_24_novis.offload_vision is True
+        assert q4_24_novis.fisher_mxfp6_frac > q4_ladder["24GB"].fisher_mxfp6_frac
+
+        # CLI `frank ladder` smoke check
+        assert frank_cli_main(["ladder", "qwen4-35b-a3b", "--vram-tiers", "48,32,24,16"]) == 0
+
+        # 2. Verify `quantize_hf_model(..., target_vram_gb=24)` writes `vram_recipe` ledger into manifest
+        torch.manual_seed(7)
+        tiny_cfg = Qwen2Config(
+            vocab_size=256,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=256,
+        )
+        tiny_m = Qwen2ForCausalLM(tiny_cfg).eval()
+        out_dir = tmp_path / "tiny_24g"
+        rep = quantize_hf_model(tiny_m, out_dir, target_vram_gb=24.0, calib_mode="online", device="cpu", verbose=False)
+        assert "vram_recipe" in rep.manifest
+        assert rep.manifest["vram_recipe"]["vram_gb"] == 24.0
+        assert rep.manifest["vram_recipe"]["feasible"] is True
+
+        # 3. Verify FrankModelLoader mounts 4-bit GateRQ Engram/PLE directly as 0-GPU-VRAM FrankHostMmapEmbedding
+        torch.manual_seed(13)
+        ple_w = torch.randn(128, 64) * 0.05
+        q_ple = quantize_int4_uint4b8(ple_w, group_size=32)
+        rec_ple = to_frk1_record("model.language_model.ngram_embedding.shard_0.weight", q_ple)
+        rec_ple.extra_meta.update({"role": "engram_ple_4bit_mmap"})
+        ple_dir = tmp_path / "ple_vllm"
+        ple_dir.mkdir()
+        save_frk1(ple_dir / "model.frk1", {rec_ple.name: rec_ple})
+
+        class _DummyVLLMWithPLE(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.language_model = nn.Module()
+                self.language_model.model = nn.Module()
+                self.language_model.model.ngram_embedding = nn.Module()
+                self.language_model.model.ngram_embedding.shard_0 = nn.Embedding(128, 64)
+                self.remaining: list[str] = []
+
+            def load_weights(self, weights) -> None:
+                for name, _ in weights:
+                    self.remaining.append(name)
+
+        dm = _DummyVLLMWithPLE()
+        loader = FrankModelLoader(load_config=None)
+        loader.load_weights(dm, types.SimpleNamespace(model=str(ple_dir), dtype=torch.bfloat16))
+        mounted = dm.language_model.model.ngram_embedding.shard_0
+        assert isinstance(mounted, FrankHostMmapEmbedding)
+        assert dm._frank_host_mmap_ple_count == 1
+        assert "model.language_model.ngram_embedding.shard_0.weight" not in dm.remaining
+        assert sum(p.numel() for p in mounted.parameters()) == 0
+        q_ids = torch.tensor([[0, 17, 63, 127]], dtype=torch.long)
+        got = mounted(q_ids).float()
+        ref = ple_w[q_ids]
+        cos = torch.nn.functional.cosine_similarity(got.reshape(-1, 64), ref.reshape(-1, 64), dim=-1).mean().item()
+        assert cos > 0.99
+        mounted.close()
+
+
 
 
 

@@ -161,10 +161,24 @@ from .hf_loader import (
     load_frank_model,
 )
 from .vllm_quant import (
+    FrankFusedMoEMethod,
     FrankLinearMethod,
     FrankQuantizationConfig,
     FrankVLLMRegistrationResult,
     register as register_vllm_quant,
+)
+from .vram_ladder import (
+    BUILTIN_MODEL_PROFILES,
+    DEFAULT_VRAM_TIERS_GB,
+    ModelArchitectureProfile,
+    VRAMTierRecipe,
+    build_vram_ladder,
+    compute_gdn_state_bytes,
+    compute_kv_cache_bytes,
+    format_vram_ladder,
+    load_model_profile,
+    plan_vram_tier,
+    profile_from_hf_config,
 )
 from .cli import (
     SERVE_PROFILES,
@@ -280,6 +294,18 @@ __all__ = [
     "summarize_trajectory_quality",
     "evaluate_agentic_trajectory",
     "check_agentic_gates",
+    # VRAM-Tier Quant Ladder
+    "BUILTIN_MODEL_PROFILES",
+    "DEFAULT_VRAM_TIERS_GB",
+    "ModelArchitectureProfile",
+    "VRAMTierRecipe",
+    "profile_from_hf_config",
+    "load_model_profile",
+    "compute_kv_cache_bytes",
+    "compute_gdn_state_bytes",
+    "plan_vram_tier",
+    "build_vram_ladder",
+    "format_vram_ladder",
 ]
 
 

@@ -22,6 +22,11 @@ from . import __version__
 from .codesign import ModelMemorySpec, allocate_unified_vram_budget
 from .container import FRK1IntegrityError, read_frk1_header
 from .hf_quantize import QUANTIZE_PRESETS, quantize_hf_model
+from .vram_ladder import (
+    DEFAULT_VRAM_TIERS_GB,
+    build_vram_ladder,
+    format_vram_ladder,
+)
 from .laws import (
     DomainPrecisionSpec,
     LayerQuantSpec,
@@ -283,10 +288,36 @@ def _cmd_quantize(ns: argparse.Namespace) -> int:
         device=ns.device,
         dtype=dtype,
         use_zipf_mckp=(not ns.no_zipf_mckp),
+        compensator_rank=ns.compensator_rank,
+        target_vram_gb=ns.target_vram,
+        target_ctx=ns.target_ctx,
+        offload_vision=(True if ns.offload_vision else None),
         streaming=(True if ns.streaming else None),
         max_ram_gib=ns.max_ram_gib,
         verbose=True,
     )
+    return 0
+
+
+def _cmd_ladder(ns: argparse.Namespace) -> int:
+    tiers = [float(x.strip()) for x in ns.vram_tiers.split(",") if x.strip()]
+    target_ctx = None if (ns.ctx is None or str(ns.ctx).strip().lower() == "max") else int(ns.ctx)
+    off_vis = None if ns.offload_vision == "auto" else (ns.offload_vision == "always")
+    off_ple = None if ns.offload_ple == "auto" else (ns.offload_ple == "always")
+    recipes = build_vram_ladder(
+        ns.model,
+        vram_tiers_gb=tiers,
+        target_ctx=target_ctx,
+        min_ctx_ratio=float(ns.min_ctx_ratio),
+        batch_size=int(ns.batch),
+        allow_manifold_kv=(not ns.no_manifold_kv),
+        offload_engram_ple=off_ple,
+        offload_vision=off_vis,
+    )
+    if ns.json:
+        print(json.dumps([r.to_dict() for r in recipes], indent=2))
+    else:
+        print(format_vram_ladder(recipes))
     return 0
 
 
@@ -355,9 +386,9 @@ def build_frank_parser() -> argparse.ArgumentParser:
     )
     p_q.add_argument(
         "--mode-m",
-        choices=("mxfp4", "mxfp6"),
+        choices=("mxfp4", "mxfp6", "fp8"),
         default=None,
-        help="Optional Mode-M codec (overrides --mode-n / preset): mxfp4 or mxfp6",
+        help="Optional Mode-M/FP8 codec (overrides --mode-n / preset): mxfp4, mxfp6, or fp8",
     )
     p_q.add_argument(
         "--calib-mode",
@@ -412,6 +443,24 @@ def build_frank_parser() -> argparse.ArgumentParser:
     p_q.add_argument("--device", default="auto", help="Device for calibration (auto|cpu|cuda)")
     p_q.add_argument("--dtype", choices=("bfloat16", "float16"), default="bfloat16")
     p_q.add_argument("--no-zipf-mckp", action="store_true", help="Disable Zipf-MCKP lm_head tiering")
+    p_q.add_argument("--compensator-rank", type=int, default=None, help="BF16 SVD linear compensator rank (0 disables)")
+    p_q.add_argument(
+        "--target-vram",
+        type=float,
+        default=None,
+        help="Target GPU VRAM tier in GB (e.g. 24, 32, 48): auto-solves highest-quality recipe + KV + offload ledger",
+    )
+    p_q.add_argument(
+        "--target-ctx",
+        type=int,
+        default=None,
+        help="Target context length to keep resident in VRAM with --target-vram (default: max model context)",
+    )
+    p_q.add_argument(
+        "--offload-vision",
+        action="store_true",
+        help="Exclude/offload vision encoder tensors for LM-only VRAM recipes (frees 1-3 GB for higher LM precision)",
+    )
     p_q.add_argument(
         "--streaming",
         action="store_true",
@@ -424,6 +473,25 @@ def build_frank_parser() -> argparse.ArgumentParser:
         help="RAM/VRAM threshold (GiB) above which safetensors shard streaming auto-activates",
     )
     p_q.set_defaults(func=_cmd_quantize)
+
+    p_l = sub.add_parser(
+        "ladder",
+        help="Compute optimal VRAM-tier quantization recipes (48/32/24/16/12 GB) with max context + PLE/vision offload",
+    )
+    p_l.add_argument("model", help="HF repo ID, local model/config.json path, or built-in key (qwen4-35b-a3b, muse-glimmer-30b, qwen3.5-27b)")
+    p_l.add_argument(
+        "--vram-tiers",
+        default=",".join(str(int(x)) for x in DEFAULT_VRAM_TIERS_GB),
+        help="Comma-separated GPU VRAM tiers in GB (default: 96,80,64,48,32,24,16,12,8)",
+    )
+    p_l.add_argument("--ctx", default="max", help="Target context length (integer or 'max')")
+    p_l.add_argument("--min-ctx-ratio", type=float, default=0.75, help="Minimum fraction of target_ctx preferred before dropping precision")
+    p_l.add_argument("--batch", type=int, default=1, help="Concurrent batch size to reserve KV + GDN state for")
+    p_l.add_argument("--no-manifold-kv", action="store_true", help="Restrict KV cache to BF16/FP8 only (no ManifoldKV)")
+    p_l.add_argument("--offload-vision", choices=("auto", "always", "never"), default="auto")
+    p_l.add_argument("--offload-ple", choices=("auto", "always", "never"), default="auto")
+    p_l.add_argument("--json", action="store_true", help="Emit full JSON recipes + VRAM ledgers")
+    p_l.set_defaults(func=_cmd_ladder)
 
     p_i = sub.add_parser("inspect", help="Verify FRK1 SHA-256, all 6 laws, R141, and unified VRAM budgets")
     p_i.add_argument("dir", help="Frank serving directory containing model.frk1")
