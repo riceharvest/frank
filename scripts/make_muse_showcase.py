@@ -85,25 +85,41 @@ h2h_rows = [
 bar_x = 2.08
 bar_max_w = 3.25
 for i, (metric, fv, av, fstr, astr, badge) in enumerate(h2h_rows):
-    y0 = 6.26 - i * 0.44
-    ax.text(0.72, y0 + 0.04, metric, color=WHITE, fontsize=8.8, fontweight="bold", va="center")
+    y0 = 6.38 - i * 0.365
+    ax.text(0.72, y0 + 0.03, metric, color=WHITE, fontsize=8.6, fontweight="bold", va="center")
 
     # Frank bar (top thin bar)
     fw = max(0.06, (fv / av) * bar_max_w)
-    rbox(bar_x, y0 + 0.07, bar_max_w, 0.12, fc="#162134", ec="none", r=0.04)
-    rbox(bar_x, y0 + 0.07, fw, 0.12, fc=CYAN if fv > 0.001 else EMERALD, ec="none", r=0.04)
-    ax.text(bar_x + fw + 0.08, y0 + 0.13, fstr, color=CYAN if fv > 0.001 else EMERALD,
-            fontsize=7.6, fontweight="bold", va="center")
+    rbox(bar_x, y0 + 0.055, bar_max_w, 0.105, fc="#162134", ec="none", r=0.04)
+    rbox(bar_x, y0 + 0.055, fw, 0.105, fc=CYAN if fv > 0.001 else EMERALD, ec="none", r=0.04)
+    ax.text(bar_x + fw + 0.08, y0 + 0.108, fstr, color=CYAN if fv > 0.001 else EMERALD,
+            fontsize=7.5, fontweight="bold", va="center")
 
     # AWQ bar (bottom thin bar)
-    rbox(bar_x, y0 - 0.10, bar_max_w, 0.12, fc="#162134", ec="none", r=0.04)
-    rbox(bar_x, y0 - 0.10, bar_max_w, 0.12, fc=ROSE, ec="none", r=0.04, alpha=0.88)
-    ax.text(bar_x + bar_max_w - 0.06, y0 - 0.04, astr, color=WHITE,
-            fontsize=7.3, fontweight="bold", ha="right", va="center")
+    rbox(bar_x, y0 - 0.085, bar_max_w, 0.105, fc="#162134", ec="none", r=0.04)
+    rbox(bar_x, y0 - 0.085, bar_max_w, 0.105, fc=ROSE, ec="none", r=0.04, alpha=0.88)
+    ax.text(bar_x + bar_max_w - 0.06, y0 - 0.032, astr, color=WHITE,
+            fontsize=7.2, fontweight="bold", ha="right", va="center")
 
     # Win pill on right
-    rbox(5.52, y0 - 0.08, 1.22, 0.25, fc=EMERALD_BG, ec=EMERALD, lw=0.8, r=0.07)
-    ax.text(6.13, y0 + 0.045, badge, color=EMERALD, fontsize=7.6, fontweight="bold", ha="center", va="center")
+    rbox(5.52, y0 - 0.072, 1.22, 0.22, fc=EMERALD_BG, ec=EMERALD, lw=0.8, r=0.07)
+    ax.text(6.13, y0 + 0.038, badge, color=EMERALD, fontsize=7.5, fontweight="bold", ha="center", va="center")
+
+# Crisp Live Intel Arc Pro B70 xe-serve H2H banner inside Top-Left Card
+rbox(0.72, 4.39, 6.02, 0.34, fc=EMERALD_BG, ec=EMERALD, lw=0.85, r=0.08, zorder=3)
+ax.text(
+    0.84, 4.625,
+    "LIVE B70 xe-serve vs Meta INT4 QAT:", color=EMERALD, fontsize=7.0, fontweight="bold", va="center", zorder=4
+)
+ax.text(
+    3.08, 4.625,
+    "-4.41% overall PPL (2.47 vs 2.59 · 4/4 domains · -9.9% agentic)", color=WHITE, fontsize=6.85, fontweight="bold", va="center", zorder=4
+)
+ax.text(
+    0.84, 4.475,
+    "27.6 tok/s (~493 GB/s MBU, 2.30× L4) · 18.4G VRAM · 6.7s boot · 51-item suite: 37/51 vs 40/51 (McNemar p=0.25)",
+    color="#A7F3D0", fontsize=6.3, va="center", zorder=4
+)
 
 
 # --- BOTTOM-LEFT CARD: Public vLLM / GPU 4-Bit Competitors on KIndex ---
@@ -239,8 +255,8 @@ ax.text(
 # Footer
 ax.text(
     0.45, 0.30,
-    "Sources: KIndex public leaderboard (BF16 KV, non-abliterated) · Same-teacher L4 H2H (Frank vs stelterlab AWQ, n=1,536) · Frank KIndex eval pending",
-    color=MUTED, fontsize=8.0, family="DejaVu Sans"
+    "Sources: KIndex (BF16 KV, non-abliterated) · L4 H2H vs stelterlab AWQ (n=1,536) · B70 QuantSep-2m vs Meta INT4 QAT · Frank KIndex pending",
+    color=MUTED, fontsize=7.7, family="DejaVu Sans"
 )
 ax.text(
     15.55, 0.30, "github.com/riceharvest/frank  ·  @imdariotoo",

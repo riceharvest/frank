@@ -11,7 +11,7 @@
 
 Hardware-native FP4 formats (`NVFP4`, `MXFP4`) keep falling off cliffs on real 30B–35B checkpoints when applied uniformly or composed illegally (rotating weights into `G=16`, uncoupled SmoothQuant into `E2M1`, or crushing routers, QSA indexers, GDN, and PLE tables into 4-bit). **Frank** assigns each proven primitive strictly to its legal lane inside one aligned, SHA-256-verified **`FRK1`** container, blocks illegal combinations at build time with a **6-Law Non-Composition Firewall**, quantizes 30B–35B checkpoints in **`O(1 layer)` streaming VRAM (`4.3–10.0 GB`)**, and serves directly in **stock `vLLM 0.36.0` V1 via built-in CUDA Marlin PTX + FULL CUDA graphs** (as well as native **Intel Arc Pro B70 `xe-serve`**) on single 24–48 GB GPUs where Stock BF16 OOMs.
 
-- **Dense 30B (`meta-models/Muse-Glimmer-1.5-30B`, single 24 GB L4, exact `O(1 layer)` BF16 teacher):** **`Frank near-lossless`** (`16.23 GB no_emb`, `5.16 bpw`, `FP8-row` attn/edge + `NVFP4` MLP + `200` X-weighted BF16 SVD compensators) cuts 6-domain KL **`2.41×` below KIndex `AWQ-W4A16`** (`8.21` vs `19.80 mnat`) and **`1.90×` below `RTN NVFP4`** (`15.56 mnat`), hits **`97.40%` Top-1 (`100.0%` Top-5)** with **`0.000%` confident flips** (`+0.32%` ΔPPL), and runs live on **stock `vLLM 0.36.0` Marlin PTX** (`260/260` Marlin layers, `4/4 FULL CG`) at **`12.01 / 44.91 / 89.07 / 169.51 tok/s`** (`B=1/4/8/16`, **`1.50×` faster** than pure Triton, **`2.13×` faster boot** than AWQ `143s` vs `304s`, **`~97%` HBM-bandwidth parity** with AWQ Marlin).
+- **Dense 30B (`meta-models/Muse-Glimmer-1.5-30B`, single 24 GB L4 + native Intel Arc Pro B70):** **`Frank near-lossless`** (`16.23 GB no_emb`, `5.16 bpw`, `FP8-row` attn/edge + `NVFP4` MLP + `200` X-weighted BF16 SVD compensators) cuts 6-domain KL **`2.41×` below KIndex `AWQ-W4A16`** (`8.21` vs `19.80 mnat`) and **`1.90×` below `RTN NVFP4`** (`15.56 mnat`), hits **`97.40%` Top-1 (`100.0%` Top-5)** with **`0.000%` confident flips** (`+0.32%` ΔPPL), and runs live on **stock `vLLM 0.36.0` Marlin PTX** (`260/260` Marlin layers, `4/4 FULL CG`) at **`12.01 / 44.91 / 89.07 / 169.51 tok/s`** (`B=1/4/8/16`, **`1.50×` faster** than pure Triton, **`2.13×` faster boot** than AWQ `143s` vs `304s`, **`~97%` HBM-bandwidth parity** with AWQ Marlin). On native **Intel Arc Pro B70 `xe-serve`** (`7af0076d`, 20/20 0-spill kernels), `Muse Frank NL` beats official `Meta INT4 QAT` across **all 4/4 domains & both SWA regimes** (`-4.41%` overall PPL `2.4726` vs `2.5867`, **`-9.9%` agentic PPL**) at **`27.58 tok/s`** (`~493 GB/s` MBU = `2.30×` L4, `18.37 GiB` weights, `6.66s` load).
 - **Hybrid 35B MoE (`Qwen/Qwen4-35B-A3B`, 30 GDN + 10 QSA + 256E/8A MoE + 4× HC + 41 GB PLE, streamed in `4.34 GB` peak VRAM):** **`Frank near-lossless`** (`20.14 GB no_emb`, `4.55 bpw`, `GateRQ 4-bit PLE` `10.24 GB` host-mmap) cuts 6-domain KL **`3.15×` below uniform `RTN NVFP4`** (`35.58` vs `112.04 mnat`), **`5.29×` fewer confident flips** (`0.561%` vs `2.965%`), eliminates perplexity collapse (`-0.23%` vs `+5.38%` ΔPPL), and hits **`1.82 mnat` on 100-turn trajectories** (`99.63%` Top-1, `0.000%` cflip — **beating `FP8-row` `2.61 mnat`**).
 - **Native Intel Arc Pro B70 (`xe-serve` `a245ef51`, 128-GRF 0-spill FRK1):** `Qwen4-35B-A3B-Frank` (`nl/`) hits **`53/53` (`100.0%`)** on the live B70 H2H suite (beating both `XeBit4.9` and `XeBit4.2-Rung4` at `52/53`) at **`127.07 tok/s`** HTTP / **`128.2–131.0 tok/s`** CLI decode (`1.93–1.99×` faster than first-pass `65.93 tok/s`), **`8,206 tok/s`** 15K prefill (`11.9×` faster), **`19.33 GiB`** VRAM (`dense=8b`), and **`9.83 GiB`** embedded host-mmap `GateRQ` 4-bit PLE (`1.97×` less host RAM than XeBit's `19.37 GiB` sidecar). On the non-saturated **`QuantSep-2m`** suite (`--kv-quant bf16`, `V=248,320`), `Frank NL` ranks **#1 in worst-1% tail NLL (`9.9914`)** and **#1 in hard bug-fix code (`51/73` = `69.9%`)**, and sits closer in full-vocab `JSD` to `XeBit4.9` (`8.72 mnat`) than `XeBit4.2` does (`9.78 mnat`) — see [Section 3](#3-intel-arc-pro-b70-native-xe-serve-head-to-head-qwen4-35b-a3b).
 - **High-Throughput GPU Mass Quantizer (`2728528`):** Vectorized GPU `NVFP4`/`MXFP4`/`MXFP6`/`INT4` kernels, batched 256-expert MoE quantization, async `StreamingFRK1Writer`, `--calib-cache`, and single-pass multi-tier building (`quantize_hf_model_multi_tier`) cut total 17-stage B70 XPU wall time **`3.29×`** (`15,266.6 → 4,644.9 ms`: **`31.0–47.7×`** dense `NVFP4`, **`6.36–7.92×`** 256E MoE `NVFP4`, **`4.78–4.95×`** lower peak dense VRAM) and eliminate RTX 3060 12 GB CUDA OOMs (`OOM → 8,065.2 ms`).
@@ -247,6 +247,21 @@ Receipts: [`results/colab_l4_muse_glimmer_30b_v2_marlin_svd.json`](results/colab
 
 </details>
 
+#### Live Intel Arc Pro B70 Native `xe-serve` H2H (`QuantSep-2m`: `Muse Frank NL` vs Official `Meta INT4 QAT`)
+
+Receipt: [`results/b70_quantsep_2m_muse_h2h.json`](results/b70_quantsep_2m_muse_h2h.json) · Harness: [`scripts/bench_muse_quantsep_2m.py`](scripts/bench_muse_quantsep_2m.py). Verified on a single **Intel Arc Pro B70** (`30.30 GiB` usable L0 VRAM) via native `xe-serve` (`feat/frk1-qwen4` @ `7af0076d`, 20/20 0-spill kernels, fused NVFP4 + 200 BF16 SVD compensators + native `Zipf-MCKP` `lm_head`, `--kv-quant bf16 --no-vision`).
+
+| Metric (`Muse QuantSep-2m`, `--kv-quant bf16`) | **`Muse Frank NL` (`nl/model.frk1`, `5.16 bpw`)** | `Meta INT4 QAT` (`Muse-Glimmer-1.5-30B-INT4`) |
+| :--- | :---: | :---: |
+| **Part 1 Overall PPL (`V=202,048`, `9,212` tok, ↓)** | **`2.4726` (`-4.41%`)** *(in-SWA `2.5583` / post-SWA `1.8802`)* | `2.5867` *(in-SWA `2.6784` / post-SWA `1.9557`)* |
+| **Per-Domain PPL (`code` / `math` / `agent_30t` / `rare_ctx`, ↓)** | **`1.3314` / `1.4269` / `4.1761` (`-9.9%`) / `4.7110`** | `1.3550` / `1.4461` / `4.6363` / `4.9282` |
+| Worst-5% / Worst-1% Tail NLL (↓) | **`7.7896`** / `11.0096` *(wins `tail1` on `code` & `math`)* | `7.8587` / `10.6916` |
+| Part 2 Discriminative Suite (`51` items, McNemar `p=0.25`) | `37 / 51` (`72.55%`) *(`20/20` agentic, `34/73` code, `5/9` math, `8/12` long-ctx)* | `40 / 51` (`78.43%`) *(`20/20` agentic, `34/73` code, `6/9` math, `10/12` long-ctx)* |
+| **GPU Weights VRAM + 36K KV / Boot Load** | **`18.37 GiB`** + `0.84 GiB` / **`6.66s–7.07s`** | `13.38 GiB` + `0.84 GiB` / `5.60s–6.05s` |
+| **Decode `tg256` / Prefill `16K` & `32K` (`tok/s`)** | **`27.58`** *(`~493 GB/s` MBU = `2.30×` L4)* / `1,095` & `1,223` | `40.48` *(`~501 GB/s` MBU)* / `2,580` & `2,727` |
+
+- **4/4 domain & both-SWA perplexity win at 98.4% MBU parity:** `Muse Frank NL` beats official `Meta INT4 QAT` across all 4 domains (`-9.9%` on 30-turn agentic trajectories, `-4.41%` overall) and both sliding-window regimes (`<2048` and `>=2048`), with pairwise full-vocab `JSD = 15.36 mnat`, `92.93%` Top-1 (`99.59%` Top-5), and asymmetric `KL(Frank→INT4) = 67.43` vs `KL(INT4→Frank) = 89.00 mnat`. The 200 BF16 SVD rank-32/64 compensators add only `2.48 ms/tok` (`7.1%` of decode) while running at `~493 GB/s` MBU (`27.58 tok/s` = `2.30×` faster than L4 `12.01 tok/s`; native `Zipf-MCKP` `lm_head` saves `1.88 GiB` VRAM vs BF16). On the 51-item binary suite, `INT4 QAT` edges `40/51` vs `37/51` (`McNemar exact p = 0.25`, not statistically significant; exact ties on 20/20 agentic, 34/73 hard code, and 2/3 CoT).
+
 ---
 
 ### 2. Hybrid 35B MoE: `Qwen/Qwen4-35B-A3B` (30 GDN + 10 QSA + 256E/8A MoE + 4× HC + 41 GB PLE)
@@ -436,9 +451,10 @@ frank/
 │   ├── make_qwen4_showcase.py           # Reproduces figs/fig_qwen4_35b_showcase.png
 │   ├── make_qwen4_microbench_graphic.py # Reproduces figs/fig_qwen4_35b_microbenches_vs_parts.png
 │   ├── bench_quant_speed.py             # 17-stage GPU quantization speed & peak-VRAM profiler (XPU/CUDA)
-│   ├── bench_quantsep_2m.py             # Non-saturated QuantSep-2m B70 xe-serve H2H harness (--kv-quant bf16)
+│   ├── bench_quantsep_2m.py             # Non-saturated QuantSep-2m B70 xe-serve H2H harness for Qwen4 (--kv-quant bf16)
+│   ├── bench_muse_quantsep_2m.py        # Non-saturated QuantSep-2m B70 xe-serve H2H harness for Muse-30B (--kv-quant bf16)
 │   └── bench_xe_serve_qwen4_h2h.py      # 53-task native B70 xe-serve H2H microbench (Frank vs XeBit)
-├── results/             # Verified L4, B70 QuantSep-2m, B70 H2H, and XPU/CUDA quant-speed JSON receipts
+├── results/             # Verified L4, B70 Qwen4/Muse QuantSep-2m, B70 H2H, and XPU/CUDA quant-speed JSON receipts
 ├── figs/                # fig0..3 + fig_muse_30b_showcase.png, fig_qwen4_35b_showcase.png, fig_qwen4_35b_microbenches_vs_parts.png
 └── tests/               # test_frank.py, test_frank_prod.py, test_quant_speed.py (89 passing tests)
 ```
