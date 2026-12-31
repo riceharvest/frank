@@ -592,6 +592,10 @@ class FrankQuantizationConfig(_VLLM_QUANT_BASE):
             return True
         if _is_gdn_or_recurrent(prefix) or _is_hyper_conn_or_residual_mixer(prefix):
             return True
+        from .hf_quantize import _is_vision_tensor
+
+        if _is_vision_tensor(prefix):
+            return True
         if _is_vllm_attention_prefix(prefix) and self.attn_precision == "bf16":
             return True
         lname = prefix.lower()
@@ -799,36 +803,68 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
             if not is_frank_target:
                 continue
 
-            # 1. Exact 1-to-1 match
-            direct_key = f"{mod_name}.weight"
-            if direct_key in frk1_objs:
-                tup = _extract_frk1_packed_tuple(frk1_objs[direct_key])
-                if tup is not None and _attach_preloaded_frk1_to_layer(mod, [tup]):
-                    attached_keys.add(direct_key)
+            # Candidate module names covering both CausalLM (`model.layers.*`) and
+            # multimodal VLM checkpoints (`model.language_model.layers.*`, e.g. MuseGlimmer).
+            cand_names = [mod_name]
+            if mod_name.startswith("model.") and not mod_name.startswith("model.language_model."):
+                cand_names.append("model.language_model." + mod_name[len("model.") :])
+
+            # 1. Exact 1-to-1 match (plus MuseGlimmer `.self_attn.output_gate_proj` -> `.self_attn.gate_proj`)
+            matched = False
+            for cname in cand_names:
+                direct_keys = [f"{cname}.weight"]
+                if cname.endswith(".self_attn.output_gate_proj"):
+                    direct_keys.append(cname[: -len("output_gate_proj")] + "gate_proj.weight")
+                for direct_key in direct_keys:
+                    if direct_key in frk1_objs:
+                        tup = _extract_frk1_packed_tuple(frk1_objs[direct_key])
+                        if tup is not None and _attach_preloaded_frk1_to_layer(mod, [tup]):
+                            attached_keys.add(direct_key)
+                            matched = True
+                            break
+                if matched:
+                    break
+            if matched:
                 continue
 
             # 2. vLLM fused QKVParallelLinear (`*.qkv_proj`) -> bit-exact concat of (q, k, v)
             parent, _, leaf = mod_name.rpartition(".")
             if leaf == "qkv_proj" and parent:
-                sib_keys = [f"{parent}.q_proj.weight", f"{parent}.k_proj.weight", f"{parent}.v_proj.weight"]
-                if all(sk in frk1_objs for sk in sib_keys):
-                    tups = [_extract_frk1_packed_tuple(frk1_objs[sk]) for sk in sib_keys]
-                    if all(t is not None for t in tups) and _attach_preloaded_frk1_to_layer(mod, tups):  # type: ignore[arg-type]
-                        attached_keys.update(sib_keys)
+                cand_parents = [parent]
+                if parent.startswith("model.") and not parent.startswith("model.language_model."):
+                    cand_parents.append("model.language_model." + parent[len("model.") :])
+                for cp in cand_parents:
+                    sib_keys = [f"{cp}.q_proj.weight", f"{cp}.k_proj.weight", f"{cp}.v_proj.weight"]
+                    if all(sk in frk1_objs for sk in sib_keys):
+                        tups = [_extract_frk1_packed_tuple(frk1_objs[sk]) for sk in sib_keys]
+                        if all(t is not None for t in tups) and _attach_preloaded_frk1_to_layer(mod, tups):  # type: ignore[arg-type]
+                            attached_keys.update(sib_keys)
+                            break
                 continue
 
             # 3. vLLM fused MergedColumnParallelLinear (`*.gate_up_proj`) -> bit-exact concat of (gate, up)
             if leaf == "gate_up_proj" and parent:
-                sib_keys = [f"{parent}.gate_proj.weight", f"{parent}.up_proj.weight"]
-                if all(sk in frk1_objs for sk in sib_keys):
-                    tups = [_extract_frk1_packed_tuple(frk1_objs[sk]) for sk in sib_keys]
-                    if all(t is not None for t in tups) and _attach_preloaded_frk1_to_layer(mod, tups):  # type: ignore[arg-type]
-                        attached_keys.update(sib_keys)
+                cand_parents = [parent]
+                if parent.startswith("model.") and not parent.startswith("model.language_model."):
+                    cand_parents.append("model.language_model." + parent[len("model.") :])
+                for cp in cand_parents:
+                    sib_keys = [f"{cp}.gate_proj.weight", f"{cp}.up_proj.weight"]
+                    if all(sk in frk1_objs for sk in sib_keys):
+                        tups = [_extract_frk1_packed_tuple(frk1_objs[sk]) for sk in sib_keys]
+                        if all(t is not None for t in tups) and _attach_preloaded_frk1_to_layer(mod, tups):  # type: ignore[arg-type]
+                            attached_keys.update(sib_keys)
+                            break
                 continue
+
+        from .hf_quantize import _is_vision_tensor
+
+        model_has_vision = bool(getattr(model, "has_vision", False) or hasattr(model, "vision_encoder") or hasattr(model, "vision_tower"))
 
         def _remaining_weights():
             for tname, obj in frk1_objs.items():
                 if tname in attached_keys:
+                    continue
+                if not model_has_vision and _is_vision_tensor(tname):
                     continue
                 yield from self._yield_weight_from_obj(tname, obj, target_dtype, tied_src, embed_name, lm_head_name)
 

@@ -1092,9 +1092,20 @@ def load_frank_model(
     # Prevent transformers from trying to tie meta weights before streaming
     orig_tie = bool(getattr(hf_config, "tie_word_embeddings", False))
     hf_config.tie_word_embeddings = False
+    if hasattr(hf_config, "text_config") and getattr(hf_config, "text_config", None) is not None:
+        orig_tie = bool(getattr(hf_config.text_config, "tie_word_embeddings", orig_tie))
+        hf_config.text_config.tie_word_embeddings = False
 
     with torch.device("meta"):
-        model = AutoModelForCausalLM.from_config(hf_config, torch_dtype=dtype)
+        try:
+            model = AutoModelForCausalLM.from_config(hf_config, torch_dtype=dtype)
+        except ValueError:
+            from transformers import AutoModel, AutoModelForImageTextToText
+
+            try:
+                model = AutoModelForImageTextToText.from_config(hf_config, torch_dtype=dtype)
+            except ValueError:
+                model = AutoModel.from_config(hf_config, torch_dtype=dtype)
 
     pending_biases: Dict[str, torch.Tensor] = {}
     k_proj_biases_live: Dict[str, Dict[str, Any]] = {}

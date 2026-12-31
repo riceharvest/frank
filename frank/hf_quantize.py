@@ -229,6 +229,34 @@ def _is_engram_or_ple(name: str) -> bool:
     return any(tok in lname for tok in _ENGRAM_PLE_KEYWORDS)
 
 
+def _is_vision_tensor(name: str) -> bool:
+    lname = name.lower()
+    return (
+        lname.startswith(("vision_tower.", "vision_encoder.", "vision_adapter.", "vision_projection.", "visual."))
+        or ".vision_tower." in lname
+        or ".vision_encoder." in lname
+        or ".vision_adapter." in lname
+        or ".vision_projection." in lname
+        or ".visual." in lname
+        or "perception_emb_norm" in lname
+    )
+
+
+def _uses_unit_offset_rmsnorm(model_type: str) -> bool:
+    mt = (model_type or "").lower()
+    return mt in (
+        "muse_glimmer",
+        "muse_glimmer_text",
+        "gemma",
+        "gemma2",
+        "gemma3",
+        "gemma3_text",
+        "gemma4",
+        "gemma4_text",
+        "recurrent_gemma",
+    )
+
+
 def _is_attention_projection(mod_name: str) -> bool:
     leaf = mod_name.lower().rsplit(".", 1)[-1]
     return leaf in _ATTN_PROJ_LEAVES
@@ -566,7 +594,7 @@ def detect_hf_architecture(model: nn.Module) -> DetectedHFArchitecture:
         candidates = (
             ("input_layernorm", "ln_1", "attn_norm", "operator_norm")
             if kind == "qkv"
-            else ("post_attention_layernorm", "ln_2", "ffn_norm")
+            else ("pre_feedforward_layernorm", "post_attention_layernorm", "ln_2", "ffn_norm")
         )
         for cand in candidates:
             full = f"{layer_prefix}.{cand}" if layer_prefix else cand
@@ -597,7 +625,14 @@ def detect_hf_architecture(model: nn.Module) -> DetectedHFArchitecture:
                     group_preceding_norm[gid] = pnorm
 
         # V-O pair for RoPE-free ManifoldKV R_v absorption
-        if "v_proj" in leaves and "o_proj" in leaves:
+        # Skip layers with elementwise output gating (e.g. MuseGlimmer self_attn.gate_proj),
+        # since elementwise sigmoid(gate) * (attn_out @ R_v) does not commute with R_v.
+        if (
+            "v_proj" in leaves
+            and "o_proj" in leaves
+            and "gate_proj" not in leaves
+            and "output_gate_proj" not in leaves
+        ):
             v_mod = named_mods[leaves["v_proj"]]
             o_mod = named_mods[leaves["o_proj"]]
             lidx = _extract_layer_index(parent)
@@ -1758,8 +1793,11 @@ def quantize_hf_model(
             if not all(work_params[m].shape[1] == k_dim for m in present):
                 continue
 
+            unit_offset_norm = _uses_unit_offset_rmsnorm(arch.model_type)
             w_cat = torch.cat([work_params[m].to(device=dev, dtype=torch.float32) for m in present], dim=0)
-            gamma_dev = gamma.to(device=dev, dtype=torch.float32)
+            gamma_fp32 = gamma.to(torch.float32)
+            eff_gamma = (1.0 + gamma_fp32) if unit_offset_norm else gamma_fp32
+            gamma_dev = eff_gamma.to(device=dev, dtype=torch.float32)
             d_shared = compute_rmsnorm_proxy_diag(gamma_dev, w_cat)
             sg_base = compute_shared_s_global([w_cat])
             err_base = (w_cat - quantize_nvfp4(w_cat, s_global=sg_base).dequantize()).pow(2).mean().item()
@@ -1770,11 +1808,12 @@ def quantize_hf_model(
 
             if err_d < err_base:
                 d_shared_cpu = d_shared.to("cpu")
-                folded_gamma = (gamma.to(torch.float32) / d_shared_cpu).to(gamma.dtype)
+                folded_eff = eff_gamma / d_shared_cpu
+                folded_gamma = (folded_eff - 1.0 if unit_offset_norm else folded_eff).to(gamma.dtype)
                 # R141 guard: verify folded norm scales are exact FP16/BF16/FP32 and NOT binarized
                 is_non_unit = not torch.allclose(d_shared_cpu, torch.ones_like(d_shared_cpu), atol=1e-5)
                 if is_non_unit:
-                    assert_non_binarized_in_scales(folded_gamma, folded_d_is_non_unit=True)
+                    assert_non_binarized_in_scales(folded_eff.to(gamma.dtype), folded_d_is_non_unit=True)
                     folded_d_is_non_unit = True
                 work_params[pnorm_name] = folded_gamma
                 for m in present:
@@ -2817,13 +2856,14 @@ def _detect_architecture_from_safetensors(
     reader: SafetensorsShardReader,
 ) -> DetectedHFArchitecture:
     """Detect HF model architecture strictly from config + safetensors headers (0 weight bytes loaded)."""
-    model_type = str(getattr(config, "model_type", "unknown")).lower()
-    hidden_size = int(getattr(config, "hidden_size", 0) or getattr(config, "n_embd", 0) or 0)
-    num_q_heads = int(getattr(config, "num_attention_heads", 0) or getattr(config, "n_head", 0) or 0)
-    num_kv_heads = int(getattr(config, "num_key_value_heads", 0) or num_q_heads)
-    head_dim = int(getattr(config, "head_dim", 0) or (hidden_size // num_q_heads if num_q_heads else 0))
-    vocab_size = int(getattr(config, "vocab_size", 0) or 0)
-    num_layers = int(getattr(config, "num_hidden_layers", 0) or getattr(config, "n_layer", 0) or 0)
+    text_cfg = getattr(config, "text_config", None) or config
+    model_type = str(getattr(config, "model_type", None) or getattr(text_cfg, "model_type", "unknown")).lower()
+    hidden_size = int(getattr(text_cfg, "hidden_size", 0) or getattr(text_cfg, "n_embd", 0) or 0)
+    num_q_heads = int(getattr(text_cfg, "num_attention_heads", 0) or getattr(text_cfg, "n_head", 0) or 0)
+    num_kv_heads = int(getattr(text_cfg, "num_key_value_heads", 0) or num_q_heads)
+    head_dim = int(getattr(text_cfg, "head_dim", 0) or (hidden_size // num_q_heads if num_q_heads else 0))
+    vocab_size = int(getattr(text_cfg, "vocab_size", 0) or 0)
+    num_layers = int(getattr(text_cfg, "num_hidden_layers", 0) or getattr(text_cfg, "n_layer", 0) or 0)
 
     all_keys = sorted(reader.weight_map.keys())
     param_keys = [
@@ -2854,12 +2894,19 @@ def _detect_architecture_from_safetensors(
             if hidden_size == 0:
                 hidden_size = int(sh[1])
 
-    for cand in ("model.norm", "transformer.ln_f", "model.final_layernorm", "backbone.norm_f", "norm"):
+    for cand in (
+        "model.language_model.norm",
+        "model.norm",
+        "transformer.ln_f",
+        "model.final_layernorm",
+        "backbone.norm_f",
+        "norm",
+    ):
         if f"{cand}.weight" in reader.weight_map:
             final_norm_name = cand
             break
 
-    tie_cfg = bool(getattr(config, "tie_word_embeddings", False))
+    tie_cfg = bool(getattr(text_cfg, "tie_word_embeddings", getattr(config, "tie_word_embeddings", False)))
     tie_word_embeddings = False
     if embed_tokens_name is not None:
         if lm_head_name is None and tie_cfg:
@@ -2892,6 +2939,8 @@ def _detect_architecture_from_safetensors(
         return False
 
     for k in param_keys:
+        if _is_vision_tensor(k):
+            continue
         lidx = _extract_layer_index(k)
         if lidx is not None:
             max_layer_idx = max(max_layer_idx, lidx)
@@ -2951,7 +3000,7 @@ def _detect_architecture_from_safetensors(
         candidates = (
             ("input_layernorm", "ln_1", "attn_norm", "operator_norm")
             if kind == "qkv"
-            else ("post_attention_layernorm", "ln_2", "ffn_norm")
+            else ("pre_feedforward_layernorm", "post_attention_layernorm", "ln_2", "ffn_norm")
         )
         for cand in candidates:
             full = f"{layer_prefix}.{cand}.weight" if layer_prefix else f"{cand}.weight"
@@ -2976,7 +3025,12 @@ def _detect_architecture_from_safetensors(
                     norm_claim_count[pnorm] = norm_claim_count.get(pnorm, 0) + 1
                     group_preceding_norm[gid] = pnorm
 
-        if "v_proj" in leaves and "o_proj" in leaves:
+        if (
+            "v_proj" in leaves
+            and "o_proj" in leaves
+            and "gate_proj" not in leaves
+            and "output_gate_proj" not in leaves
+        ):
             v_sh = reader.shapes[f"{leaves['v_proj']}.weight"]
             o_sh = reader.shapes[f"{leaves['o_proj']}.weight"]
             lidx = _extract_layer_index(parent)
@@ -3395,6 +3449,9 @@ def quantize_hf_model_streaming(
     layer_keys: Dict[int, List[str]] = {i: [] for i in range(arch.num_layers)}
     non_layer_keys: List[str] = []
     for k in all_param_keys:
+        if _is_vision_tensor(k):
+            non_layer_keys.append(k)
+            continue
         lidx = _extract_layer_index(k)
         if lidx is not None and lidx in layer_keys:
             layer_keys[lidx].append(k)
@@ -3458,18 +3515,35 @@ def quantize_hf_model_streaming(
             device=torch.device("cpu"),
         )
         with torch.device("meta"):
-            meta_model = AutoModelForCausalLM.from_config(config)
-        attn_impl = str(getattr(meta_model.config, "_attn_implementation", "sdpa") or "sdpa")
+            try:
+                meta_model = AutoModelForCausalLM.from_config(config)
+            except ValueError:
+                from transformers import AutoModel, AutoModelForImageTextToText
+
+                try:
+                    meta_model = AutoModelForImageTextToText.from_config(config)
+                except ValueError:
+                    meta_model = AutoModel.from_config(config)
+        text_cfg = getattr(config, "text_config", None) or config
+        attn_impl = str(
+            getattr(text_cfg, "_attn_implementation", None)
+            or getattr(meta_model.config, "_attn_implementation", "sdpa")
+            or "sdpa"
+        )
         meta_base = (
             getattr(meta_model, "model", None)
             or getattr(meta_model, "transformer", None)
             or getattr(meta_model, "backbone", None)
         )
+        if meta_base is not None and hasattr(meta_base, "language_model"):
+            meta_base = getattr(meta_base, "language_model")
         if meta_base is not None:
             meta_layers = getattr(meta_base, "layers", None) or getattr(meta_base, "h", None)
-            rotary_emb = _instantiate_streaming_rotary(meta_base, config, dev)
-        # Infer exact layer prefix (e.g. "model.layers.{i}" or "transformer.h.{i}") from keys
+            rotary_emb = _instantiate_streaming_rotary(meta_base, text_cfg, dev)
+        # Infer exact layer prefix (e.g. "model.layers.{i}" or "model.language_model.layers.{i}") from non-vision keys
         for k in all_param_keys:
+            if _is_vision_tensor(k):
+                continue
             m = _LAYER_INDEX_RE.search(k)
             if m is not None:
                 pref_before = k[: m.end() - 1]  # ends right before '.' after index
@@ -3482,10 +3556,19 @@ def quantize_hf_model_streaming(
             emb_loaded = reader.load_tensors([embed_weight_name], target_dtype=dtype)
             _record_loaded_batch(emb_loaded)
             emb_w = emb_loaded[embed_weight_name].to(device=dev, dtype=dtype)
+            meta_emb = getattr(meta_base, "embed_tokens", None) if meta_base is not None else None
+            emb_mod = None
+            if meta_emb is not None:
+                try:
+                    emb_mod = copy.deepcopy(meta_emb).to_empty(device=dev).eval()
+                    emb_mod.load_state_dict({"weight": emb_w}, strict=False, assign=True)
+                except Exception:
+                    emb_mod = None
             with torch.no_grad():
                 for ids in calib_batches:
-                    hidden_list.append(F.embedding(ids.to(dev), emb_w).detach().to("cpu"))
-            del emb_w, emb_loaded
+                    h_emb = emb_mod(ids.to(dev)) if emb_mod is not None else F.embedding(ids.to(dev), emb_w)
+                    hidden_list.append(h_emb.detach().to("cpu"))
+            del emb_mod, emb_w, emb_loaded
             if dev.type == "cuda":
                 torch.cuda.empty_cache()
 
@@ -3671,8 +3754,9 @@ def quantize_hf_model_streaming(
                     t1_sz = min(v - t0_sz, min(32768, v // 2))
                     t1_mode = "nvfp4" if q_mode == FrankMode.MODE_N_NVFP4 else "int4"
                     t2_n16 = 48
+                lm_src = w.cpu() if w.numel() > 250_000_000 else w.to(device=dev, dtype=torch.float32)
                 lm_q = quantize_zipf_mckp_vocab(
-                    w.to(device=dev, dtype=torch.float32),
+                    lm_src,
                     unispec_hot_vocab_ids=hot_vocab_ids,
                     tier0_size=t0_sz,
                     tier1_size=t1_sz,
@@ -4056,12 +4140,17 @@ def quantize_hf_model_streaming(
             x_ref_layer: Dict[str, torch.Tensor] = {}
             if calib_mode_norm == "full" and meta_layers is not None and lidx < len(meta_layers) and hidden_list:
                 layer_prefix = layer_prefix_template.format(i=lidx)
+                text_cfg_l = getattr(config, "text_config", None) or config
+                layer_rope_thetas = getattr(text_cfg_l, "layer_rope_theta", None)
+                layer_rot = rotary_emb
+                if isinstance(layer_rope_thetas, (list, tuple)) and lidx < len(layer_rope_thetas) and not layer_rope_thetas[lidx]:
+                    layer_rot = None
                 hidden_list, x_ref_layer = _run_streaming_decoder_layer_forward(
                     meta_layers[lidx],
                     layer_prefix=layer_prefix,
                     layer_params=layer_params,
                     hidden_list=hidden_list,
-                    rotary_emb=rotary_emb,
+                    rotary_emb=layer_rot,
                     target_linear_names=quant_linears_by_layer.get(lidx, ()),
                     dev=dev,
                     dtype=dtype,
@@ -4121,10 +4210,13 @@ def quantize_hf_model_streaming(
                         if present and gamma.ndim == 1 and gamma.numel() == int(layer_params[present[0]].shape[1]):
                             k_dim = int(layer_params[present[0]].shape[1])
                             if all(layer_params[m].shape[1] == k_dim for m in present):
+                                unit_offset_norm = _uses_unit_offset_rmsnorm(arch.model_type)
                                 w_cat = torch.cat(
                                     [layer_params[m].to(device=dev, dtype=torch.float32) for m in present], dim=0
                                 )
-                                gamma_dev = gamma.to(device=dev, dtype=torch.float32)
+                                gamma_fp32 = gamma.to(torch.float32)
+                                eff_gamma = (1.0 + gamma_fp32) if unit_offset_norm else gamma_fp32
+                                gamma_dev = eff_gamma.to(device=dev, dtype=torch.float32)
                                 d_shared = compute_rmsnorm_proxy_diag(gamma_dev, w_cat)
                                 sg_base = compute_shared_s_global([w_cat])
                                 err_base = (w_cat - quantize_nvfp4(w_cat, s_global=sg_base).dequantize()).pow(2).mean().item()
@@ -4134,12 +4226,17 @@ def quantize_hf_model_streaming(
                                 err_d = (w_cat - w_cat_d_hat).pow(2).mean().item()
                                 if err_d < err_base:
                                     d_shared_cpu = d_shared.to("cpu")
-                                    folded_gamma = (gamma.to(torch.float32) / d_shared_cpu).to(gamma.dtype)
+                                    folded_eff = eff_gamma / d_shared_cpu
+                                    folded_gamma = (
+                                        folded_eff - 1.0 if unit_offset_norm else folded_eff
+                                    ).to(gamma.dtype)
                                     is_non_unit = not torch.allclose(
                                         d_shared_cpu, torch.ones_like(d_shared_cpu), atol=1e-5
                                     )
                                     if is_non_unit:
-                                        assert_non_binarized_in_scales(folded_gamma, folded_d_is_non_unit=True)
+                                        assert_non_binarized_in_scales(
+                                            folded_eff.to(gamma.dtype), folded_d_is_non_unit=True
+                                        )
                                         folded_d_is_non_unit = True
                                     layer_params[pnorm_name] = folded_gamma
                                     for m in present:
@@ -4173,6 +4270,11 @@ def quantize_hf_model_streaming(
                     del qobj
 
             # Release ALL layer `lidx` tensors immediately -> strictly O(1 layer) RAM/VRAM!
+            if verbose and ((lidx + 1) % 4 == 0 or lidx == 0 or lidx == arch.num_layers - 1):
+                print(
+                    f"  [streaming layer {lidx+1}/{arch.num_layers}] elapsed={time.perf_counter()-t_start:.1f}s",
+                    flush=True,
+                )
             layer_params.clear()
             layer_fp8_pt.clear()
             x_ref_layer.clear()

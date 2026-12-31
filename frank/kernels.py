@@ -1988,8 +1988,8 @@ def fast_nvfp4_gemm(
     has_bias = bias is not None
     b_ptr = bias if has_bias else _get_dummy_tensor(x2d.device, x2d.dtype)
     block_m = 16 if m <= 16 else (32 if m <= 32 else 64)
-    block_n = 32 if m <= 16 else 64
-    block_k = 64 if (k % 64 == 0) else 32
+    block_n = 64 if (n >= 4096 or m > 16) else 32
+    block_k = 128 if (n >= 4096 and k % 128 == 0) else (64 if (k % 64 == 0) else 32)
     split_k = _select_split_k(m, n, k, block_k)
     grid = ((m + block_m - 1) // block_m, (n + block_n - 1) // block_n, split_k)
     if split_k == 1:
@@ -2079,9 +2079,9 @@ def fast_int4_gemm(
     has_bias = bias is not None
     b_ptr = bias if has_bias else _get_dummy_tensor(x2d.device, x2d.dtype)
     block_m = 16 if m <= 16 else (32 if m <= 32 else 64)
-    block_n = 32 if m <= 16 else 64
+    block_n = 64 if (n >= 4096 or m > 16) else 32
     gs = int(group_size)
-    block_k = 64 if (gs >= 64 and k % 64 == 0) else 32
+    block_k = 128 if (n >= 4096 and gs >= 128 and k % 128 == 0) else (64 if (gs >= 64 and k % 64 == 0) else 32)
     split_k = _select_split_k(m, n, k, block_k)
     grid = ((m + block_m - 1) // block_m, (n + block_n - 1) // block_n, split_k)
     if split_k == 1:
@@ -2178,8 +2178,8 @@ def fast_mxfp4_gemm(
     has_bias = bias is not None
     b_ptr = bias if has_bias else _get_dummy_tensor(x2d.device, x2d.dtype)
     block_m = 16 if m <= 16 else (32 if m <= 32 else 64)
-    block_n = 32 if m <= 16 else 64
-    block_k = 64 if (k % 64 == 0) else 32
+    block_n = 64 if (n >= 4096 or m > 16) else 32
+    block_k = 128 if (n >= 4096 and k % 128 == 0) else (64 if (k % 64 == 0) else 32)
     split_k = _select_split_k(m, n, k, block_k)
     grid = ((m + block_m - 1) // block_m, (n + block_n - 1) // block_n, split_k)
     if split_k == 1:
@@ -2400,8 +2400,8 @@ def fast_fp8_row_gemm(
     b_ptr = bias if has_bias else _get_dummy_tensor(x2d.device, x2d.dtype)
     w_u8 = w_fp8.view(torch.uint8) if w_fp8.dtype != torch.uint8 else w_fp8
     block_m = 16 if m <= 16 else (32 if m <= 32 else 64)
-    block_n = 32 if m <= 16 else 64
-    block_k = 64 if (k % 64 == 0) else 32
+    block_n = 64 if (n >= 4096 or m > 16) else 32
+    block_k = 128 if (n >= 4096 and k % 128 == 0) else (64 if (k % 64 == 0) else 32)
     split_k = _select_split_k(m, n, k, block_k)
     grid = ((m + block_m - 1) // block_m, (n + block_n - 1) // block_n, split_k)
     if split_k == 1:

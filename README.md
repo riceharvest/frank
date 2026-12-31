@@ -62,7 +62,10 @@ Receipt JSONs: [`results/rtx3060_post_fix_vllm_and_kernels.json`](results/rtx306
 | **L5** | Floors: `FP32` routers/norms, strict `BF16` QSA/PLE/`ssm_beta_alpha`, `>=FP8` spine/drafters | 80K indexer saturation, router flips, GDN & HC collapse |
 | **L6** | Bit-exact `0.0` diff across `M=1` decode and `M=2..16` verify (unified FP32 acc) | Silent speculative-decoding rejection spikes |
 
-> **30B / 35B Status:** Figure 3b plots published external [KIndex](https://kindex.kaitchup.com/) baselines (`2026-12-30` snapshot) showing why `Frank` exists: every published hardware-FP4 checkpoint on `Muse-Glimmer-1.5-30B` (`29.5–84.0`) and `Qwen4-35B-A3B` (`43.8–87.6`) falls below the `90` KaiBrix Excellent bar. `Frank` `--streaming` Colab quantization & head-to-head receipts on 30B/35B are **currently in progress** — zero 30B/35B Frank numbers are claimed or extrapolated here until verified JSON receipts land in `results/`.
+> **30B Colab L4 (`meta-models/Muse-Glimmer-1.5-30B`) Preliminary Receipts ([`results/colab_l4_muse30b_prelim.json`](results/colab_l4_muse30b_prelim.json)):**
+> - **30B Triton MLP kernels (`BLOCK_K=128, BLOCK_N=64`, L4 `sm_89`, `[19968×6656]`):** `Frank NVFP4` hits **`398–408 µs`** (`2.57–2.65×` faster than `1,023–1,082 µs` BF16 at `M=1, 4, 16`) and `Frank INT4` hits **`357–372 µs`** (**`2.80–2.99×`** BF16 across `M=1..16`).
+> - **Exact `O(1 layer)` BF16-teacher baselines (`1,536` tok, `ppl_ref=2.5334`, floor `0.17 mnat`):** `FP8-row` `1.35 mnat` (`98.57%` top-1) · `RTN NVFP4` `15.56 mnat` (`96.35%`) · live KIndex competitor **`AWQ-W4A16`** (`stelterlab/Muse-Glimmer-1.5-30B-W4A16-AWQ`, KIndex `84.4`) **`19.80 mnat`** (`dPPL +1.374%`; live `vLLM 0.36.0` Marlin speed `15.51 / 58.78 / 114.03 / 206.59 tok/s` at `B=1/4/8/16`, `75.0 ms` TTFT, `17.59 GiB`).
+> - **Frank 30B streaming status:** Zero-calibration `online` `max-compress` (`13.37 GB`, `4.25 bpw`) measured `46.53 mnat` (showing why Path-B calibration is required on dense 30B). Our newly landed `64×`-faster lazy-batch 128-col Woodbury Schur solver (`2.82 s` per `[19968×6656]` MLP projection, **`4.02×` lower output MSE than `RTN NVFP4`**) + GPU-chunked `mode_c` (`500×` faster on `V=202K`) is currently completing the full 52-layer Path-B checkpoint and live `vLLM` head-to-head speed run vs Marlin `AWQ-W4A16`.
 
 ---
 

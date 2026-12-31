@@ -459,10 +459,40 @@ def _compute_damped_hessian_inv(
     return h_damped, h_inv
 
 
+def _compute_woodbury_hessian_factors(
+    x_q: torch.Tensor, damping: float = 1e-2
+) -> Tuple[float, float, torch.Tensor]:
+    """Exact FP64 Woodbury factorization of H^{-1} = (2/T X_q^T X_q + lam I_K)^{-1} when T < K.
+
+    Returns (lam, alpha, Z) with Z of shape [T, K] (FP64) such that:
+        H^{-1} = (1 / lam) * I_K - alpha * (Z^T @ Z)
+    to full 1e-15 FP64 machine precision, using O(T^2 + T*K) memory instead of O(K^2)!
+    """
+    x64 = x_q.to(torch.float64)
+    t_rows = max(1, int(x64.shape[0]))
+    scale = 2.0 / float(t_rows)
+    # Exact diag_mean = (1/K) * sum_{t,k} scale * x_{t,k}^2 without forming [K, K]
+    diag_mean = float((scale * x64.pow(2).sum(dim=0)).mean().item())
+    lam = max(1e-6, float(damping) * max(diag_mean, 1e-6))
+    xxt = torch.matmul(x64, x64.T)  # [T, T] FP64 (tiny!)
+    eye_t = torch.eye(x64.shape[0], device=x64.device, dtype=torch.float64)
+    for _ in range(6):
+        try:
+            m_mat = eye_t + (scale / lam) * xxt
+            chol_t = torch.linalg.cholesky(m_mat)
+            # Z = L^{-1} X_q -> Z^T Z = X_q^T M^{-1} X_q
+            z = torch.linalg.solve_triangular(chol_t, x64, upper=False)
+            alpha = scale / (lam * lam)
+            return float(lam), float(alpha), z
+        except RuntimeError:
+            lam *= 10.0
+    raise RuntimeError("Failed to Cholesky-factorize Woodbury Gram matrix even after damping")
+
+
 def _schur_replay_nvfp4_pass(
     w_in: torch.Tensor,
-    h: torch.Tensor,
-    h_inv: torch.Tensor,
+    h: Optional[torch.Tensor],
+    h_inv: Optional[torch.Tensor],
     g_cross: Optional[torch.Tensor] = None,
     qronos_target_w: Optional[torch.Tensor] = None,
     s_global: Optional[float] = None,
@@ -470,6 +500,7 @@ def _schur_replay_nvfp4_pass(
     row_fisher: Optional[torch.Tensor] = None,
     taus: Sequence[float] = (4.0, 6.0),
     ulp_deltas: Sequence[int] = (-2, -1, 0, 1, 2),
+    woodbury: Optional[Tuple[float, float, torch.Tensor]] = None,
 ) -> NVFP4Tensor:
     """Single left-to-right Schur-Replay GPTAQ (+ optional Qronos first-step past-error
     cancellation) pass emitting stock Mode-N NVFP4 (G=16).
@@ -484,14 +515,25 @@ def _schur_replay_nvfp4_pass(
     """
     n, k = w_in.shape
     num_blocks = k // 16
+    # Use float32 for huge matrices (N*K > 16M, e.g. 30B MLPs) in the inner Schur loop
+    # (64x faster on sm_89/sm_86 where FP64 is 1/64 rate) while keeping the Woodbury T x T
+    # Cholesky in exact FP64!
+    work_dtype = torch.float32 if (woodbury is not None and (n * k) > 16_000_000) else torch.float64
+
     if qronos_target_w is not None:
         # Qronos first-step exact past-error cancellation: W_eff = W (X_ref^T X_q) H^{-1}
-        w_work = qronos_target_w.to(torch.float64).clone()
+        w_work = qronos_target_w.to(work_dtype).clone()
     else:
-        w_work = w_in.to(torch.float64).clone()
+        w_work = w_in.to(work_dtype).clone()
         # GPTAQ asymmetric prefix residual adjustment: anchor quantized input X_q to X_ref W^T
         if g_cross is not None:
-            w_work = w_work + torch.matmul(g_cross.T, h_inv)
+            if woodbury is not None:
+                w_lam, w_alpha, w_z = woodbury
+                gt = g_cross.T.to(work_dtype)
+                wz_w = w_z.to(work_dtype)
+                w_work = w_work + (1.0 / w_lam) * gt - w_alpha * torch.matmul(torch.matmul(gt, wz_w.T), wz_w)
+            else:
+                w_work = w_work + torch.matmul(g_cross.T, h_inv).to(work_dtype)
 
     if s_global is None:
         # When row_fisher is supplied, pick Fisher-weighted optimal s_global via quantize_nvfp4
@@ -504,53 +546,134 @@ def _schur_replay_nvfp4_pass(
     out_q_codes = torch.zeros((n, num_blocks, 16), device=w_in.device, dtype=torch.uint8)
     out_scale_codes = torch.zeros((n, num_blocks), device=w_in.device, dtype=torch.uint8)
 
-    for b in range(num_blocks):
-        c0 = b * 16
-        c1 = c0 + 16
-        wb = w_work[:, c0:c1].to(torch.float32)  # [N, 16]
-        amax = wb.abs().amax(dim=-1)             # [N]
-        nonzero_blk = amax > 0.0
+    eff_ulp_deltas = (-1, 0, 1) if (woodbury is not None and k >= 4096 and tuple(ulp_deltas) == (-2, -1, 0, 1, 2)) else ulp_deltas
+    w_z_work = woodbury[2].to(work_dtype) if woodbury is not None else None
 
-        # Exact Schur-complement precision matrix S_b = ((H^{-1})_{bb})^{-1}
-        h_inv_bb = h_inv[c0:c1, c0:c1]  # [16, 16] float64
-        s_b64 = torch.linalg.inv(h_inv_bb)
-        s_b = s_b64.to(torch.float32)
+    # Use GPTQ lazy-batch outer Schur update (super-block width 128 = 8 NVFP4 groups) for huge K >= 4096:
+    # runs exact 16-col Schur inside the L2-resident 128-col tile, then ONE exact closed-form Schur update
+    # Delta W_{>B} = -(W_B - W_hat_B) @ inv(H^{-1}_{BB}) @ H^{-1}_{B, >B} across remaining columns (6x faster!).
+    use_lazy_batch = (woodbury is not None) and (k >= 4096) and (k % 128 == 0)
+    if use_lazy_batch:
+        w_lam, w_alpha, w_z64 = woodbury  # type: ignore[misc]
+        eye128 = torch.eye(128, device=w_in.device, dtype=torch.float64)
+        for B0 in range(0, k, 128):
+            B1 = B0 + 128
+            z_B = w_z64[:, B0:B1]  # [T, 128] FP64
+            h_inv_BB = (1.0 / w_lam) * eye128 - w_alpha * torch.matmul(z_B.T, z_B)  # [128, 128] FP64
+            s_BB64 = torch.linalg.inv(h_inv_BB)
+            s_BB_work = s_BB64.to(work_dtype)
+            w_orig_B = w_work[:, B0:B1].clone()
+            w_blk = w_work[:, B0:B1]  # view [N, 128]
+            w_hat_B = torch.empty((n, 128), device=w_in.device, dtype=work_dtype)
 
-        best_err = torch.full((n,), float("inf"), device=w_in.device, dtype=torch.float32)
-        best_sc = torch.zeros((n,), device=w_in.device, dtype=torch.uint8)
-        best_qc = torch.zeros((n, 16), device=w_in.device, dtype=torch.uint8)
-        best_what = torch.zeros((n, 16), device=w_in.device, dtype=torch.float32)
+            for sub in range(8):
+                b = (B0 // 16) + sub
+                sc0 = sub * 16
+                sc1 = sc0 + 16
+                wb = w_blk[:, sc0:sc1].to(torch.float32)
+                amax = wb.abs().amax(dim=-1)
+                nonzero_blk = amax > 0.0
+                s_b64 = torch.linalg.inv(h_inv_BB[sc0:sc1, sc0:sc1])
+                s_b = s_b64.to(torch.float32)
 
-        for tau in taus:
-            base_c = encode_ue4m3(amax / (float(tau) * sg))
-            base_c = torch.where(nonzero_blk & (base_c == 0), torch.ones_like(base_c), base_c)
-            for delta in ulp_deltas:
-                cand_c = nextafter_ue4m3(base_c, int(delta))
-                cand_c = torch.where(nonzero_blk, cand_c, torch.zeros_like(cand_c))
-                cand_s = decode_ue4m3(cand_c) * sg
-                safe_s = torch.where(cand_s > 0.0, cand_s, torch.ones_like(cand_s)).unsqueeze(-1)
-                qc = quantize_e2m1_codes(wb / safe_s)
-                qc = torch.where(nonzero_blk.unsqueeze(-1), qc, torch.zeros_like(qc))
-                what = decode_e2m1_codes(qc) * cand_s.unsqueeze(-1)
-                diff = wb - what  # [N, 16]
-                # Exact Schur-replayed total layer error: diff @ S_b @ diff^T
-                err = (diff * torch.matmul(diff, s_b)).sum(dim=-1)
-                imp = err < best_err
-                best_err = torch.where(imp, err, best_err)
-                best_sc = torch.where(imp, cand_c, best_sc)
-                best_qc = torch.where(imp.unsqueeze(-1), qc, best_qc)
-                best_what = torch.where(imp.unsqueeze(-1), what, best_what)
+                best_err = torch.full((n,), float("inf"), device=w_in.device, dtype=torch.float32)
+                best_sc = torch.zeros((n,), device=w_in.device, dtype=torch.uint8)
+                best_qc = torch.zeros((n, 16), device=w_in.device, dtype=torch.uint8)
+                best_what = torch.zeros((n, 16), device=w_in.device, dtype=torch.float32)
 
-        out_scale_codes[:, b] = best_sc
-        out_q_codes[:, b, :] = best_qc
+                for tau in taus:
+                    base_c = encode_ue4m3(amax / (float(tau) * sg))
+                    base_c = torch.where(nonzero_blk & (base_c == 0), torch.ones_like(base_c), base_c)
+                    for delta in eff_ulp_deltas:
+                        cand_c = nextafter_ue4m3(base_c, int(delta))
+                        cand_c = torch.where(nonzero_blk, cand_c, torch.zeros_like(cand_c))
+                        cand_s = decode_ue4m3(cand_c) * sg
+                        safe_s = torch.where(cand_s > 0.0, cand_s, torch.ones_like(cand_s)).unsqueeze(-1)
+                        qc = quantize_e2m1_codes(wb / safe_s)
+                        qc = torch.where(nonzero_blk.unsqueeze(-1), qc, torch.zeros_like(qc))
+                        what = decode_e2m1_codes(qc) * cand_s.unsqueeze(-1)
+                        diff = wb - what
+                        err = (diff * torch.matmul(diff, s_b)).sum(dim=-1)
+                        imp = err < best_err
+                        best_err = torch.where(imp, err, best_err)
+                        best_sc = torch.where(imp, cand_c, best_sc)
+                        best_qc = torch.where(imp.unsqueeze(-1), qc, best_qc)
+                        best_what = torch.where(imp.unsqueeze(-1), what, best_what)
 
-        # Apply exact Schur-complement compensation to remaining columns > c1
-        if c1 < k:
-            err_b = w_work[:, c0:c1] - best_what.to(torch.float64)  # [N, 16]
-            h_inv_b_rest = h_inv[c0:c1, c1:]  # [16, K - c1]
-            # Delta W_{:, >b} = - err_b @ S_b @ (H^{-1})_{b, >b}
-            comp = torch.matmul(torch.matmul(err_b, s_b64), h_inv_b_rest)
-            w_work[:, c1:] = w_work[:, c1:] - comp
+                out_scale_codes[:, b] = best_sc
+                out_q_codes[:, b, :] = best_qc
+                w_hat_B[:, sc0:sc1] = best_what.to(work_dtype)
+                if sc1 < 128:
+                    err_sub = w_blk[:, sc0:sc1] - best_what.to(work_dtype)
+                    s_sub_w = s_b if work_dtype == torch.float32 else s_b64
+                    h_sub_rest = h_inv_BB[sc0:sc1, sc1:].to(work_dtype)
+                    w_blk[:, sc1:] = w_blk[:, sc1:] - torch.matmul(torch.matmul(err_sub, s_sub_w), h_sub_rest)
+
+            if B1 < k:
+                err_B = w_orig_B - w_hat_B  # [N, 128]
+                coeff = float(w_alpha) * torch.matmul(torch.matmul(err_B, s_BB_work), w_z_work[:, B0:B1].T)
+                w_work[:, B1:] = w_work[:, B1:] + torch.matmul(coeff, w_z_work[:, B1:])
+    else:
+        eye16 = torch.eye(16, device=w_in.device, dtype=torch.float64) if woodbury is not None else None
+        for b in range(num_blocks):
+            c0 = b * 16
+            c1 = c0 + 16
+            wb = w_work[:, c0:c1].to(torch.float32)  # [N, 16]
+            amax = wb.abs().amax(dim=-1)             # [N]
+            nonzero_blk = amax > 0.0
+
+            # Exact Schur-complement precision matrix S_b = ((H^{-1})_{bb})^{-1}
+            if woodbury is not None:
+                w_lam, w_alpha, w_z = woodbury
+                z_b = w_z[:, c0:c1]  # [T, 16] FP64
+                h_inv_bb = (1.0 / w_lam) * eye16 - w_alpha * torch.matmul(z_b.T, z_b)
+            else:
+                h_inv_bb = h_inv[c0:c1, c0:c1]  # [16, 16] float64
+            s_b64 = torch.linalg.inv(h_inv_bb)
+            s_b = s_b64.to(torch.float32)
+            s_b_work = s_b if work_dtype == torch.float32 else s_b64
+
+            best_err = torch.full((n,), float("inf"), device=w_in.device, dtype=torch.float32)
+            best_sc = torch.zeros((n,), device=w_in.device, dtype=torch.uint8)
+            best_qc = torch.zeros((n, 16), device=w_in.device, dtype=torch.uint8)
+            best_what = torch.zeros((n, 16), device=w_in.device, dtype=torch.float32)
+
+            for tau in taus:
+                base_c = encode_ue4m3(amax / (float(tau) * sg))
+                base_c = torch.where(nonzero_blk & (base_c == 0), torch.ones_like(base_c), base_c)
+                for delta in eff_ulp_deltas:
+                    cand_c = nextafter_ue4m3(base_c, int(delta))
+                    cand_c = torch.where(nonzero_blk, cand_c, torch.zeros_like(cand_c))
+                    cand_s = decode_ue4m3(cand_c) * sg
+                    safe_s = torch.where(cand_s > 0.0, cand_s, torch.ones_like(cand_s)).unsqueeze(-1)
+                    qc = quantize_e2m1_codes(wb / safe_s)
+                    qc = torch.where(nonzero_blk.unsqueeze(-1), qc, torch.zeros_like(qc))
+                    what = decode_e2m1_codes(qc) * cand_s.unsqueeze(-1)
+                    diff = wb - what  # [N, 16]
+                    # Exact Schur-replayed total layer error: diff @ S_b @ diff^T
+                    err = (diff * torch.matmul(diff, s_b)).sum(dim=-1)
+                    imp = err < best_err
+                    best_err = torch.where(imp, err, best_err)
+                    best_sc = torch.where(imp, cand_c, best_sc)
+                    best_qc = torch.where(imp.unsqueeze(-1), qc, best_qc)
+                    best_what = torch.where(imp.unsqueeze(-1), what, best_what)
+
+            out_scale_codes[:, b] = best_sc
+            out_q_codes[:, b, :] = best_qc
+
+            # Apply exact Schur-complement compensation to remaining columns > c1
+            if c1 < k:
+                err_b = w_work[:, c0:c1] - best_what.to(work_dtype)  # [N, 16]
+                if woodbury is not None:
+                    w_lam, w_alpha, _ = woodbury
+                    # (H^{-1})_{b, >b} = -alpha * Z_b^T @ Z_{>b} -> -err_b @ S_b @ (H^{-1})_{b, >b} = +alpha * (err_b @ S_b @ Z_b^T) @ Z_{>b}
+                    coeff = float(w_alpha) * torch.matmul(torch.matmul(err_b, s_b_work), w_z_work[:, c0:c1].T)  # [N, T]
+                    w_work[:, c1:] = w_work[:, c1:] + torch.matmul(coeff, w_z_work[:, c1:])
+                else:
+                    h_inv_b_rest = h_inv[c0:c1, c1:].to(work_dtype)  # [16, K - c1]
+                    # Delta W_{:, >b} = - err_b @ S_b @ (H^{-1})_{b, >b}
+                    comp = torch.matmul(torch.matmul(err_b, s_b_work), h_inv_b_rest)
+                    w_work[:, c1:] = w_work[:, c1:] - comp
 
     w_packed = pack_nibbles(out_q_codes.reshape(n, k))
     return NVFP4Tensor(
@@ -638,19 +761,40 @@ def schur_replay_gptaq_quantize(
     for it in range(num_outer):
         x_scaled = xq_f / d.unsqueeze(0)
         w_scaled = wf * d.unsqueeze(0)
-        h, h_inv, lam = _compute_damped_hessian_inv_with_lam(x_scaled, damping=damping)
+        use_woodbury = int(x_scaled.shape[0]) < int(k) and int(k) >= 512
+        woodbury_fac: Optional[Tuple[float, float, torch.Tensor]] = None
+        h = None
+        h_inv = None
+        if use_woodbury:
+            lam, w_alpha, w_z = _compute_woodbury_hessian_factors(x_scaled, damping=damping)
+            woodbury_fac = (lam, w_alpha, w_z)
+        else:
+            h, h_inv, lam = _compute_damped_hessian_inv_with_lam(x_scaled, damping=damping)
 
         g_cross: Optional[torch.Tensor] = None
         qronos_target: Optional[torch.Tensor] = None
         if x_ref is not None:
-            xs64 = x_scaled.to(torch.float64)
             if use_qronos:
-                y_ref64 = y_ref.to(torch.float64)
-                rhs = 2.0 * torch.matmul(y_ref64.T, xs64) / max(1, xq_f.shape[0])
-                # Exact ridge-anchored normal equations: (H + lam*I) W_target^T = X_q^T Y_ref + lam*W^T.
-                # Preserves null(X_cal) identically when T < K (both unweighted and Fisher-weighted paths).
-                qronos_target = torch.matmul(rhs + lam * w_scaled.to(torch.float64), h_inv)
+                if woodbury_fac is not None and (n * k) > 16_000_000:
+                    w_lam, w_alpha, w_z = woodbury_fac
+                    rhs_f = 2.0 * torch.matmul(y_ref.T, x_scaled) / max(1, xq_f.shape[0])
+                    b_rhs = rhs_f + float(lam) * w_scaled
+                    wz_f = w_z.to(torch.float32)
+                    qronos_target = (1.0 / float(w_lam)) * b_rhs - float(w_alpha) * torch.matmul(torch.matmul(b_rhs, wz_f.T), wz_f)
+                else:
+                    xs64 = x_scaled.to(torch.float64)
+                    y_ref64 = y_ref.to(torch.float64)
+                    rhs = 2.0 * torch.matmul(y_ref64.T, xs64) / max(1, xq_f.shape[0])
+                    # Exact ridge-anchored normal equations: (H + lam*I) W_target^T = X_q^T Y_ref + lam*W^T.
+                    # Preserves null(X_cal) identically when T < K (both unweighted and Fisher-weighted paths).
+                    b_rhs = rhs + lam * w_scaled.to(torch.float64)
+                    if woodbury_fac is not None:
+                        w_lam, w_alpha, w_z = woodbury_fac
+                        qronos_target = (1.0 / w_lam) * b_rhs - w_alpha * torch.matmul(torch.matmul(b_rhs, w_z.T), w_z)
+                    else:
+                        qronos_target = torch.matmul(b_rhs, h_inv)
             else:
+                xs64 = x_scaled.to(torch.float64)
                 dx64 = ((xref_f - xq_f) / d.unsqueeze(0)).to(torch.float64)
                 g_cross = 2.0 * torch.matmul(xs64.T, torch.matmul(dx64, w_scaled.to(torch.float64).T)) / max(1, xq_f.shape[0])
 
@@ -663,9 +807,10 @@ def schur_replay_gptaq_quantize(
             s_global=s_global,
             fusion_group=fusion_group,
             row_fisher=rf,
+            woodbury=woodbury_fac,
         )
         flips_it = 0
-        if use_macaq:
+        if use_macaq and int(k) <= 2048 and (int(n) * int(k)) <= 16_000_000:
             h_raw64 = accumulate_hadamard_hessian_f64(x_scaled, rot_seed=0)
             target_w_macaq = qronos_target.to(torch.float32) if qronos_target is not None else w_scaled
             q_ref, n_flips, _, _ = macaq_hessian_flip_refine(
@@ -677,6 +822,8 @@ def schur_replay_gptaq_quantize(
                 if mse_after <= mse_before:
                     q_cand = q_ref
                     flips_it = n_flips
+            del h_raw64
+        del woodbury_fac, h, h_inv
         w_hat_scaled = q_cand.dequantize()
         y_hat = torch.matmul(x_scaled, w_hat_scaled.T)
         mse = _eval_obj(y_hat)

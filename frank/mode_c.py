@@ -202,46 +202,49 @@ def quantize_mode_c(
 
     n8 = n16 // 2
     radices = _MIXED_RADIX_TABLE[n8]
-    wf = w3.to(torch.float32)
-
-    # Compute per-row FP16 scales
-    row_amax = wf.abs().amax(dim=-1) * float(clip_percentile)  # [E, N]
+    compute_dev = w3.device if w3.device.type == "cuda" else (torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
     fp16_max = float(torch.finfo(torch.float16).max)
     fp16_tiny = float(torch.finfo(torch.float16).tiny)
-    row_scales_f = row_amax.clamp(min=0.0, max=fp16_max)
-    row_scales_fp16 = row_scales_f.to(torch.float16)
-    row_scales_eval = row_scales_fp16.to(torch.float32)
-    nonzero_row = row_amax > 0.0
-    row_scales_eval = torch.where(
-        nonzero_row & (row_scales_eval == 0.0),
-        torch.full_like(row_scales_eval, fp16_tiny),
-        row_scales_eval,
-    )
-    row_scales_fp16 = row_scales_eval.to(torch.float16)
-
-    safe_scale = torch.where(nonzero_row, row_scales_eval, torch.ones_like(row_scales_eval)).unsqueeze(-1)
-    w_norm = (wf / safe_scale).clamp(-1.0, 1.0)
-    w_norm = torch.where(nonzero_row.unsqueeze(-1), w_norm, torch.zeros_like(w_norm))
-
-    # Reshape into 8-element sub-tiles: [E, N, K // 8, 8]
-    subtiles = w_norm.reshape(e_cold, n, k // 8, 8)
-    # Quantize each lane against its Horner 0x3600 codebook (zero SLM LUT)
-    lane_codes = []
     level_cache: Dict[int, torch.Tensor] = {}
-    for lane_idx, r in enumerate(radices):
+    for r in radices:
         if r not in level_cache:
-            level_cache[r] = _horner_levels_float(r, device=wf.device)
-        levels = level_cache[r]  # [r]
-        lane_vals = subtiles[..., lane_idx].unsqueeze(-1)  # [E, N, K//8, 1]
-        code = (lane_vals - levels).abs().argmin(dim=-1)  # [E, N, K//8]
-        lane_codes.append(code)
+            level_cache[r] = _horner_levels_float(r, device=compute_dev)
 
-    # Mixed-radix pack 8 lane codes into a single n8-bit word per sub-tile
-    packed_words = torch.zeros((e_cold, n, k // 8), device=wf.device, dtype=torch.int64)
-    stride = 1
-    for lane_idx, r in enumerate(radices):
-        packed_words = packed_words + lane_codes[lane_idx].to(torch.int64) * stride
-        stride *= r
+    row_scales_fp16 = torch.empty((e_cold, n), device="cpu", dtype=torch.float16)
+    packed_words = torch.empty((e_cold, n, k // 8), device="cpu", dtype=torch.int64)
+    row_chunk = 4096
+
+    for r0 in range(0, n, row_chunk):
+        r1 = min(r0 + row_chunk, n)
+        wf = w3[:, r0:r1, :].to(device=compute_dev, dtype=torch.float32)
+
+        row_amax = wf.abs().amax(dim=-1) * float(clip_percentile)  # [E, chunk]
+        row_scales_f = row_amax.clamp(min=0.0, max=fp16_max)
+        rs_fp16 = row_scales_f.to(torch.float16)
+        rs_eval = rs_fp16.to(torch.float32)
+        nonzero_row = row_amax > 0.0
+        rs_eval = torch.where(
+            nonzero_row & (rs_eval == 0.0),
+            torch.full_like(rs_eval, fp16_tiny),
+            rs_eval,
+        )
+        row_scales_fp16[:, r0:r1] = rs_eval.to(torch.float16).cpu()
+
+        safe_scale = torch.where(nonzero_row, rs_eval, torch.ones_like(rs_eval)).unsqueeze(-1)
+        w_norm = (wf / safe_scale).clamp(-1.0, 1.0)
+        w_norm = torch.where(nonzero_row.unsqueeze(-1), w_norm, torch.zeros_like(w_norm))
+
+        # Reshape into 8-element sub-tiles: [E, chunk, K // 8, 8]
+        subtiles = w_norm.reshape(e_cold, r1 - r0, k // 8, 8)
+        pw_chunk = torch.zeros((e_cold, r1 - r0, k // 8), device=compute_dev, dtype=torch.int64)
+        stride = 1
+        for lane_idx, r in enumerate(radices):
+            levels = level_cache[r]  # [r]
+            code = (subtiles[..., lane_idx].unsqueeze(-1) - levels).abs().argmin(dim=-1)
+            pw_chunk = pw_chunk + code.to(torch.int64) * stride
+            stride *= r
+        packed_words[:, r0:r1, :] = pw_chunk.cpu()
+        del wf, w_norm, subtiles, pw_chunk
 
     num_words_per_expert = n * (k // 8)
     unpadded_expert_bytes = (num_words_per_expert * n8 + 7) // 8

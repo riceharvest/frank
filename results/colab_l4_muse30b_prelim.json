@@ -1,0 +1,58 @@
+{
+  "benchmark": "Colab NVIDIA L4 (sm_89, 23.66 GB) Preliminary Muse-Glimmer-1.5-30B Receipts (Baselines, 30B Triton Kernels & Online Mode-C)",
+  "date": "2026-12-31",
+  "status": "preliminary_path_b_and_vllm_h2h_in_progress",
+  "hardware": {
+    "gpu": "NVIDIA L4 (sm_89, 23.66 GB VRAM)",
+    "vllm": "0.36.0"
+  },
+  "model": {
+    "id": "meta-models/Muse-Glimmer-1.5-30B",
+    "layers": 52,
+    "hidden_size": 6656,
+    "intermediate_size": 19968,
+    "num_heads": 32,
+    "num_kv_heads": 2,
+    "head_dim": 128,
+    "vocab_size": 202048,
+    "bf16_no_emb_gb": 56.86
+  },
+  "l4_30b_triton_mlp_kernels_us": {
+    "tile": "BLOCK_K=128, BLOCK_N=64",
+    "mlp_up_19968x6656": {
+      "M1": {"bf16_us": 1022.5, "frank_nvfp4_us": 398.4, "frank_nvfp4_vs_bf16": 2.57, "frank_int4_us": 365.6, "frank_int4_vs_bf16": 2.80},
+      "M4": {"bf16_us": 1065.2, "frank_nvfp4_us": 402.3, "frank_nvfp4_vs_bf16": 2.65, "frank_int4_us": 357.0, "frank_int4_vs_bf16": 2.98},
+      "M8": {"bf16_us": 1069.1, "frank_nvfp4_us": 538.2, "frank_nvfp4_vs_bf16": 1.99, "frank_int4_us": 371.9, "frank_int4_vs_bf16": 2.87},
+      "M16": {"bf16_us": 1081.9, "frank_nvfp4_us": 407.7, "frank_nvfp4_vs_bf16": 2.65, "frank_int4_us": 361.9, "frank_int4_vs_bf16": 2.99}
+    },
+    "mlp_down_6656x19968": {
+      "M1": {"bf16_us": 1027.3, "frank_nvfp4_us": 453.7, "frank_nvfp4_vs_bf16": 2.26, "frank_int4_us": 376.9, "frank_int4_vs_bf16": 2.73},
+      "M4": {"bf16_us": 1073.6, "frank_nvfp4_us": 561.9, "frank_nvfp4_vs_bf16": 1.91, "frank_int4_us": 378.6, "frank_int4_vs_bf16": 2.84},
+      "M8": {"bf16_us": 1078.4, "frank_nvfp4_us": 559.1, "frank_nvfp4_vs_bf16": 1.93, "frank_int4_us": 380.1, "frank_int4_vs_bf16": 2.84},
+      "M16": {"bf16_us": 1091.4, "frank_nvfp4_us": 519.1, "frank_nvfp4_vs_bf16": 2.10}
+    }
+  },
+  "competitor_vllm_marlin_baseline": {
+    "checkpoint": "stelterlab/Muse-Glimmer-1.5-30B-W4A16-AWQ",
+    "kindex_kaibrix": 84.4,
+    "vram_gib": 17.59,
+    "ttft_ms": 75.0,
+    "decode_tok_s": {"B1": 15.51, "B4": 58.78, "B8": 114.03, "B16": 206.59}
+  },
+  "exact_o1_layer_bf16_teacher_eval_1536tok": {
+    "ppl_ref": 2.5334,
+    "arms": [
+      {"id": "bf16_noise_floor", "mean_kl_mnat": 0.1677, "mean_tv": 0.00340, "cvar_1pct": 0.03359, "cflip_1nat_pct": 0.0, "top1_pct": 99.35, "geomean_ldd": 5.853, "delta_ppl_pct": -0.040},
+      {"id": "fp8_row", "mean_kl_mnat": 1.3496, "mean_tv": 0.0100, "cvar_1pct": 0.0923, "cflip_1nat_pct": 0.0, "top1_pct": 98.57, "geomean_ldd": 16.197, "delta_ppl_pct": -0.284},
+      {"id": "rtn_nvfp4", "mean_kl_mnat": 15.5621, "mean_tv": 0.0350, "cvar_1pct": 0.2799, "cflip_1nat_pct": 0.158, "top1_pct": 96.35, "geomean_ldd": 52.053, "delta_ppl_pct": 0.516},
+      {"id": "awq_w4a16", "checkpoint": "stelterlab/Muse-Glimmer-1.5-30B-W4A16-AWQ", "mean_kl_mnat": 19.7959, "mean_tv": 0.0393, "cvar_1pct": 0.3256, "geomean_ldd": 57.60, "delta_ppl_pct": 1.374},
+      {"id": "frank_max_compress_online", "calib_mode": "online", "no_emb_gb": 13.37, "effective_bpw": 4.25, "mean_kl_mnat": 46.5318, "note": "Zero-calibration online Mode-C baseline; demonstrates need for Path-B Woodbury Schur calibration on dense 30B"}
+    ]
+  },
+  "path_b_woodbury_schur_projection_probe": {
+    "shape": "19968x6656 (Muse-Glimmer-1.5-30B mlp_up)",
+    "lazy_batch_128col_wall_s": 2.82,
+    "output_mse_reduction_vs_rtn_nvfp4_x": 4.02,
+    "full_52_layer_path_b_status": "running_on_colab_l4"
+  }
+}

@@ -472,10 +472,12 @@ def quantize_zipf_mckp_vocab(
     tier2_n16: int = 48,
 ) -> ZipfMCKPVocab:
     """Quantize an lm_head / embed_tokens weight [V, H] into a Zipf-MCKP 3-tier structure."""
-    assert_finite_weight(weight, "lm_head_weight")
     if weight.ndim != 2:
         raise ValueError(f"lm_head weight must be 2D [V, H], got {tuple(weight.shape)}")
     v, h = weight.shape
+    row_chunk = 16384
+    for r0 in range(0, v, row_chunk):
+        assert_finite_weight(weight[r0 : min(r0 + row_chunk, v)], "lm_head_weight")
     assert_nested_group_geometry(h, group_size=16, superblock_size=32)
 
     alloc = solve_zipf_mckp(
@@ -493,37 +495,51 @@ def quantize_zipf_mckp_vocab(
     )
 
     perm = alloc.perm.to(device=weight.device)
-    w_ord = weight[perm]
     o0, o1, o2, o3 = alloc.tier_offsets
+    w_dev = weight.device
+    compute_dev = w_dev if w_dev.type == "cuda" else (torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
 
     # Tier 0: FP8 or BF16
-    w0 = w_ord[o0:o1]
+    w0 = weight[perm[o0:o1]].to(device=compute_dev, dtype=torch.float32)
     if tier0_dtype == "bf16":
-        t0_w = w0.to(torch.bfloat16).contiguous()
+        t0_w = w0.to(device=w_dev, dtype=torch.bfloat16).contiguous()
         t0_s = None
     else:
         t0_w, t0_s = _quantize_signed_e4m3_rows(w0)
+        t0_w, t0_s = t0_w.to(w_dev), t0_s.to(w_dev)
+    del w0
 
     # Tier 1: Mode-N NVFP4 or Mode-N-INT4 (chunked along rows for V > 16384 to bound peak VRAM)
     t1_w: Optional[object] = None
     if o2 > o1:
-        w1 = w_ord[o1:o2]
+        p1 = perm[o1:o2]
         n1 = o2 - o1
-        row_chunk = 16384
         if tier1_mode == "nvfp4":
             if n1 <= row_chunk:
-                t1_w = quantize_nvfp4(w1)
+                t1_w = quantize_nvfp4(weight[p1].to(device=compute_dev, dtype=torch.float32))
+                t1_w = NVFP4Tensor(
+                    w_packed=t1_w.w_packed.to(w_dev),
+                    w_scales=t1_w.w_scales.to(w_dev),
+                    s_global=t1_w.s_global,
+                    shape=t1_w.shape,
+                )
             else:
                 from .mode_n import compute_shared_s_global
 
-                sg = compute_shared_s_global([w1], ct_divisor_snap=True)
-                wp_out = torch.empty((n1, h // 2), device=w1.device, dtype=torch.uint8)
-                ws_out = torch.empty((n1, h // 16), device=w1.device, dtype=torch.uint8)
+                max_abs = 0.0
                 for r0 in range(0, n1, row_chunk):
                     r1 = min(r0 + row_chunk, n1)
-                    q_c = quantize_nvfp4(w1[r0:r1], s_global=sg)
-                    wp_out[r0:r1] = q_c.w_packed
-                    ws_out[r0:r1] = q_c.w_scales
+                    cm = float(weight[p1[r0:r1]].to(torch.float32).abs().amax().item())
+                    if cm > max_abs:
+                        max_abs = cm
+                sg = compute_shared_s_global([torch.tensor([max_abs], dtype=torch.float32)], ct_divisor_snap=True)
+                wp_out = torch.empty((n1, h // 2), device=w_dev, dtype=torch.uint8)
+                ws_out = torch.empty((n1, h // 16), device=w_dev, dtype=torch.uint8)
+                for r0 in range(0, n1, row_chunk):
+                    r1 = min(r0 + row_chunk, n1)
+                    q_c = quantize_nvfp4(weight[p1[r0:r1]].to(device=compute_dev, dtype=torch.float32), s_global=sg)
+                    wp_out[r0:r1] = q_c.w_packed.to(w_dev)
+                    ws_out[r0:r1] = q_c.w_scales.to(w_dev)
                 t1_w = NVFP4Tensor(
                     w_packed=wp_out,
                     w_scales=ws_out,
@@ -533,15 +549,21 @@ def quantize_zipf_mckp_vocab(
         else:
             gs = 128 if h % 128 == 0 else 32
             if n1 <= row_chunk:
-                t1_w = quantize_int4_uint4b8(w1, group_size=gs)
+                t1_w = quantize_int4_uint4b8(weight[p1].to(device=compute_dev, dtype=torch.float32), group_size=gs)
+                t1_w = INT4Uint4b8Tensor(
+                    w_packed=t1_w.w_packed.to(w_dev),
+                    w_scales=t1_w.w_scales.to(w_dev),
+                    shape=t1_w.shape,
+                    group_size=gs,
+                )
             else:
-                wp_out = torch.empty((n1, h // 2), device=w1.device, dtype=torch.uint8)
-                ws_out = torch.empty((n1, h // gs), device=w1.device, dtype=torch.float16)
+                wp_out = torch.empty((n1, h // 2), device=w_dev, dtype=torch.uint8)
+                ws_out = torch.empty((n1, h // gs), device=w_dev, dtype=torch.float16)
                 for r0 in range(0, n1, row_chunk):
                     r1 = min(r0 + row_chunk, n1)
-                    q_c = quantize_int4_uint4b8(w1[r0:r1], group_size=gs)
-                    wp_out[r0:r1] = q_c.w_packed
-                    ws_out[r0:r1] = q_c.w_scales
+                    q_c = quantize_int4_uint4b8(weight[p1[r0:r1]].to(device=compute_dev, dtype=torch.float32), group_size=gs)
+                    wp_out[r0:r1] = q_c.w_packed.to(w_dev)
+                    ws_out[r0:r1] = q_c.w_scales.to(w_dev)
                 t1_w = INT4Uint4b8Tensor(
                     w_packed=wp_out,
                     w_scales=ws_out,
@@ -549,11 +571,23 @@ def quantize_zipf_mckp_vocab(
                     group_size=gs,
                 )
 
-    # Tier 2: Mode-C 3.0 bpw slab
+    # Tier 2: Mode-C 3.0 bpw slab (quantize on CPU to avoid 4.5+ GiB GPU OOM on V>=200K vocab)
     t2_w: Optional[ModeCSlabTensor] = None
     if o3 > o2:
-        w2 = w_ord[o2:o3]
-        t2_w = quantize_mode_c(w2, n16=tier2_n16)
+        p2 = perm[o2:o3]
+        qc = quantize_mode_c(weight[p2].to(device="cpu", dtype=torch.float32), n16=tier2_n16)
+        if w_dev.type == "cuda":
+            qc = ModeCSlabTensor(
+                slab_payload=qc.slab_payload.to(w_dev),
+                row_scales=qc.row_scales.to(w_dev),
+                shape=qc.shape,
+                n16=qc.n16,
+                magic=qc.magic,
+                unpadded_expert_bytes=qc.unpadded_expert_bytes,
+                slab_stride_bytes=qc.slab_stride_bytes,
+                mode=qc.mode,
+            )
+        t2_w = qc
 
     return ZipfMCKPVocab(
         shape=(v, h),
