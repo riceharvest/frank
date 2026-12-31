@@ -98,8 +98,12 @@ from .calibrate import (
     verify_calibration_walk_parity,
 )
 from .compensator import (
+    FrankLinearCompensator,
+    FrankMoEOuterCompensator,
     FrankNonlinearCompensator,
+    fit_linear_svd_compensator,
     fit_moe_compensator,
+    fit_moe_outer_svd_compensator,
 )
 from .codesign import (
     AbsorbedMLAWeights,
@@ -172,6 +176,7 @@ from .vram_ladder import (
     DEFAULT_VRAM_TIERS_GB,
     ModelArchitectureProfile,
     VRAMTierRecipe,
+    build_hf_ladder_release,
     build_vram_ladder,
     compute_gdn_state_bytes,
     compute_kv_cache_bytes,
@@ -179,6 +184,7 @@ from .vram_ladder import (
     load_model_profile,
     plan_vram_tier,
     profile_from_hf_config,
+    render_hf_ladder_card,
 )
 from .cli import (
     SERVE_PROFILES,

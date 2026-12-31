@@ -254,6 +254,10 @@ def from_frk1_record(rec: FRK1TensorRecord) -> Any:
         from .compensator import FrankLinearCompensator
 
         return FrankLinearCompensator.from_frk1_record(rec)
+    if rec.extra_meta.get("storage") == "moe_outer_compensator":
+        from .compensator import FrankMoEOuterCompensator
+
+        return FrankMoEOuterCompensator.from_frk1_record(rec)
     if rec.extra_meta.get("storage") == "nonlinear_compensator":
         from .compensator import FrankNonlinearCompensator
 

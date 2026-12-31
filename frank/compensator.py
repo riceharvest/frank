@@ -433,3 +433,160 @@ def fit_linear_svd_compensator(
         "rel_reduction": rel_red,
         "accepted": 1.0,
     }
+
+
+class FrankMoEOuterCompensator(nn.Module):
+    """Per-expert BF16 low-rank outer residual compensator for 3D packed MoE layers (`E` experts).
+
+    Applies `out += sum_k topk_weights[:, k] * (B[e_k] @ (A[e_k] @ x))` using ONLY the
+    `M * top_k` active `(token, expert)` pairs (`a_weight: [E, r, H]`, `b_weight: [E, H, r]`).
+    Zero dynamic tensor shapes -> 100% CUDA-graph capture & replay safe, compatible with
+    Marlin NVFP4 MoE, Marlin FP8 MoE, and GPU-resident Mode-C MoE.
+    """
+
+    def __init__(self, a_weight: torch.Tensor, b_weight: torch.Tensor) -> None:
+        super().__init__()
+        assert_finite_weight(a_weight, "moe_comp.a_weight")
+        assert_finite_weight(b_weight, "moe_comp.b_weight")
+        if a_weight.ndim != 3 or b_weight.ndim != 3:
+            raise ValueError(f"Expected 3D [E, r, H] and [E, H, r], got {tuple(a_weight.shape)}, {tuple(b_weight.shape)}")
+        if a_weight.shape[0] != b_weight.shape[0] or a_weight.shape[1] != b_weight.shape[2] or a_weight.shape[2] != b_weight.shape[1]:
+            raise ValueError(f"Shape mismatch: a={tuple(a_weight.shape)} vs b={tuple(b_weight.shape)}")
+        self.num_experts = int(a_weight.shape[0])
+        self.rank = int(a_weight.shape[1])
+        self.hidden_size = int(a_weight.shape[2])
+        self.register_buffer("a_weight", a_weight.detach().contiguous())
+        self.register_buffer("b_weight", b_weight.detach().contiguous())
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        m_tok, h_dim = int(x.shape[0]), int(x.shape[1])
+        top_k = int(topk_ids.shape[1])
+        dt = self.a_weight.dtype
+        flat_ids = topk_ids.reshape(-1).to(dtype=torch.long)
+        x_rep = x.to(dt).repeat_interleave(top_k, dim=0).unsqueeze(1)
+        a_sel = self.a_weight.index_select(0, flat_ids)
+        b_sel = self.b_weight.index_select(0, flat_ids)
+        mid = torch.bmm(x_rep, a_sel.transpose(1, 2))
+        res = torch.bmm(mid, b_sel.transpose(1, 2)).squeeze(1)
+        res = (res.view(m_tok, top_k, h_dim) * topk_weights.to(dt).unsqueeze(-1)).sum(dim=1)
+        return res.to(x.dtype)
+
+    def to_frk1_record(self, name: str) -> FRK1TensorRecord:
+        return FRK1TensorRecord(
+            name=name,
+            mode=FrankMode.FP8_BLK128,
+            logical_shape=(self.num_experts * self.hidden_size, self.hidden_size),
+            blobs=[
+                FRK1BlobSpec("a_weight", self.a_weight.detach().contiguous(), "meta", 128),
+                FRK1BlobSpec("b_weight", self.b_weight.detach().contiguous(), "meta", 128),
+            ],
+            fusion_group=0,
+            rot_seed=0,
+            s_global=1.0,
+            group_size=self.rank,
+            superblock_size=1,
+            extra_meta={
+                "storage": "moe_outer_compensator",
+                "num_experts": self.num_experts,
+                "rank": self.rank,
+                "hidden_size": self.hidden_size,
+            },
+        )
+
+    @classmethod
+    def from_frk1_record(cls, rec: FRK1TensorRecord) -> "FrankMoEOuterCompensator":
+        bmap = {b.name: b.tensor for b in rec.blobs}
+        return cls(a_weight=bmap["a_weight"], b_weight=bmap["b_weight"])
+
+
+def fit_moe_outer_svd_compensator(
+    w13_ref: torch.Tensor,
+    w2_ref: torch.Tensor,
+    w13_quant_deq: torch.Tensor,
+    w2_quant_deq: torch.Tensor,
+    x_cal: torch.Tensor,
+    *,
+    rank: int = 8,
+    dtype: torch.dtype = torch.bfloat16,
+    ridge_rel: float = 1e-2,
+) -> Tuple[FrankMoEOuterCompensator | None, Dict[str, float]]:
+    """Fit ridge-regularized per-expert outer BF16 low-rank residual compensators (`E, r, H`).
+
+    For each expert `e`, computes exact SwiGLU quantization error `dY = f_e(X) - f_{e,q}(X)` on
+    `x_cal`, solves `R_e = argmin ||dY - X R_e^T||_F^2 + lambda ||R_e||_F^2`, truncates `R_e` to
+    rank `r` via SVD, and enforces strict Law-3 per-expert MSE reduction (>= 3%, else zeroes that expert).
+    """
+    e_cnt = int(w13_ref.shape[0])
+    h_dim = int(w13_ref.shape[2])
+    eff_r = max(1, min(int(rank), h_dim - 1))
+    dev = w13_ref.device
+    x32 = x_cal.detach().to(device=dev, dtype=torch.float32)
+    if x32.ndim != 2 or x32.shape[1] != h_dim or x32.shape[0] < 4:
+        return None, {"accepted_experts": 0.0, "total_experts": float(e_cnt), "rel_reduction": 0.0}
+
+    gram = x32.T @ x32
+    lam = max(1e-5, float(ridge_rel) * float(gram.diagonal().mean().item()))
+    gram_reg = gram + lam * torch.eye(h_dim, device=dev, dtype=torch.float32)
+    try:
+        chol = torch.linalg.cholesky(gram_reg)
+    except RuntimeError:
+        return None, {"accepted_experts": 0.0, "total_experts": float(e_cnt), "rel_reduction": 0.0}
+
+    a_all = torch.zeros((e_cnt, eff_r, h_dim), device=dev, dtype=dtype)
+    b_all = torch.zeros((e_cnt, h_dim, eff_r), device=dev, dtype=dtype)
+    tot_before = 0.0
+    tot_after = 0.0
+    accepted = 0
+
+    for e in range(e_cnt):
+        w13_r = w13_ref[e].to(device=dev, dtype=torch.float32)
+        w2_r = w2_ref[e].to(device=dev, dtype=torch.float32)
+        w13_q = w13_quant_deq[e].to(device=dev, dtype=torch.float32)
+        w2_q = w2_quant_deq[e].to(device=dev, dtype=torch.float32)
+
+        g_r, u_r = F.linear(x32, w13_r).chunk(2, dim=-1)
+        y_r = F.linear(F.silu(g_r) * u_r, w2_r)
+        g_q, u_q = F.linear(x32, w13_q).chunk(2, dim=-1)
+        y_q = F.linear(F.silu(g_q) * u_q, w2_q)
+
+        dy = y_r - y_q
+        mse_b = float(dy.pow(2).mean().item())
+        tot_before += mse_b
+        if mse_b <= 1e-16:
+            tot_after += mse_b
+            continue
+
+        rhs = x32.T @ dy
+        r_t = torch.cholesky_solve(rhs, chol)
+        u, s, v = torch.svd_lowrank(r_t.T, q=min(eff_r + 4, h_dim), niter=2)
+        s_sq = s[:eff_r].clamp(min=0.0).sqrt()
+        a_e = (v[:, :eff_r] * s_sq.unsqueeze(0)).T.to(dtype)
+        b_e = (u[:, :eff_r] * s_sq.unsqueeze(0)).to(dtype)
+        if not (torch.isfinite(a_e).all() and torch.isfinite(b_e).all()):
+            tot_after += mse_b
+            continue
+        pred = (x32 @ a_e.float().T) @ b_e.float().T
+        mse_a = float((dy - pred).pow(2).mean().item())
+        if mse_a < 0.97 * mse_b:
+            a_all[e] = a_e
+            b_all[e] = b_e
+            tot_after += mse_a
+            accepted += 1
+        else:
+            tot_after += mse_b
+
+    if accepted == 0:
+        return None, {"accepted_experts": 0.0, "total_experts": float(e_cnt), "rel_reduction": 0.0}
+    comp = FrankMoEOuterCompensator(a_all.cpu(), b_all.cpu())
+    return comp, {
+        "accepted_experts": float(accepted),
+        "total_experts": float(e_cnt),
+        "initial_mse": tot_before / max(1, e_cnt),
+        "final_mse": tot_after / max(1, e_cnt),
+        "rel_reduction": (tot_before - tot_after) / max(tot_before, 1e-18),
+    }

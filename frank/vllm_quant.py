@@ -1009,6 +1009,8 @@ class FrankFusedMoEMethod(_VLLM_FUSED_MOE_METHOD_BASE):
                 _VLLM_SET_WEIGHT_ATTRS(w2, extra_weight_attrs)
         layer.register_parameter("w13_weight", w13)
         layer.register_parameter("w2_weight", w2)
+        layer.register_buffer("frank_moe_comp_a", None)
+        layer.register_buffer("frank_moe_comp_b", None)
 
     def _materialize_fallback_weights(self, layer: nn.Module) -> None:
         """Lazily allocate BF16 expert weights only if a layer could not direct-attach from FRK1."""
@@ -1031,8 +1033,31 @@ class FrankFusedMoEMethod(_VLLM_FUSED_MOE_METHOD_BASE):
             _VLLM_SET_WEIGHT_ATTRS(w2, extra)
         layer.register_parameter("w13_weight", w13)
         layer.register_parameter("w2_weight", w2)
+        layer.register_buffer("frank_moe_comp_a", None)
+        layer.register_buffer("frank_moe_comp_b", None)
 
     def get_fused_moe_quant_config(self, layer: nn.Module) -> Any:
+        if self._active_kind == "mode_c":
+            from vllm.model_executor.layers.fused_moe.config import FUSED_MOE_UNQUANTIZED_CONFIG
+
+            return FUSED_MOE_UNQUANTIZED_CONFIG
+        if self._active_kind == "fp8":
+            from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
+                make_fp8_moe_quant_config,
+            )
+
+            return make_fp8_moe_quant_config(
+                fp8_backend=self.fp8_backend,
+                w1_scale=layer.w13_weight_scale,
+                w2_scale=layer.w2_weight_scale,
+                a1_scale=None,
+                a2_scale=None,
+                per_out_ch_quant=True,
+                swiglu_limit=getattr(layer, "swiglu_limit", None),
+                gemm1_alpha=getattr(layer, "swiglu_alpha", None),
+                gemm1_beta=getattr(layer, "swiglu_beta", None),
+                layer=layer,
+            )
         from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
             make_nvfp4_moe_quant_config,
         )
@@ -1167,6 +1192,107 @@ class FrankFusedMoEMethod(_VLLM_FUSED_MOE_METHOD_BASE):
         self._build_fp8_moe_kernel(layer)
         return True
 
+    def attach_frk1_mode_c_experts(
+        self,
+        layer: nn.Module,
+        w13_mc: Any,
+        w2_mc: Any,
+    ) -> bool:
+        """Keep 3D Mode-C (2.75-3.00 bpw) MoE slabs natively on GPU and decode ONLY active top-k experts!"""
+        from .mode_c import ModeCSlabTensor
+
+        if not (isinstance(w13_mc, ModeCSlabTensor) and isinstance(w2_mc, ModeCSlabTensor)):
+            return False
+        e_cnt = int(layer.num_experts)
+        h_dim = int(layer.hidden_size)
+        n_inter = int(layer.intermediate_size_per_partition)
+        w13_shards = 2 if getattr(self.moe, "is_act_and_mul", True) else 1
+        if (
+            tuple(w13_mc.shape) != (e_cnt, w13_shards * n_inter, h_dim)
+            or tuple(w2_mc.shape) != (e_cnt, h_dim, n_inter)
+        ):
+            return False
+        dev = layer.w13_weight.device
+        if dev.type == "meta":
+            dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+        layer.register_buffer("frank_mc_w13_slab", w13_mc.slab_payload.to(dev).contiguous())
+        layer.register_buffer("frank_mc_w13_scales", w13_mc.row_scales.to(dev).contiguous())
+        layer.register_buffer("frank_mc_w2_slab", w2_mc.slab_payload.to(dev).contiguous())
+        layer.register_buffer("frank_mc_w2_scales", w2_mc.row_scales.to(dev).contiguous())
+        layer._frank_mc_w13_meta = (int(w13_mc.n16), int(w13_mc.unpadded_expert_bytes), w13_shards * n_inter, h_dim)
+        layer._frank_mc_w2_meta = (int(w2_mc.n16), int(w2_mc.unpadded_expert_bytes), h_dim, n_inter)
+        self._active_kind = "mode_c"
+        layer._frank_moe_preloaded = True
+        return True
+
+    def attach_frk1_moe_compensator(self, layer: nn.Module, comp: Any) -> bool:
+        """Attach per-expert BF16 outer residual compensator (`[E, r, H]`, `[E, H, r]`) onto MoE layer."""
+        if not (hasattr(comp, "a_weight") and hasattr(comp, "b_weight")):
+            return False
+        if int(comp.a_weight.shape[0]) != int(layer.num_experts) or int(comp.a_weight.shape[2]) != int(layer.hidden_size):
+            return False
+        buf = getattr(layer, "frank_mc_w13_slab", None)
+        if buf is None:
+            buf = layer.w13_weight
+        dev = buf.device
+        dt = getattr(layer, "params_dtype", torch.bfloat16)
+        layer.register_buffer("frank_moe_comp_a", comp.a_weight.to(device=dev, dtype=dt).contiguous())
+        layer.register_buffer("frank_moe_comp_b", comp.b_weight.to(device=dev, dtype=dt).contiguous())
+        return True
+
+    def _apply_mode_c_active(
+        self,
+        layer: nn.Module,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """Decode ONLY unique active top-k experts from GPU-resident 2.75 bpw Mode-C slabs (0 BF16 expansion)."""
+        from .mode_c import ModeCSlabTensor, dequantize_mode_c
+
+        n16_13, unpad_13, n13, k13 = layer._frank_mc_w13_meta
+        n16_2, unpad_2, n2, k2 = layer._frank_mc_w2_meta
+        out = torch.zeros_like(x)
+        unique_e = torch.unique(topk_ids).to(dtype=torch.long)
+        u_cnt = int(unique_e.numel())
+        if u_cnt == 0:
+            return out
+
+        # Single vectorized Mode-C unpack for ONLY the U active experts (e.g. 8 out of 256!)
+        sub13 = ModeCSlabTensor(
+            slab_payload=layer.frank_mc_w13_slab.index_select(0, unique_e),
+            row_scales=layer.frank_mc_w13_scales.index_select(0, unique_e),
+            shape=(u_cnt, n13, k13),
+            n16=n16_13,
+            unpadded_expert_bytes=unpad_13,
+            slab_stride_bytes=int(layer.frank_mc_w13_slab.shape[1]),
+        )
+        sub2 = ModeCSlabTensor(
+            slab_payload=layer.frank_mc_w2_slab.index_select(0, unique_e),
+            row_scales=layer.frank_mc_w2_scales.index_select(0, unique_e),
+            shape=(u_cnt, n2, k2),
+            n16=n16_2,
+            unpadded_expert_bytes=unpad_2,
+            slab_stride_bytes=int(layer.frank_mc_w2_slab.shape[1]),
+        )
+        w13_u = dequantize_mode_c(sub13, dtype=x.dtype)
+        w2_u = dequantize_mode_c(sub2, dtype=x.dtype)
+
+        for idx_u, eid_t in enumerate(unique_e):
+            eid = int(eid_t.item())
+            tok_idx, slot_idx = torch.where(topk_ids == eid)
+            if tok_idx.numel() == 0:
+                continue
+            x_e = x.index_select(0, tok_idx)
+            gu = F.linear(x_e, w13_u[idx_u])
+            g_p, u_p = gu.chunk(2, dim=-1)
+            act = (F.silu(g_p.float()) * u_p.float()).to(x.dtype)
+            y_e = F.linear(act, w2_u[idx_u])
+            w_e = topk_weights[tok_idx, slot_idx].to(x.dtype).unsqueeze(-1)
+            out.index_add_(0, tok_idx, y_e * w_e)
+        return out
+
     def attach_frk1_experts(
         self,
         layer: nn.Module,
@@ -1233,6 +1359,8 @@ class FrankFusedMoEMethod(_VLLM_FUSED_MOE_METHOD_BASE):
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
         if getattr(layer, "_frank_moe_preloaded", False):
+            if self._active_kind == "mode_c":
+                return
             if self.moe_kernel is None:
                 if self._active_kind == "fp8":
                     self._build_fp8_moe_kernel(layer)
@@ -1260,20 +1388,42 @@ class FrankFusedMoEMethod(_VLLM_FUSED_MOE_METHOD_BASE):
         shared_experts: Any = None,
         shared_experts_input: Any = None,
     ) -> Any:
-        assert self.moe_kernel is not None
-        return self.moe_kernel.apply(
-            x,
-            layer.w13_weight,
-            layer.w2_weight,
-            topk_weights,
-            topk_ids,
-            activation=layer.activation,
-            global_num_experts=layer.global_num_experts,
-            expert_map=layer.expert_map,
-            apply_router_weight_on_input=layer.apply_router_weight_on_input,
-            shared_experts=shared_experts,
-            shared_experts_input=shared_experts_input,
-        )
+        if self._active_kind == "mode_c":
+            out = self._apply_mode_c_active(layer, x, topk_weights, topk_ids)
+        else:
+            assert self.moe_kernel is not None
+            out = self.moe_kernel.apply(
+                x,
+                layer.w13_weight,
+                layer.w2_weight,
+                topk_weights,
+                topk_ids,
+                activation=layer.activation,
+                global_num_experts=layer.global_num_experts,
+                expert_map=layer.expert_map,
+                apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                shared_experts=shared_experts,
+                shared_experts_input=shared_experts_input,
+            )
+
+        comp_a = getattr(layer, "frank_moe_comp_a", None)
+        comp_b = getattr(layer, "frank_moe_comp_b", None)
+        if comp_a is not None and comp_b is not None:
+            m_tok, h_dim = int(x.shape[0]), int(x.shape[1])
+            top_k = int(topk_ids.shape[1])
+            dt = comp_a.dtype
+            flat_ids = topk_ids.reshape(-1).to(dtype=torch.long)
+            x_rep = x.to(dt).repeat_interleave(top_k, dim=0).unsqueeze(1)
+            a_sel = comp_a.index_select(0, flat_ids)
+            b_sel = comp_b.index_select(0, flat_ids)
+            mid = torch.bmm(x_rep, a_sel.transpose(1, 2))
+            res = torch.bmm(mid, b_sel.transpose(1, 2)).squeeze(1)
+            res = (res.view(m_tok, top_k, h_dim) * topk_weights.to(dt).unsqueeze(-1)).sum(dim=1)
+            if isinstance(out, tuple):
+                out = (out[0], out[1] + res.to(out[1].dtype))
+            else:
+                out = out + res.to(out.dtype)
+        return out
 
 
 class FrankQuantizationConfig(_VLLM_QUANT_BASE):
@@ -1583,7 +1733,7 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
             storage = obj.extra_meta.get("storage", "raw")
             role = obj.extra_meta.get("role", "raw")
             p3d = obj.extra_meta.get("packed_3d_shape") or p3d
-            if storage in ("linear_compensator", "nonlinear_compensator"):
+            if storage in ("linear_compensator", "nonlinear_compensator", "moe_outer_compensator"):
                 return
             if storage == "fp8_row":
                 bmap = {b.name: b.tensor for b in obj.blobs}
@@ -1806,10 +1956,11 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                         if w13_key and w2_key:
                             o13 = _read_one(w13_key)
                             o2 = _read_one(w2_key)
+                            attached_moe = False
                             if isinstance(o13, NVFP4Tensor) and isinstance(o2, NVFP4Tensor):
-                                if qm.attach_frk1_experts(mod, o13, o2):
-                                    attached_keys.update((w13_key, w2_key))
-                                    break
+                                attached_moe = qm.attach_frk1_experts(mod, o13, o2)
+                            elif getattr(o13, "slab_payload", None) is not None and getattr(o2, "slab_payload", None) is not None:
+                                attached_moe = qm.attach_frk1_mode_c_experts(mod, o13, o2)
                             else:
                                 # Direct Marlin W8A16 FP8 MoE attach (handles FP8-promoted layers AND mixed L0 FP8+NVFP4!)
                                 t13 = _extract_frk1_packed_tuple(o13)
@@ -1822,9 +1973,14 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                                         w2_fp8, w2_sc = t2[1], t2[2]  # type: ignore[index]
                                     else:
                                         w2_fp8, w2_sc = _quantize_signed_e4m3_rows(o2.dequantize(torch.float32))
-                                    if qm.attach_frk1_fp8_experts(mod, w13_fp8, w13_sc, w2_fp8, w2_sc):
-                                        attached_keys.update((w13_key, w2_key))
-                                        break
+                                    attached_moe = qm.attach_frk1_fp8_experts(mod, w13_fp8, w13_sc, w2_fp8, w2_sc)
+                            if attached_moe:
+                                attached_keys.update((w13_key, w2_key))
+                                comp_key = f"{cname}.frank_moe_comp"
+                                if comp_key in tm_by_name:
+                                    if qm.attach_frk1_moe_compensator(mod, _read_one(comp_key)):
+                                        attached_keys.add(comp_key)
+                                break
                     if not getattr(mod, "_frank_moe_preloaded", False):
                         qm._materialize_fallback_weights(mod)
                     continue

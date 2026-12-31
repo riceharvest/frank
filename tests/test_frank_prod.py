@@ -2200,6 +2200,13 @@ class TestMarlinPTXAndLinearSVDCompensator:
 
                 x_cg = torch.randn(4, h_dim, device=dev, dtype=torch.bfloat16) * 0.5
                 rl_cg = torch.randn(4, e_cnt, device=dev, dtype=torch.bfloat16)
+                # Attach per-expert BF16 outer compensator onto L1 Marlin NVFP4 MoE and verify CUDA graph replay == 0.0!
+                from frank.compensator import FrankMoEOuterCompensator
+                mcomp_l1 = FrankMoEOuterCompensator(
+                    torch.randn(e_cnt, 8, h_dim, dtype=torch.bfloat16) * 0.01,
+                    torch.randn(e_cnt, h_dim, 8, dtype=torch.bfloat16) * 0.01,
+                )
+                assert runner_l1.routed_experts.quant_method.attach_frk1_moe_compensator(runner_l1.routed_experts, mcomp_l1)
                 with torch.no_grad():
                     eager = runner_l1(x_cg, rl_cg).clone()
                     for _ in range(3):
@@ -2211,6 +2218,22 @@ class TestMarlinPTXAndLinearSVDCompensator:
                     cg.replay()
                     torch.cuda.synchronize()
                     assert (cg_out.float() - eager.float()).abs().max().item() == 0.0
+
+                # Verify GPU-resident 3D Mode-C (2.75 bpw) active-expert MoE execution (0 BF16 expansion!)
+                from frank.mode_c import quantize_mode_c
+                mc13 = quantize_mode_c(w13_l1.float(), n16=44)
+                mc2 = quantize_mode_c(w2_l1.float(), n16=44)
+                with torch.device(dev):
+                    runner_mc = FusedMoEFactory(
+                        num_experts=e_cnt, top_k=topk, hidden_size=h_dim, intermediate_size=i_dim,
+                        params_dtype=torch.bfloat16, quant_config=qcfg,
+                        prefix="language_model.model.layers.3.mlp.experts",
+                    )
+                assert runner_mc.routed_experts.quant_method.attach_frk1_mode_c_experts(runner_mc.routed_experts, mc13, mc2)
+                assert runner_mc.routed_experts.w13_weight.numel() == 0  # 0 BF16 expansion!
+                with torch.no_grad():
+                    out_mc = runner_mc(x_cg, rl_cg)
+                    assert torch.isfinite(out_mc).all() and out_mc.shape == x_cg.shape
 
     def test_vram_ladder_math_and_host_mmap_ple_mount(self, tmp_path: Path):
         """Verify exact VRAM-tier ladder math, PLE/vision offload invariants, and 0-GPU-VRAM PLE mounting."""
@@ -2329,6 +2352,37 @@ class TestMarlinPTXAndLinearSVDCompensator:
         got_emb = mounted_emb(q_ids).float()
         assert torch.allclose(got_emb, emb_w.to(torch.bfloat16)[q_ids].float())
         mounted.close()
+
+        # 4. Verify FrankMoEOuterCompensator fitting + FRK1 roundtrip + HF ladder card renderer
+        from frank.compensator import FrankMoEOuterCompensator, fit_moe_outer_svd_compensator
+        from frank.container import load_frk1
+        from frank.mode_n import quantize_nvfp4
+        from frank.vram_ladder import render_hf_ladder_card
+
+        torch.manual_seed(29)
+        e_c, h_c, i_c = 4, 64, 64
+        w13_c = torch.randn(e_c, 2 * i_c, h_c) * 0.08
+        w2_c = torch.randn(e_c, h_c, i_c) * 0.08
+        q13_c = quantize_nvfp4(w13_c.reshape(e_c * 2 * i_c, h_c)).dequantize(torch.float32).view(e_c, 2 * i_c, h_c)
+        q2_c = quantize_nvfp4(w2_c.reshape(e_c * h_c, i_c)).dequantize(torch.float32).view(e_c, h_c, i_c)
+        x_cal = torch.randn(48, h_c)
+        mcomp, mstats = fit_moe_outer_svd_compensator(w13_c, w2_c, q13_c, q2_c, x_cal, rank=8)
+        assert mcomp is not None and mstats["accepted_experts"] >= 1.0 and mstats["rel_reduction"] > 0.03
+        mc_p = tmp_path / "moe_comp.frk1"
+        save_frk1(mc_p, {"layer.0.mlp.experts.frank_moe_comp": mcomp.to_frk1_record("layer.0.mlp.experts.frank_moe_comp")})
+        loaded_mc, _, _ = load_frk1(mc_p, reconstruct_typed=True)
+        mcomp2 = loaded_mc["layer.0.mlp.experts.frank_moe_comp"]
+        assert isinstance(mcomp2, FrankMoEOuterCompensator)
+        assert torch.equal(mcomp2.a_weight, mcomp.a_weight)
+
+        card = render_hf_ladder_card(
+            q4_ladder["24GB"],
+            repo_id="darioooooo0o/Qwen4-35B-A3B-Frank-24GB",
+            base_model_id="Qwen/Qwen4-35B-A3B",
+            all_tiers=list(q4_ladder.values()),
+        )
+        assert "FRANK_HOST_MMAP_PLE=1" in card and "darioooooo0o/Qwen4-35B-A3B-Frank-24GB" in card
+        assert "https://github.com/riceharvest/frank" in card and "@imdariotoo" in card
 
 
 

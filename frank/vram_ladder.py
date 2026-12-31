@@ -941,6 +941,8 @@ def plan_vram_tier(
         speed_tier = "cpu_moe_offload_slow"
     elif reg.marlin_pure:
         speed_tier = "marlin_100pct"
+    elif reg.allow_cold_mode_c:
+        speed_tier = "gpu_active_expert_mode_c"
     else:
         speed_tier = "mixed_fallback"
 
@@ -1061,3 +1063,127 @@ def format_vram_ladder(recipes: Sequence[VRAMTierRecipe]) -> str:
             f"| {off_s}"
         )
     return "\n".join(lines)
+
+
+def render_hf_ladder_card(
+    recipe: VRAMTierRecipe,
+    *,
+    repo_id: str,
+    base_model_id: str,
+    all_tiers: Optional[Sequence[VRAMTierRecipe]] = None,
+) -> str:
+    """Render a clean HuggingFace model card (`README.md`) for one pre-quantized VRAM-tier repo."""
+    lines = [
+        "---",
+        f"base_model: {base_model_id}",
+        "tags:",
+        "  - frank",
+        "  - frk1",
+        "  - quantization",
+        "  - vllm",
+        f"  - vram-{recipe.tier_label.lower()}",
+        "license: apache-2.0",
+        "---",
+        "",
+        f"# {repo_id.split('/')[-1]}",
+        "",
+        f"Pre-quantized **Frank (FRK1)** build of `{base_model_id}` optimized specifically for **{recipe.tier_label} VRAM** GPUs with **{recipe.achieved_ctx:,}-token** resident context (`{recipe.ctx_coverage_pct:.0f}%` of max context).",
+        "",
+        "## VRAM Budget Ledger",
+        f"- **Target GPU:** `{recipe.tier_label}` (`{recipe.total_gpu_gib:.2f} GiB` allocated / `{recipe.free_margin_gib:.2f} GiB` headroom)",
+        f"- **Regime:** `{recipe.regime_name}` (`{recipe.effective_gpu_bpw:.2f} bpw` GPU-resident, speed tier `{recipe.serve_speed_tier}`)",
+        f"- **Weights on GPU:** `{recipe.weights_gpu_gib:.2f} GiB` + SVD compensators `{recipe.compensators_gpu_gib:.2f} GiB` (rank `{recipe.compensator_rank}`, `{len(recipe.promoted_fp8_layers)}` FP8-promoted layers)",
+        f"- **KV Cache:** `{recipe.kv_cache_gib:.2f} GiB` (`{recipe.kv_cache_dtype}` at `{recipe.achieved_ctx:,}` tokens, `B={recipe.batch_size}`)",
+        f"- **Offloading:** Engram/PLE host-mmap=`{recipe.offload_engram_ple}` (`{recipe.ple_host_gib:.2f} GiB` host / `0 GiB` GPU), Vision offloaded=`{recipe.offload_vision}`, Untied embed CPU=`{recipe.offload_embed_tokens}`",
+        "",
+        "## Serve in Stock vLLM",
+        "",
+        "```bash",
+        "pip install git+https://github.com/riceharvest/frank.git",
+        recipe.serve_cmd.replace(f"./{recipe.model_name.split('/')[-1]}-Frank-{recipe.tier_label}", repo_id),
+        "```",
+        "",
+    ]
+    if all_tiers:
+        lines.append("## Full VRAM Ladder")
+        lines.append("")
+        lines.append("```text")
+        lines.append(format_vram_ladder(all_tiers))
+        lines.append("```")
+        lines.append("")
+    lines.extend(
+        [
+            "## Stack & Links",
+            "- **Frank (weights):** https://github.com/riceharvest/frank",
+            "- **ManifoldKV (KV cache):** https://github.com/riceharvest/manifold-kv",
+            "- **UniSpec (speculative decoding):** https://github.com/riceharvest/unispec",
+            "- **Author:** [@imdariotoo](https://x.com/imdariotoo)",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def build_hf_ladder_release(
+    model_or_path: str | Path,
+    out_root: str | Path,
+    *,
+    vram_tiers_gb: Sequence[float] = (48.0, 32.0, 24.0, 16.0),
+    target_ctx: Optional[int] = None,
+    calib_mode: str = "online",
+    calib_data: Optional[str | Path] = None,
+    push_hf_prefix: Optional[str] = None,
+    device: str = "auto",
+    dtype: Any = None,
+    verbose: bool = True,
+) -> List[Dict[str, Any]]:
+    """Quantize every feasible VRAM tier, generate HF model cards, and optionally upload to HuggingFace."""
+    import torch
+    from .hf_quantize import quantize_hf_model
+
+    eff_dtype = torch.bfloat16 if dtype is None else dtype
+    root = Path(out_root)
+    root.mkdir(parents=True, exist_ok=True)
+    recipes = build_vram_ladder(model_or_path, vram_tiers_gb=vram_tiers_gb, target_ctx=target_ctx)
+    slug = str(model_or_path).rstrip("/").split("/")[-1]
+    results: List[Dict[str, Any]] = []
+
+    for rec in recipes:
+        if not rec.feasible:
+            results.append({"tier": rec.tier_label, "feasible": False, "notes": rec.notes})
+            continue
+        tier_dir = root / f"{slug}-Frank-{rec.tier_label}"
+        rep = quantize_hf_model(
+            model_or_path,
+            tier_dir,
+            target_vram_gb=rec.vram_gb,
+            target_ctx=rec.achieved_ctx,
+            calib_mode=calib_mode,
+            calib_data=calib_data,
+            device=device,
+            dtype=eff_dtype,
+            verbose=verbose,
+        )
+        repo_id = f"{push_hf_prefix}-{rec.tier_label}" if push_hf_prefix else f"{slug}-Frank-{rec.tier_label}"
+        card = render_hf_ladder_card(rec, repo_id=repo_id, base_model_id=str(model_or_path), all_tiers=recipes)
+        (tier_dir / "README.md").write_text(card, encoding="utf-8")
+        uploaded_url = None
+        if push_hf_prefix:
+            from huggingface_hub import HfApi
+
+            api = HfApi()
+            api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
+            api.upload_folder(folder_path=str(tier_dir), repo_id=repo_id, repo_type="model")
+            uploaded_url = f"https://huggingface.co/{repo_id}"
+        results.append(
+            {
+                "tier": rec.tier_label,
+                "feasible": True,
+                "out_dir": str(tier_dir),
+                "effective_bpw": round(rep.byte_report.effective_bpw, 4),
+                "total_counted_bytes": rep.byte_report.total_counted_bytes,
+                "repo_id": repo_id,
+                "uploaded_url": uploaded_url,
+            }
+        )
+    return results

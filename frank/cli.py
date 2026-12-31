@@ -24,8 +24,10 @@ from .container import FRK1IntegrityError, read_frk1_header
 from .hf_quantize import QUANTIZE_PRESETS, quantize_hf_model
 from .vram_ladder import (
     DEFAULT_VRAM_TIERS_GB,
+    build_hf_ladder_release,
     build_vram_ladder,
     format_vram_ladder,
+    render_hf_ladder_card,
 )
 from .laws import (
     DomainPrecisionSpec,
@@ -321,6 +323,26 @@ def _cmd_ladder(ns: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ladder_build(ns: argparse.Namespace) -> int:
+    tiers = [float(x.strip()) for x in ns.vram_tiers.split(",") if x.strip()]
+    target_ctx = None if (ns.ctx is None or str(ns.ctx).strip().lower() == "max") else int(ns.ctx)
+    dtype = torch.bfloat16 if ns.dtype == "bfloat16" else torch.float16
+    res = build_hf_ladder_release(
+        ns.model,
+        ns.out_root,
+        vram_tiers_gb=tiers,
+        target_ctx=target_ctx,
+        calib_mode=ns.calib_mode,
+        calib_data=ns.calib_data,
+        push_hf_prefix=ns.push_hf_prefix,
+        device=ns.device,
+        dtype=dtype,
+        verbose=True,
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def _cmd_inspect(ns: argparse.Namespace) -> int:
     vram_gbs = [float(x.strip()) for x in ns.vram_gb.split(",") if x.strip()]
     try:
@@ -492,6 +514,21 @@ def build_frank_parser() -> argparse.ArgumentParser:
     p_l.add_argument("--offload-ple", choices=("auto", "always", "never"), default="auto")
     p_l.add_argument("--json", action="store_true", help="Emit full JSON recipes + VRAM ledgers")
     p_l.set_defaults(func=_cmd_ladder)
+
+    p_lb = sub.add_parser(
+        "ladder-build",
+        help="Quantize a full VRAM-tier ladder, write HuggingFace README.md cards, and optionally upload",
+    )
+    p_lb.add_argument("model", help="Local path or HuggingFace repo ID")
+    p_lb.add_argument("--out-root", required=True, help="Output root directory for per-tier folders")
+    p_lb.add_argument("--vram-tiers", default="48,32,24,16", help="Comma-separated GPU VRAM tiers in GB")
+    p_lb.add_argument("--ctx", default="max", help="Target context length (integer or 'max')")
+    p_lb.add_argument("--calib-mode", choices=("online", "full"), default="online")
+    p_lb.add_argument("--calib-data", default=None)
+    p_lb.add_argument("--push-hf-prefix", default=None, help="Optional HF repo prefix (e.g. darioooooo0o/Qwen4-35B-A3B-Frank)")
+    p_lb.add_argument("--device", default="auto")
+    p_lb.add_argument("--dtype", choices=("bfloat16", "float16"), default="bfloat16")
+    p_lb.set_defaults(func=_cmd_ladder_build)
 
     p_i = sub.add_parser("inspect", help="Verify FRK1 SHA-256, all 6 laws, R141, and unified VRAM budgets")
     p_i.add_argument("dir", help="Frank serving directory containing model.frk1")

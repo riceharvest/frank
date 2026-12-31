@@ -55,6 +55,7 @@ from .container import (
     make_fp8_row_frk1_record,
     make_raw_frk1_record,
     save_frk1,
+    to_frk1_record,
 )
 from .laws import (
     DomainPrecisionSpec,
@@ -2416,6 +2417,27 @@ def quantize_hf_model(
                     )
                 )
                 return rec_3d
+            # GPU-resident 3D Mode-C (2.75-3.00 bpw) for ultra-tight 16GB/12GB VRAM tiers!
+            if eff_allow_cold_mc and cold_moe_mode == "mode_c":
+                mc_3d = quantize_mode_c(w.to(device=dev, dtype=torch.float32), n16=eff_mc_n16)
+                rec_mc = to_frk1_record(pname, mc_3d)
+                rec_mc.extra_meta.update({"role": "moe_packed_3d_mode_c", "packed_3d_shape": [e_cnt, n_out, k_in]})
+                layer_specs.append(
+                    LayerQuantSpec(
+                        name=pname,
+                        mode=FrankMode.MODE_C_SLAB,
+                        fusion_group=0,
+                        s_global=1.0,
+                        rotation_kind="none",
+                        rotation_block_size=1,
+                        rot_seed=0,
+                        is_cold_moe_expert=True,
+                        max_batch_m=int(max_batch_m),
+                        codec_family="mode_c",
+                        target_mma="register_unpack",
+                    )
+                )
+                return rec_mc
             # Quantize in 32-expert chunks on GPU (peak VRAM < 300 MB) sharing a single s_global!
             sg_3d = compute_shared_s_global([w.reshape(e_cnt * n_out, k_in)])
             packed_chunks: List[torch.Tensor] = []
@@ -4381,6 +4403,27 @@ def quantize_hf_model_streaming(
                     )
                 )
                 return rec_3d
+            # GPU-resident 3D Mode-C (2.75-3.00 bpw) for ultra-tight 16GB/12GB VRAM tiers!
+            if eff_allow_cold_mc and cold_moe_mode == "mode_c":
+                mc_3d = quantize_mode_c(w.to(device=dev, dtype=torch.float32), n16=eff_mc_n16)
+                rec_mc = to_frk1_record(pname, mc_3d)
+                rec_mc.extra_meta.update({"role": "moe_packed_3d_mode_c", "packed_3d_shape": [e_cnt, n_out, k_in]})
+                layer_specs.append(
+                    LayerQuantSpec(
+                        name=pname,
+                        mode=FrankMode.MODE_C_SLAB,
+                        fusion_group=0,
+                        s_global=1.0,
+                        rotation_kind="none",
+                        rotation_block_size=1,
+                        rot_seed=0,
+                        is_cold_moe_expert=True,
+                        max_batch_m=int(max_batch_m),
+                        codec_family="mode_c",
+                        target_mma="register_unpack",
+                    )
+                )
+                return rec_mc
             # Quantize in 32-expert chunks on GPU (peak VRAM < 300 MB) sharing a single s_global!
             sg_3d = compute_shared_s_global([w.reshape(e_cnt * n_out, k_in)])
             packed_chunks: List[torch.Tensor] = []
