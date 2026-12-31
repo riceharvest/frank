@@ -1,30 +1,156 @@
-# Frank (`FRK1`): Frankenstein's Monster of Late-2026 Weight Quantization
+# Frank (`FRK1`): Multi-Regime Weight Quantization with a Six-Law Non-Composition Firewall, Marlin PTX Serving, and X-Weighted BF16 SVD Compensators
 
-[![License](https://img.shields.io/badge/License-Apache%202.0-0B4F8A.svg)](LICENSE)
+[![HF Checkpoint](https://img.shields.io/badge/HuggingFace-Muse--30B--Frank--NL-FFB000.svg)](https://huggingface.co/darioooooo0o/Muse-Glimmer-1.5-30B-Frank-NL)
 [![Container](https://img.shields.io/badge/Container-FRK1%20SHA--256-0E8A72.svg)](frank/container.py)
 [![Firewall](https://img.shields.io/badge/Firewall-6%20Non--Composition%20Laws-C53030.svg)](frank/laws.py)
 [![vLLM Plugin](https://img.shields.io/badge/vLLM-Stock%20V1%20Marlin%20PTX%20%2B%20FULL%20CG-5A4FCF.svg)](frank/vllm_quant.py)
+[![License](https://img.shields.io/badge/License-Apache%202.0-0B4F8A.svg)](LICENSE)
 
 **Frank** is Frankenstein's monster stitching together every real, non-slop quantization primitive from late 2026 — **a meme that actually tries**.
 
-Hardware-native FP4 formats (`NVFP4`, `MXFP4`) keep falling off cliffs on real 30B–35B checkpoints when applied uniformly or composed illegally (rotating weights into `G=16`, uncoupled SmoothQuant into `E2M1`, or quantizing sensitive attention/spine tensors). **Frank** puts each proven primitive strictly in its legal lane inside one aligned SHA-256 **`FRK1`** container, blocks illegal combinations at build time with a **6-Law Non-Composition Firewall**, quantizes 30B–35B checkpoints in **`O(1 layer)` streaming VRAM (`4.3–10.0 GB`)**, and serves directly in **stock `vLLM 0.36.0` V1 via CUDA Marlin PTX + FULL CUDA graphs** on a single 24 GB GPU where Stock BF16 OOMs.
+Hardware-native FP4 formats (`NVFP4`, `MXFP4`) keep falling off cliffs on real 30B–35B checkpoints when applied uniformly or composed illegally (rotating weights into `G=16`, uncoupled SmoothQuant into `E2M1`, or crushing routers, QSA indexers, GDN, and PLE tables into 4-bit). **Frank** assigns each proven primitive strictly to its legal lane inside one aligned, SHA-256-verified **`FRK1`** container, blocks illegal combinations at build time with a **6-Law Non-Composition Firewall**, quantizes 30B–35B checkpoints in **`O(1 layer)` streaming VRAM (`4.3–10.0 GB`)**, and serves directly in **stock `vLLM 0.36.0` V1 via built-in CUDA Marlin PTX + FULL CUDA graphs** on a single 24 GB GPU where Stock BF16 OOMs.
 
-- **Dense 30B (`meta-models/Muse-Glimmer-1.5-30B`, single 24 GB L4):** **`Frank near-lossless`** (`16.23 GB no_emb`, `5.16 bpw`, `FP8-row` attn/edge + `NVFP4` MLP + `200` closed-form X-weighted BF16 SVD compensators) cuts 6-domain KL **`2.41×` below KIndex `AWQ-W4A16`** (`8.21` vs `19.80 mnat`) and **`1.90×` below `RTN NVFP4`** (`15.56 mnat`), hits **`97.40%` Top-1 (`100.0%` Top-5)** with **`0.000%` confident flips** (`+0.32%` ΔPPL), and runs live on **stock `vLLM 0.36.0` Marlin PTX** (`260/260` Marlin layers, `4/4 FULL CG`) at **`12.01 / 44.91 / 89.07 / 169.51 tok/s`** (`B=1/4/8/16`, **`1.50×` faster** than pure Triton, **`2.13×` faster boot** than AWQ `143s` vs `304s`, **`~97%` HBM-bandwidth parity** with AWQ Marlin).
-- **Hybrid 35B MoE (`Qwen/Qwen4-35B-A3B`, 30 GDN + 10 QSA + 256E/8A MoE + 4× HC + 41 GB PLE/Engram):** streamed in **`4.34 GB` peak VRAM**, **`Frank near-lossless`** (`20.14 GB no_emb`, `4.55 bpw`, `GateRQ 4-bit PLE` `10.24 GB`) cuts 6-domain KL **`3.15×` below uniform `RTN NVFP4`** (`35.58` vs `112.04 mnat`), **`5.29×` fewer confident flips** (`0.561%` vs `2.965%`), eliminates perplexity collapse (`-0.23%` vs `+5.38%` ΔPPL), and holds **`1.82 mnat` on 100-turn trajectories** (`99.63%` Top-1, `0.000%` cflip — **beating `FP8-row` `2.61 mnat`**).
-- **Ready-to-serve checkpoint:** [`darioooooo0o/Muse-Glimmer-1.5-30B-Frank-NL`](https://huggingface.co/darioooooo0o/Muse-Glimmer-1.5-30B-Frank-NL) (HuggingFace, FRK1).
+On **`meta-models/Muse-Glimmer-1.5-30B`** (single 24 GB Colab L4, exact `O(1 layer)` BF16 teacher), **`Frank near-lossless`** (`16.23 GB no_emb`, `5.16 bpw`, `FP8-row` attn/edge + `NVFP4` MLP + `200` X-weighted BF16 SVD compensators) cuts 6-domain KL **`2.41×` below KIndex `AWQ-W4A16`** (`8.21` vs `19.80 mnat`) and **`1.90×` below `RTN NVFP4`** (`15.56 mnat`), hits **`97.40%` Top-1 (`100.0%` Top-5)** with **`0.000%` confident flips** (`+0.32%` ΔPPL), and runs live on **stock `vLLM 0.36.0` Marlin PTX** (`260/260` Marlin layers, `4/4 FULL CG`) at **`12.01 / 44.91 / 89.07 / 169.51 tok/s`** (`B=1/4/8/16`, **`1.50×` faster** than pure Triton, **`2.13×` faster boot** than AWQ `143s` vs `304s`, **`~97%` HBM-bandwidth parity** with AWQ Marlin). On **`Qwen/Qwen4-35B-A3B`** (hybrid 30 GDN + 10 QSA + 256E/8A MoE + 4× HC + 41 GB PLE/Engram, streamed in **`4.34 GB` peak VRAM**), **`Frank near-lossless`** (`20.14 GB no_emb`, `4.55 bpw`, `GateRQ 4-bit PLE` `10.24 GB`) cuts 6-domain KL **`3.15×` below uniform `RTN NVFP4`** (`35.58` vs `112.04 mnat`), **`5.29×` fewer confident flips** (`0.561%` vs `2.965%`), eliminates perplexity collapse (`-0.23%` vs `+5.38%` ΔPPL), and hits **`1.82 mnat` on 100-turn trajectories** (`99.63%` Top-1, `0.000%` cflip — **beating `FP8-row` `2.61 mnat`**).
 
 <p align="center">
   <img src="figs/fig1_hero_overview.png" alt="Frank FRK1 Precision Routing, Muse-Glimmer-1.5-30B 6-Domain Quality, and Live Stock vLLM 0.36.0 Marlin PTX Serving on Single 24 GB L4" width="100%">
 </p>
 
-- **Right precision per lane:** `Mode-N` (`NVFP4 4/6` + `ScaleSearch` + `QUASAR` `ct_divisor_snap` / `INT4-G128`, $U=I$) + closed-form X-weighted BF16 SVD residual compensators (`frank/compensator.py`), `Mode-M` (`MXFP6`/`MXFP4` + block-local `H_32` + `Midmax`), `Mode-C` (`0x3600` 4 KiB cold-MoE slabs at $M<32$), `Zipf-MCKP` `lm_head`, non-Zipf `GateRQ` Engram/PLE, and a protected `FP32/BF16/FP8` spine.
-- **Zero-fork stock `vLLM` V1 Marlin PTX + stack co-design:** `--quantization frank --load-format frank` repacks `NVFP4`, `INT4`, `MXFP4`, and `FP8-row` per-layer into stock vLLM CUDA **Marlin PTX** (`0 B` extra VRAM, `frank::marlin_linear` opaque custom op, `4/4 FULL CUDA graphs`, Law-6 `0.0` `M=1..16` bit-exactness), plus offline `ManifoldKV v5` $R_v$ absorption and `UniSpec` verify lock.
+---
+
+## How It Works (30-Second Intuition)
+
+Most quantization repos try to force one 4-bit hammer onto every weight in a 30B–35B model — or stack incompatible tricks (like Hadamard rotation + `G=16` microscaling + uncoupled SmoothQuant) that silently fight each other. Real modern LLMs (dense GQA, 256-expert MoE, Gated DeltaNet, QSA indexers, Hyper-Connections, and 41 GB PLE/Engram tables) fail at four very specific fracture points:
+
+1. **Illegal compositions amplify error instead of reducing it.** Rotating weights with `H_32` into `G=16 NVFP4` smears heavy-tailed outliers *across* two 16-element `UE4M3` micro-blocks (empirically degrading `Muse-30B` KL by `+15.1%`, tail CVaR 1% by `+22.3%`, confident flips by `+49%`, and ΔPPL by `3.03×`). Frank's **6-Law Firewall** (`frank/laws.py`) makes illegal compositions a build-time error.
+2. **Scalar 4-bit grids lose a handful of high-energy activation-outlier directions in MLP `down_proj` / `gate_proj` / `up_proj`.** Rather than abandoning hardware-fast MMA layouts for slow stateful trellis VQ, Frank pairs `NVFP4` (`4/6` + `ScaleSearch ±2 ULP` + `QUASAR` `ct_divisor_snap`) with a **closed-form X-weighted low-rank BF16 SVD residual compensator** (`y += (x @ A.T) @ B.T`, `+0.11 bpw` total, `2.9–3.7×` lower error per compensated layer, `<15 µs` cuBLAS, 100% CUDA-graph safe, with an adversarial dead-channel RMS floor so held-out prompts never spike).
+3. **Architecture spines break catastrophically in 4-bit.** Putting MoE routers, QSA indexers, GDN/mHC mixers, attention projections, or edge layers into uniform 4-bit causes `3.15×` KL collapse on `Qwen4-35B-A3B`. Frank enforces strict precision floors (`FP32` routers, `BF16` QSA/PLE/`ssm_beta_alpha`, `FP8-row` attention/edge/spine) while compressing huge PLE/Engram tables `4.0×` via non-Zipf `GateRQ` 4-bit.
+4. **Portable Triton dequant leaves ~2× serving speed on the table on Ampere/Ada/Hopper.** Stock `vLLM` already ships hand-tuned CUDA **Marlin PTX** kernels for `NVFP4`, `INT4`, `MXFP4`, and `FP8`. Frank's out-of-tree plugin repacks every layer on the fly into Marlin PTX format (`0 B` extra VRAM, `frank::marlin_linear` opaque custom op, `4/4 FULL CUDA graphs`, Law-6 `0.0` `M=1..16` bit-exactness) — delivering **`~97%` HBM-bandwidth parity with AWQ Marlin** at `2.41×` lower KL.
+
+### Minimal Python Example (Runs on CPU or GPU)
+
+```python
+import torch
+from frank.laws import FrankConfig, FrankMode, LayerQuantSpec, NonCompositionLawError, validate_frank_config
+from frank.mode_n import quantize_nvfp4
+from frank.compensator import fit_linear_svd_compensator
+from frank.kernels import spec_verify_linear
+
+# 1. Build-time 6-Law Firewall: trying to compose H_32 rotation into G=16 NVFP4 is rejected immediately!
+try:
+    validate_frank_config(FrankConfig(layers=(
+        LayerQuantSpec(name="mlp.down_proj", mode=FrankMode.MODE_N_NVFP4, rotation_kind="block_local_h32", rotation_block_size=32),
+    )))
+except NonCompositionLawError as exc:
+    print(f"Firewall caught illegal composition: {exc}")
+
+# 2. Quantize a heavy-tailed MLP weight [256 x 512] with Mode-N NVFP4 (4/6 + ScaleSearch + QUASAR)
+#    and fit a closed-form X-weighted BF16 SVD residual compensator (with dead-channel floor guard).
+torch.manual_seed(0)
+W = torch.randn(256, 512) * 0.04
+W[:, :8] *= 6.0                                  # heavy-tailed weight outlier channels
+X_cal = torch.randn(128, 512)
+X_cal[:, :8] *= 8.0                              # heavy-tailed activation outlier channels
+X_cal[:, -16:] = 0.0                             # adversarial dead channels during calibration
+
+q = quantize_nvfp4(W)                            # legal Mode-N (U = I, G = 16, 4.50 bpw)
+W_q = q.dequantize(dtype=torch.float32)
+comp, stats = fit_linear_svd_compensator(W, W_q, x_cal=X_cal, rank=16, dtype=torch.bfloat16)
+
+# 3. Verify held-out output MSE reduction & Law-6 bit-exactness across M=1 decode vs M=16 spec-verify
+X_test = torch.randn(16, 512)
+X_test[:, :8] *= 8.0
+y_ref = X_test @ W.T
+mse_base = (y_ref - X_test @ W_q.T).pow(2).mean().item()
+mse_comp = (y_ref - (X_test @ W_q.T + comp(X_test))).pow(2).mean().item()
+
+y_m1 = spec_verify_linear(X_test[:1], q)
+y_m16 = spec_verify_linear(X_test, q)
+print(f"Held-out MSE: {mse_base:.5f} -> {mse_comp:.5f} ({mse_base / mse_comp:.2f}x reduction)")
+print(f"Law-6 M=1 vs M=16 max_abs_diff: {(y_m1[0] - y_m16[0]).abs().max().item():.1f}")
+```
 
 ---
 
-## 1. Verified `Muse-Glimmer-1.5-30B` Quality & Live Stock `vLLM 0.36.0` Marlin PTX Head-to-Head
+## Install & Quickstart (Stock vLLM V1 — Zero Fork)
 
-Receipts: [`results/colab_l4_muse_glimmer_30b_v2_marlin_svd.json`](results/colab_l4_muse_glimmer_30b_v2_marlin_svd.json) & [`results/colab_l4_muse_glimmer_30b_e2e.json`](results/colab_l4_muse_glimmer_30b_e2e.json). Verified on a single Colab **NVIDIA L4** (`sm_89`, `23.66 GB / 22.03 GiB`, PyTorch `2.14.1+cu130`, Triton `3.8.0`, `transformers 5.24.1`, stock `vllm 0.36.0`, `81` CUDA/Marlin/SVD tests green). Exact BF16 teacher (`ppl_ref = 2.5334`) across 6 held-out domains (`1,536` tok: code, math proof, JSON tools, systems arch, debug RCA, reasoning prose) + 100-turn agentic trajectory (`1,600` tok).
+`frank` installs as a `vllm.general_plugins` out-of-tree plugin, auto-registering `--quantization frank` and `--load-format frank` on stock `vLLM` V1 with zero forks or patches:
+
+```bash
+pip install -e ".[hf,triton,vllm]"      # full quantizer + Triton kernels + stock vLLM V1 Marlin PTX plugin
+```
+
+### 1. Serve the Pre-Quantized 30B Checkpoint Directly from HuggingFace (Single 24 GB GPU)
+
+```bash
+vllm serve darioooooo0o/Muse-Glimmer-1.5-30B-Frank-NL \
+  --quantization frank --load-format frank \  # auto-repacks 260/260 layers per-layer into CUDA Marlin PTX
+  --language-model-only \                     # skip 3.8 GB vision tower for text-only serving
+  --max-model-len 2048 --enable-prefix-caching
+```
+
+### 2. Quantize Any 30B–70B HF Model in `O(1 Layer)` Streaming VRAM (`<10 GB`)
+
+```bash
+# Quality-first 100% Marlin-PTX checkpoint (FP8 attn/edge + NVFP4 MLP + X-weighted BF16 SVD compensators)
+frank quantize meta-models/Muse-Glimmer-1.5-30B --out ./muse-30b-frk1 \
+  --preset near-lossless --calib-mode full --calib-max-samples 16 --calib-seq-len 256 \
+  --streaming --max-ram-gib 16
+
+# Verify SHA-256 checksums, 128B/4KiB alignments, all 6 Laws, R141 guards, and exact byte budget
+frank inspect ./muse-30b-frk1
+```
+
+### 3. Full-Stack Long-Context Agent Serving (`Frank` + `ManifoldKV v5` + `UniSpec v2`)
+
+```bash
+# Offline RoPE-free ManifoldKV R_v absorption deletes 2 online rotation GEMMs/layer
+frank quantize meta-models/Muse-Glimmer-1.5-30B --out ./muse-30b-frk1-mkv \
+  --preset near-lossless --calib-mode full --streaming --absorb-manifold-kv
+
+MANIFOLD_KV_PROFILE=agent-parallel-longctx \
+MANIFOLD_KV_ABSORBED_RV=1 \
+vllm serve ./muse-30b-frk1-mkv \
+  --quantization frank --load-format frank \
+  --kv-cache-dtype manifold_4b_s4d2b \
+  --language-model-only --enable-prefix-caching
+```
+
+### Shipped Quantization Presets
+
+| `--preset` | Attention / Edge MLP | Interior Dense / Hot MLP | Cold MoE Experts | `lm_head` (`Zipf-MCKP`) | Typical `bpw` (`no_emb`) | Serving Path (`sm_80..sm_90`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `lossless-max` | `FP8-row` | `MXFP6 + H_32` | `NVFP4` | `100% FP8` | `~6.3 bpw` | Marlin PTX (`FP8`/`NVFP4`) + Triton (`MXFP6`) |
+| **`near-lossless`** | **`FP8-row`** | **`NVFP4` + BF16 SVD comp** | **`MXFP4 + H_32`** | **`FP8` + `NVFP4` (0 Mode-C)** | **`~4.6–5.2 bpw`** | **100% CUDA Marlin PTX + BF16 cuBLAS** *(recommended)* |
+| `balanced` | `MXFP6 + H_32` | `NVFP4` | `Mode-C 0x3600` (`3.0 bpw`) | `FP8` + `NVFP4` | `~4.4–4.8 bpw` | Marlin PTX (`NVFP4`) + Triton (`MXFP6`/`Mode-C`) |
+| `max-compress` | `MXFP4 + H_32` | `MXFP4 + H_32` | `Mode-C 0x3600` (`2.75 bpw`) | Compact 3-tier | `~3.8–4.2 bpw` | Marlin PTX (`MXFP4`) + Triton (`Mode-C`) |
+
+<details>
+<summary><b>Advanced CLI Flags, Environment Controls & Python Loader API</b></summary>
+
+- `VLLM_FRANK_MARLIN=1` (default): automatically repacks `MODE_N_NVFP4`, `MODE_N_INT4_G128`, `MODE_M_MXFP4_H32`, and `FP8_BLK128` (`fp8_row`) per-layer at load time into stock vLLM CUDA Marlin PTX layout, immediately freeing the raw FRK1 buffers (`0 B` extra VRAM). Set `VLLM_FRANK_MARLIN=0` to force portable Triton kernels.
+- `--compensator-rank N`: override the X-weighted BF16 SVD compensator rank (`default: 64` on `down_proj` and `32` on `gate_proj`/`up_proj` for `min(N, K) >= 1024` under `near-lossless` full calibration; `0` disables compensators).
+- `--calib-data traces.jsonl`: supply real agentic/tool-calling transcripts for calibration (recommended for long-horizon reasoning models).
+- `--absorb-manifold-kv`: pre-fold per-layer Haar-orthogonal $R_v$ into `(W_V, W_O)` (GQA) or latent rotation into `(W_DKV, W_UK, W_UV)` (MLA) with zero online runtime cost.
+- `frank eval ./muse-30b-frk1 --ref meta-models/Muse-Glimmer-1.5-30B`: run full 6-domain + 100-turn agentic distortion evaluation (KL, TV, CVaR 1%, confident flips `>=1 nat`, Voronoi LDD, ΔPPL).
+
+```python
+from frank.hf_loader import load_frk1_hf_model
+from frank.vllm_quant import register
+
+register()  # auto-invoked by vllm.general_plugins entry point
+model, tokenizer, meta = load_frk1_hf_model("./muse-30b-frk1", device="cuda")
+```
+
+</details>
+
+---
+
+## Headline Results & Figures
+
+### 1. Dense 30B: `meta-models/Muse-Glimmer-1.5-30B` Quality & Live Stock `vLLM 0.36.0` Marlin PTX
+
+Receipts: [`results/colab_l4_muse_glimmer_30b_v2_marlin_svd.json`](results/colab_l4_muse_glimmer_30b_v2_marlin_svd.json) & [`results/colab_l4_muse_glimmer_30b_e2e.json`](results/colab_l4_muse_glimmer_30b_e2e.json). Verified on a single Colab **NVIDIA L4** (`sm_89`, `23.66 GB / 22.03 GiB`, PyTorch `2.14.1+cu130`, Triton `3.8.0`, `transformers 5.24.1`, stock `vllm 0.36.0`). Exact `O(1 layer)` BF16 teacher (`ppl_ref = 2.5334`) across 6 held-out domains (`1,536` tok: code, math proof, JSON tools, systems arch, debug RCA, reasoning prose) + 100-turn agentic trajectory (`1,600` tok).
 
 | Method (`meta-models/Muse-Glimmer-1.5-30B`) | `no_emb` GB (`bpw`) | Mean KL (↓) | Mean TV (↓) | CVaR 1% (↓) | Conf. Flips (≥1 nat) | Top-1 / Top-5 (↑) | Geomean LDD (↓) | Live L4 `vLLM` `B=1 / 4 / 8 / 16` (`tok/s`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -36,14 +162,27 @@ Receipts: [`results/colab_l4_muse_glimmer_30b_v2_marlin_svd.json`](results/colab
 | `Law-1 Violation` (`H32 → G=16 NVFP4`) | `14.15` (`4.50`) | `17.91 mnat` | `0.0364` | `0.3422` | `0.236%` | `96.35% / 99.93%` | `53.23` | *(blocked by `frank/laws.py`)* |
 | `AWQ-W4A16` (`stelterlab`, KIndex `84.4`) | `15.77` (`4.21`) | `19.80 mnat` | `0.0393` | `0.3256` | `0.158%` | `96.75% / 99.87%` | `57.60` | `15.56 / 59.21 / 115.52 / 214.61` *(Marlin PTX, `304s` boot)* |
 
-- **Why Frank hits ~97% HBM-bandwidth parity with AWQ Marlin while cutting KL `2.41×`:** `Frank near-lossless` (`5.16 bpw` = `FP8-row` attention & edge MLP + `NVFP4` interior MLP + `200` fused BF16 SVD compensators = `375 MB`) streams `1.225×` more bytes per token than uniform `4.21 bpw` `AWQ-W4A16` (`1 / 1.225 = 81.6%` theoretical bandwidth ratio vs `79.0%` measured `169.51 / 214.61 tok/s`), boots **`2.13×` faster** (`142.8s` vs `304.4s`), captures `4/4 FULL_DECODE_ONLY CUDA graphs` in `2s` (`0.14 GiB`), scales **`14.1×`** from `B=1` to `B=16`, and eliminates confident token flips (`0.000%` vs `0.158%`).
-- **Component ablations on the exact same 30B teacher:** uniform zero-calib `MXFP4+H32` (`4.25 bpw`) = `46.53 mnat` → `Frank near-lossless` v1 (`5.00 bpw`, `MXFP6` attn/edge + `NVFP4` MLP) = `11.34 mnat` (**`4.10×` drop**) → `Frank near-lossless` (`5.16 bpw`, `FP8` attn/edge + `NVFP4` MLP + `200` X-weighted BF16 SVD compensators) = **`8.21 mnat`** (**`5.67×` total KL drop**, `2.9–3.7×` lower error per compensated layer, `1.42–1.50×` faster live vLLM serving via Marlin PTX).
+- **~97% HBM-bandwidth parity with AWQ Marlin at `2.41×` lower KL:** `Frank near-lossless` (`5.16 bpw` = `FP8-row` attn/edge + `NVFP4` interior MLP + `200` fused BF16 SVD compensators = `375.2 MB`) reads `1.225×` more weight bytes per token than uniform `4.21 bpw` `AWQ-W4A16` (`1 / 1.225 = 81.6%` theoretical bandwidth ceiling vs `79.0%` measured `169.51 / 214.61 tok/s`), boots **`2.13×` faster** (`142.84s` vs `304.4s`), captures `4/4 FULL_DECODE_ONLY CUDA graphs` in `2s` (`0.14 GiB`, `20.94 GiB` alloc, `7,723` KV tokens), scales **`14.1×`** from `B=1` to `B=16`, and eliminates confident token flips (`0.000%` vs `0.158%`).
+- **Component ablation ladder on the exact same 30B teacher:** uniform zero-calib `MXFP4+H32` (`4.25 bpw`) = `46.53 mnat` → `Frank near-lossless` v1 (`5.00 bpw`, `MXFP6` attn/edge + `NVFP4` MLP) = `11.34 mnat` (**`4.10×` drop**) → `Frank near-lossless` (`5.16 bpw`, `FP8` attn/edge + `NVFP4` MLP + `200` X-weighted BF16 SVD compensators) = **`8.21 mnat`** (**`5.67×` total KL drop**, `2.9–3.7×` lower cosine error per compensated layer, `1.42–1.50×` faster live vLLM serving via Marlin PTX).
+
+<details>
+<summary><b>Per-Layer SVD Compensator Diagnostic & 100-Turn Trajectory Breakdown (`Muse-Glimmer-1.5-30B`)</b></summary>
+
+- **Direct `with_comp` vs `no_comp` hidden-state cosine error (`1 - cos`) on `Muse-Glimmer-1.5-30B`:**
+  - `L02`: `0.00525 → 0.00142` (**`3.70×` lower error**)
+  - `L03`: `0.00487 → 0.00162` (**`3.01×` lower error**)
+  - `L05`: `0.00415 → 0.00142` (**`2.92×` lower error**)
+  - `L10`: `0.00212 → 0.00126` (**`1.68×` lower error**)
+- **100-turn agentic trajectory (`1,600` tok, `ppl_ref = 1.0745`):** `mean KL = 1.30 mnat`, `median KL = 0.002 mnat`, `mean TV = 0.0014`, `CVaR 1% = 0.0960`, `Top-1 = 99.75%`, `Top-5 = 100.0%`, `0.000%` confident flips (`≥1 nat` and `≥2 nat`), `ΔPPL = +0.065%` (`1.0752`).
+- **Live vLLM `B=1` coherent generation check:** `"Raft separates leader election and log replication to ensure safety and liveness. Leader election establishes a single leader to coordinate log replication, preventing split-brain scenarios..."`
+
+</details>
 
 ---
 
-## 2. Verified `Qwen/Qwen4-35B-A3B` Hybrid MoE + GDN + QSA + PLE/Engram Head-to-Head
+### 2. Hybrid 35B MoE: `Qwen/Qwen4-35B-A3B` (30 GDN + 10 QSA + 256E/8A MoE + 4× HC + 41 GB PLE)
 
-Receipt: [`results/colab_l4_qwen4_35b_a3b_e2e.json`](results/colab_l4_qwen4_35b_a3b_e2e.json). Verified on a single Colab **NVIDIA L4** (`4.34 GB` peak streaming VRAM, `761s` end-to-end) against the exact `O(1 layer)` BF16 teacher (`68.03 GB no_emb`, `40.96 GB` PLE/Engram table, `ppl_ref = 2.7858`, 40 layers = 30 Gated DeltaNet + 10 QSA full-attention + 256-expert top-8 MoE + 4× Hyper-Connections).
+Receipt: [`results/colab_l4_qwen4_35b_a3b_e2e.json`](results/colab_l4_qwen4_35b_a3b_e2e.json). Verified on a single Colab **NVIDIA L4** (`4.34 GB` peak streaming VRAM, `761s` end-to-end) against the exact `O(1 layer)` BF16 teacher (`68.03 GB no_emb`, `40.96 GB` PLE/Engram table, `ppl_ref = 2.7858`).
 
 <p align="center">
   <img src="figs/fig4_qwen4_35b_moe.png" alt="Qwen4-35B-A3B Hybrid MoE + GDN + QSA + GateRQ PLE/Engram 6-Domain Quality, 100-Turn Drift, and Footprint on Colab L4" width="100%">
@@ -56,25 +195,31 @@ Receipt: [`results/colab_l4_qwen4_35b_a3b_e2e.json`](results/colab_l4_qwen4_35b_
 | **`Frank near-lossless` (`FRK1`, `4.34 GB` peak)** | **`20.14` (`4.55`)** | **`10.24 GB` (`GateRQ 4b`)** | **`35.58 mnat`** | **`0.4751`** | **`0.561%`** | **`-0.23%`** | **`1.82 mnat`** | **`99.63%` / `0.000%`** |
 | `RTN NVFP4 uniform` *(Law-5 violation)* | `19.14` (`4.32`) | `40.96 GB` (BF16) | `112.04 mnat` | `0.7342` | `2.965%` | `+5.38%` | `5.94 mnat` | `99.44%` / `0.190%` |
 
-- **Empirical Law-5 proof on a modern hybrid MoE:** protecting `FP32` routers, `BF16` QSA indexers/PLE/beta-alpha, and `>=FP8` GDN/mHC/shared-expert spine while quantizing the 41 GB PLE/Engram table with non-Zipf **`GateRQ` 4-bit** (`4.0×` table savings) slashes 6-domain KL **`3.15×`** (`112.04 → 35.58 mnat`), confident flips **`5.29×`** (`2.965% → 0.561%`), eliminates perplexity collapse (`+5.38% → -0.23%`), and achieves **`1.82 mnat` (`0.000%` cflip)** on 100-turn trajectories — **beating `FP8-row` (`2.61 mnat`) at `1.70×` smaller backbone & `2.0×` smaller PLE**.
+- **Empirical Law-5 proof on a modern hybrid MoE:** protecting `FP32` routers, `BF16` QSA indexers/PLE/beta-alpha, and `>=FP8` GDN/mHC/shared-expert spine while quantizing the 41 GB PLE/Engram table with non-Zipf **`GateRQ` 4-bit** (`4.0×` table savings) slashes 6-domain KL **`3.15×`** (`112.04 → 35.58 mnat`), confident flips **`5.29×`** (`2.965% → 0.561%`, matching `FP8-row`), eliminates perplexity collapse (`+5.38% → -0.23%`), and achieves **`1.82 mnat` (`0.000%` cflip)** on 100-turn trajectories — **beating `FP8-row` (`2.61 mnat`) at `1.70×` smaller backbone & `2.0×` smaller PLE**.
 
 ---
 
-## 3. Verified 30B-Layer Kernels & Co-Designed `ManifoldKV v5` Stack
+### 3. 30B-Layer Kernels (`Marlin PTX` vs `Triton` vs `cuBLAS BF16`) & Co-Designed `ManifoldKV v5` Stack
 
 <p align="center">
   <img src="figs/fig2_kernels_and_stack.png" alt="Verified Colab L4 30B-Layer Kernels vs cuBLAS BF16, 30B Tail-Risk CVaR 1%, and Real 30B ManifoldKV v5 Attention Quality" width="100%">
 </p>
 
-- **vLLM Marlin PTX vs portable Triton kernels (`[6656×6656]` Muse-30B MLP shape, Law-6 `M=1..16` max diff = `0.0`):**
-  - **Built-in vLLM CUDA Marlin PTX (`frank/vllm_quant.py`):** `NVFP4` **`2.30–2.59×`** faster than Triton (`212 → 82 µs` at `M=1`, `197 → 86 µs` at `M=16`), `MXFP4+H32` **`1.88–2.04×`** (`183 → 94 µs`), `INT4-G128/64/32` **`1.29–1.48×`** (`104 → 76 µs`), `FP8-row` **`1.03–1.10×`** (`161 → 147 µs`).
-  - **Portable Triton `M=1..32+` fallback on Colab L4 (`sm_89`):** `MLP Up [19968×6656]` `INT4` `357–372 µs` (`2.80–2.99×` vs cuBLAS BF16), `NVFP4` `398–408 µs` (`2.57–2.65×`); `MLP Down [6656×19968]` `INT4` `377–380 µs` (`2.73–2.88×`), `NVFP4` `454–519 µs` (`2.10–2.26×`); `Attn Q/O` `FP8`/`NVFP4`/`INT4` `51–84 µs` (`2.58–3.93×`), `MXFP6 H_32` `91–135 µs` (`1.59–2.21×`).
+- **Built-in vLLM CUDA Marlin PTX speedup over portable Triton (`[6656×6656]` Muse-30B MLP shape, Law-6 `M=1..16` max diff = `0.0`):**
+  - `NVFP4 (G=16)`: **`212 → 82 µs` (`2.59×`)** at `M=1`, **`197 → 86 µs` (`2.30×`)** at `M=16`.
+  - `MXFP4 + H_32 (G=32)`: **`183 → 94 µs` (`1.94×`)** at `M=1`, **`192 → 94 µs` (`2.04×`)** at `M=16`.
+  - `INT4-G128/64/32 (uint4b8)`: **`104 → 76 µs` (`1.37×`)** at `M=1`, **`113 → 76 µs` (`1.48×`)** at `M=8`.
+  - `FP8-row (E4M3)`: **`161 → 147 µs` (`1.10×`)** at `M=8`, **`147 → 143 µs` (`1.03×`)** at `M=16`.
+- **Portable Triton `M=1..32+` fallback on Colab L4 (`sm_89`, zero host syncs):**
+  - `MLP Up [19968×6656]`: `INT4` `357–372 µs` (`2.80–2.99×` vs cuBLAS BF16), `NVFP4` `398–408 µs` (`2.57–2.65×`).
+  - `MLP Down [6656×19968]`: `INT4` `377–380 µs` (`2.73–2.88×`), `NVFP4` `454–519 µs` (`2.10–2.26×`).
+  - `Attn Q/O`: `FP8-row`/`NVFP4`/`INT4` `51–84 µs` (`2.58–3.93×`), `MXFP6 H_32` `91–135 µs` (`1.59–2.21×`).
 - **Co-designed `ManifoldKV v5` on real `Muse-Glimmer-1.5-30B` activations (`6` layers `[0, 3, 15, 27, 39, 51]`, `Hq=32, Hkv=2, D=128, seq=1600`):**
   - `ManifoldKV v5` (`manifold_4b_s4d2b`, `4.0×` compression) achieves **`0.0532` mean attention rel-L2 (`0.9974` cosine similarity)** — **`4.66×` lower attention error than `KIVI-2b`** (`0.2482`, `0.9672` cosine) vs `FP8 KV` (`0.0055`, `2.0×`).
 
 ---
 
-## 4. 6 Non-Composition Laws & 30B/35B KIndex Landscape
+### 4. Six Non-Composition Laws Firewall & 30B/35B KIndex Landscape
 
 <p align="center">
   <img src="figs/fig3_non_composition_and_kindex.png" alt="Six Non-Composition Laws Firewall Matrix with 30B Empirical Law-1 Proof and Published KIndex 30B/35B Hardware-FP4 Cliffs" width="100%">
@@ -91,7 +236,22 @@ Receipt: [`results/colab_l4_qwen4_35b_a3b_e2e.json`](results/colab_l4_qwen4_35b_
 
 ---
 
-## 5. Frank's Parts (Credits & Anatomy)
+## Method Details & `FRK1` Container Architecture
+
+1. **Four Strictly Partitioned Precision Lanes:**
+   - **Mode-N (`frank/mode_n.py`):** Blackwell-native `NVFP4` (`E2M1`, `G=16` `UE4M3`, $U=I$, `4/6` scale choice, `±2 ULP` `ScaleSearch`, `QUASAR` `ct_divisor_snap`) and `INT4` (`uint4b8`, `G ∈ {32, 64, 128}`). Paired on dense MLP layers with **closed-form X-weighted BF16 SVD residual compensators** (`frank/compensator.py`): computes randomized `svd_lowrank` of `(W - W_q) * diag(s_k)` with an adversarial `0.25 * median(x_rms)` floor (preventing unactivated calibration channels from exploding on held-out prompts) and strict Law-3 monotonic + Frobenius overfit guards.
+   - **Mode-M (`frank/mode_m.py`):** OCP MX v1.1 `MXFP4` (`4.25 bpw`) and `MXFP6-E3M2` (`6.25 bpw`) with strictly block-local 5-stage `H_32` Walsh–Hadamard transforms aligned 1:1 to `G=32` `UE8M0` blocks (`0 B` sign storage via PRNG seed) + `Midmax` exponent refinement.
+   - **Mode-C (`frank/mode_c.py`):** `KroQ`-style `0x3600` 4 KiB-aligned cold-MoE expert slabs (`2.75–3.00 bpw`), strictly gated by Law 2 to `M < 32` cold experts only (never dense layers, never shared experts, never Layer-0 MoE).
+   - **Vocab, Engram/PLE & Protected Spine (`frank/zipf_mckp.py`, `frank/hf_quantize.py`):** `Zipf-MCKP` tiered `lm_head` (pinning UniSpec hot vocab IDs to `FP8`), non-Zipf $x^2$-weighted `GateRQ` 4-bit for Engram/PLE tables (host-mmap eligible), and strict `FP32`/`BF16`/`FP8` floors for routers, QSA indexers, GDN, and mHC mixers.
+2. **Aligned SHA-256 `FRK1` Container & Zero-Double-Quant Streaming Loader (`frank/container.py`, `frank/vllm_quant.py`):**
+   - Stores every packed tensor, scale, and optional low-rank compensator (`{mod}.frank_comp`) in one 128 B / 4 KiB-aligned binary container with a JSON header, SHA-256 digest, and embedded `frank_manifest.json` laws audit.
+   - `FrankModelLoader` (`--load-format frank`) streams random-access records layer-by-layer directly onto GPU, fuses `qkv_proj` / `gate_up_proj` weights and block-diagonalizes fused compensators (`A_gu = cat(A_g, A_u)`, `B_gu = block_diag(B_g, B_u)`), and repacks each layer immediately into stock vLLM CUDA **Marlin PTX** before moving to the next layer (avoiding end-of-load VRAM spikes).
+3. **Adversarial & Multi-Turn Evaluation Discipline (`frank/eval_agentic.py`):**
+   - Evaluates against an exact `O(1 layer)` BF16 teacher on 6 held-out domains + 100-turn agentic trajectories, reporting mean/median/p99 KL, mean TV, worst-1% tail **CVaR 1%**, confident token flips (`≥1 nat` and `≥2 nat`), Voronoi **LDD**, Top-1/Top-5 agreement, and ΔPPL — because perplexity alone misses long-horizon tool-call and reasoning drift.
+
+---
+
+## Frank's Parts (Credits & Anatomy)
 
 Every organ in Frank comes from real systems or math work from the late-2026 quantization wave:
 
@@ -117,46 +277,46 @@ Every organ in Frank comes from real systems or math work from the late-2026 qua
 
 ---
 
-## 6. Install & Quickstart
+## Running Tests & Reproducing Figures
 
 ```bash
-pip install -e ".[hf,triton,vllm]"      # full quantizer + Triton kernels + stock vLLM V1 Marlin PTX plugin
+# 1. Automated firewall, container, kernel, streaming, SVD compensator, and vLLM Marlin PTX tests
+pytest -q tests/test_frank.py tests/test_frank_prod.py
+
+# 2. Regenerate all 4 300-DPI publication figures from the verified 30B/35B JSON receipts
+python scripts/make_figures.py
 ```
-
-```bash
-# 1. Quantize a 30B checkpoint in O(1 layer) streaming VRAM (<10 GB)
-frank quantize meta-models/Muse-Glimmer-1.5-30B --out ./muse-30b-frk1 \
-  --preset near-lossless --calib-mode full --streaming --max-ram-gib 16
-
-# 2. Verify SHA-256, alignments, 6 Laws, R141 guards, and stack VRAM budget
-frank inspect ./muse-30b-frk1
-
-# 3. Serve on stock vLLM V1 with CUDA Marlin PTX + FULL CUDA graphs (zero fork, single 24 GB GPU)
-vllm serve darioooooo0o/Muse-Glimmer-1.5-30B-Frank-NL \
-  --quantization frank --load-format frank --language-model-only \
-  --max-model-len 2048 --enable-prefix-caching
-```
-
-**Presets:** `lossless-max` (`FP8` attn, `MXFP6` dense, `NVFP4` cold MoE, 100% `FP8` `lm_head`) · `near-lossless` (`FP8` attn & edge MLP, `NVFP4` interior MLP + X-weighted BF16 SVD compensators, `MXFP4` cold MoE, `FP8/NVFP4` `lm_head`, 100% Marlin PTX) · `balanced` (`MXFP6` attn, `NVFP4` dense, `Mode-C` 3.00 bpw cold MoE, `FP8/NVFP4` `lm_head`) · `max-compress` (`MXFP4` dense, `Mode-C` 2.75 bpw cold MoE).
 
 ---
 
-## 7. Tests, Figures & Layout
-
-```bash
-pytest tests/test_frank.py tests/test_frank_prod.py -q   # 81 CUDA / Marlin PTX / SVD compensator tests green
-python scripts/make_figures.py                           # regenerates figs/fig1..4 from verified 30B/35B receipts
-```
+## Repository Layout
 
 ```text
 frank/
-├── frank/         # laws.py, container.py, mode_{n,m,c}.py, compensator.py, zipf_mckp.py,
-│                  # calibrate.py, codesign.py, kernels.py, hf_{quantize,loader}.py, vllm_quant.py, eval_agentic.py, cli.py
-├── scripts/       # make_figures.py (reproduces figs/fig1..4 from verified Muse-30B & Qwen4-35B receipts)
-├── results/       # colab_l4_muse_glimmer_30b_v2_marlin_svd.json, colab_l4_muse_glimmer_30b_e2e.json, colab_l4_qwen4_35b_a3b_e2e.json
-├── figs/          # fig1_hero_overview.png, fig2_kernels_and_stack.png, fig3_non_composition_and_kindex.png, fig4_qwen4_35b_moe.png
-└── tests/         # test_frank.py, test_frank_prod.py (81 unit, adversarial, streaming, Marlin & CG tests)
+├── frank/
+│   ├── laws.py          # 6 Non-Composition Laws firewall & R141 prefill/verify guards
+│   ├── container.py     # FRK1 SHA-256 aligned binary container & O(1 layer) streaming writer/reader
+│   ├── mode_n.py        # Mode-N NVFP4 (4/6 + ScaleSearch + QUASAR) & INT4 (uint4b8)
+│   ├── mode_m.py        # Mode-M OCP MXFP4 / MXFP6-E3M2 with block-local H_32 & Midmax
+│   ├── mode_c.py        # Mode-C 0x3600 4 KiB cold-MoE expert slabs (Law-2 gated M < 32)
+│   ├── compensator.py   # Closed-form X-weighted BF16 SVD & nonlinear kaiPTQ residual compensators
+│   ├── zipf_mckp.py     # Tiered Zipf-MCKP lm_head with UniSpec hot-vocab pinning
+│   ├── calibrate.py     # f64 Woodbury Schur Replay, GPTAQ, guarded Qronos, FEED, MACaQ, EXLR8 polish
+│   ├── codesign.py      # Offline RoPE-free ManifoldKV R_v / MLA latent rotation absorption
+│   ├── kernels.py       # Zero-sync Triton M=1..32+ kernels & Law-6 spec_verify_linear
+│   ├── hf_quantize.py   # O(1 layer) safetensors streaming quantizer, presets, & GateRQ PLE
+│   ├── hf_loader.py     # In-process FrankLinear / ZipfMCKPLMHead PyTorch loader
+│   ├── vllm_quant.py    # Zero-fork stock vLLM V1 plugin, per-layer Marlin PTX repack, & FrankModelLoader
+│   ├── eval_agentic.py  # 6-domain + 100-turn tail-risk (KL, TV, CVaR 1%, cflip, LDD, ΔPPL) harness
+│   └── cli.py           # `frank quantize / inspect / eval` and `frank-serve` CLIs
+├── scripts/
+│   └── make_figures.py  # Reproduces figs/fig1..4 directly from verified 30B/35B JSON receipts
+├── results/             # Verified L4 receipts (Muse-30B Marlin+SVD, Muse-30B E2E, Qwen4-35B-A3B)
+├── figs/                # fig1_hero_overview.png, fig2_kernels_and_stack.png, fig3_non_composition_and_kindex.png, fig4_qwen4_35b_moe.png
+└── tests/               # test_frank.py, test_frank_prod.py (unit, adversarial, streaming, Marlin PTX & CG suites)
 ```
+
+---
 
 ## Citation
 
