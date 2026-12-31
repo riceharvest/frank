@@ -1,0 +1,972 @@
+{
+  "suite": "QuantSep-2m-Muse",
+  "version": "1.0",
+  "kv_quant": "bf16",
+  "probe_meta": {
+    "S": 4,
+    "L": 2304,
+    "swa_boundary_pos": 2048,
+    "sha256": "0e511cda4ac447d85ce5fcbfe26ccab216693b923661d78c36e79f25ee566b1a",
+    "sequences": [
+      {
+        "domain": "code_ast",
+        "length": 2304,
+        "unique_ratio": 0.2096,
+        "post_swa_tokens": 256
+      },
+      {
+        "domain": "comp_math",
+        "length": 2304,
+        "unique_ratio": 0.1532,
+        "post_swa_tokens": 256
+      },
+      {
+        "domain": "agent_30t",
+        "length": 2304,
+        "unique_ratio": 0.3798,
+        "post_swa_tokens": 256
+      },
+      {
+        "domain": "rare_long_ctx",
+        "length": 2304,
+        "unique_ratio": 0.5043,
+        "post_swa_tokens": 256
+      }
+    ]
+  },
+  "models": {
+    "muse_frank_nl": {
+      "tag": "muse_frank_nl",
+      "model_dir": "/home/dario/.cache/frank_b70_eval/muse-nl",
+      "kv_quant": "bf16",
+      "part1_systems": {
+        "part1_boot_and_eval_wall_s": 50.05,
+        "eval_logits_s": 43.39,
+        "engine_load_s": 6.66,
+        "vram_weights_gib": 18.37,
+        "vram_kv_gib": 0.43,
+        "cpu_nll_score_s": 7.73
+      },
+      "part1_ref_free_nll": {
+        "overall": {
+          "n_tokens": 9212,
+          "mean_nll": 0.90525,
+          "ci95_nll": [
+            0.78564,
+            1.04188
+          ],
+          "ppl": 2.4726,
+          "tail_nll_cvar5": 7.7896,
+          "tail_nll_cvar1": 11.0096
+        },
+        "in_swa_pos_lt_2048": {
+          "n_tokens": 8192,
+          "mean_nll": 0.93936,
+          "ci95_nll": [
+            0.81866,
+            1.06248
+          ],
+          "ppl": 2.5583,
+          "tail_nll_cvar5": 7.8952,
+          "tail_nll_cvar1": 11.1534
+        },
+        "per_domain": {
+          "code_ast": {
+            "n_tokens": 2303,
+            "mean_nll": 0.28623,
+            "ci95_nll": [
+              0.18235,
+              0.378
+            ],
+            "ppl": 1.3314,
+            "tail_nll_cvar5": 4.2896,
+            "tail_nll_cvar1": 7.6212
+          },
+          "comp_math": {
+            "n_tokens": 2303,
+            "mean_nll": 0.35549,
+            "ci95_nll": [
+              0.23687,
+              0.47468
+            ],
+            "ppl": 1.4269,
+            "tail_nll_cvar5": 4.6918,
+            "tail_nll_cvar1": 8.1409
+          },
+          "agent_30t": {
+            "n_tokens": 2303,
+            "mean_nll": 1.42939,
+            "ci95_nll": [
+              1.26143,
+              1.65711
+            ],
+            "ppl": 4.1761,
+            "tail_nll_cvar5": 8.9467,
+            "tail_nll_cvar1": 12.126
+          },
+          "rare_long_ctx": {
+            "n_tokens": 2303,
+            "mean_nll": 1.54991,
+            "ci95_nll": [
+              1.42585,
+              1.72518
+            ],
+            "ppl": 4.711,
+            "tail_nll_cvar5": 9.0368,
+            "tail_nll_cvar1": 11.8762
+          }
+        },
+        "post_swa_pos_ge_2048": {
+          "n_tokens": 1020,
+          "mean_nll": 0.63135,
+          "ci95_nll": [
+            0.32001,
+            0.90836
+          ],
+          "ppl": 1.8802,
+          "tail_nll_cvar5": 6.7391,
+          "tail_nll_cvar1": 9.7573
+        }
+      },
+      "part2_boot": {
+        "boot_wall_s": 7.07,
+        "vram_weights_gib": 18.37,
+        "vram_kv_gib": 0.84
+      },
+      "part2_generation": {
+        "wall_s": 256.52,
+        "tg256": {
+          "prompt_tokens": 187,
+          "completion_tokens": 256,
+          "wall_s": 9.282,
+          "tg256_tok_s": 27.58,
+          "sample_head": "Modern GPU memory hierarchies, L2 cache partitioning, subgroup warp scheduling, and mixed-precision matrix multiply-accu"
+        },
+        "summary": {
+          "overall_pass": "37/51",
+          "overall_pct": 72.55,
+          "code_pass": "4/10",
+          "code_assertions": "34/73",
+          "code_assertion_pct": 46.58,
+          "math_pass": "5/9",
+          "cot_pass": "2/3",
+          "cot_max_tokens_hits": "1/3",
+          "long_ctx_pass": "8/12",
+          "agentic_turns": "20/20",
+          "agentic_fields": "66/66",
+          "agentic_auto_first_err": null
+        },
+        "long_ctx_prefill": [
+          {
+            "doc": "doc_16k",
+            "prompt_tokens": 16391,
+            "wall_s": 14.97,
+            "est_pp_tok_s": 1095.0
+          },
+          {
+            "doc": "doc_32k",
+            "prompt_tokens": 31460,
+            "wall_s": 25.72,
+            "est_pp_tok_s": 1223.0
+          }
+        ],
+        "code_details": [
+          {
+            "id": "bug_interval_sub",
+            "pass": false,
+            "assertions": "0/9",
+            "tok": 240
+          },
+          {
+            "id": "bug_varint_stream",
+            "pass": true,
+            "assertions": "8/8",
+            "tok": 150
+          },
+          {
+            "id": "bug_lex_topo",
+            "pass": true,
+            "assertions": "8/8",
+            "tok": 212
+          },
+          {
+            "id": "bug_ttl_byte_lru",
+            "pass": false,
+            "assertions": "1/7",
+            "tok": 240
+          },
+          {
+            "id": "bug_expr_parser",
+            "pass": false,
+            "assertions": "0/9",
+            "tok": 240
+          },
+          {
+            "id": "bug_semver_resolve",
+            "pass": false,
+            "assertions": "0/8",
+            "tok": 240
+          },
+          {
+            "id": "spec_mini_vm",
+            "pass": false,
+            "assertions": "1/6",
+            "tok": 240
+          },
+          {
+            "id": "spec_hunk_apply",
+            "pass": true,
+            "assertions": "7/7",
+            "tok": 206
+          },
+          {
+            "id": "spec_cron_bday",
+            "pass": true,
+            "assertions": "7/7",
+            "tok": 180
+          },
+          {
+            "id": "trace_py_semantics",
+            "pass": false,
+            "assertions": "2/4",
+            "tok": 55
+          }
+        ],
+        "math_details": [
+          {
+            "id": "m_crt_noncoprime",
+            "pass": false,
+            "got": 245,
+            "exp": 209,
+            "think": false,
+            "tok": 112
+          },
+          {
+            "id": "m_recurrence_6",
+            "pass": false,
+            "got": 251,
+            "exp": 248,
+            "think": false,
+            "tok": 95
+          },
+          {
+            "id": "m_grid_blocked",
+            "pass": true,
+            "got": 34,
+            "exp": 34,
+            "think": false,
+            "tok": 56
+          },
+          {
+            "id": "m_markov_ev",
+            "pass": false,
+            "got": 26,
+            "exp": 23,
+            "think": false,
+            "tok": 153
+          },
+          {
+            "id": "m_diophantine_cnt",
+            "pass": true,
+            "got": 23,
+            "exp": 23,
+            "think": false,
+            "tok": 194
+          },
+          {
+            "id": "m_dag_makespan",
+            "pass": true,
+            "got": 24,
+            "exp": 24,
+            "think": false,
+            "tok": 94
+          },
+          {
+            "id": "cot_zebra_csp",
+            "pass": true,
+            "got": 34521,
+            "exp": 34521,
+            "think": true,
+            "tok": 583
+          },
+          {
+            "id": "cot_derange_constrained",
+            "pass": true,
+            "got": 33,
+            "exp": 33,
+            "think": true,
+            "tok": 738
+          },
+          {
+            "id": "cot_dfa_shortest",
+            "pass": false,
+            "got": -31,
+            "exp": 73,
+            "think": true,
+            "tok": 1024
+          }
+        ],
+        "binary_items": {
+          "code:bug_interval_sub": false,
+          "code:bug_varint_stream": true,
+          "code:bug_lex_topo": true,
+          "code:bug_ttl_byte_lru": false,
+          "code:bug_expr_parser": false,
+          "code:bug_semver_resolve": false,
+          "code:spec_mini_vm": false,
+          "code:spec_hunk_apply": true,
+          "code:spec_cron_bday": true,
+          "code:trace_py_semantics": false,
+          "math:m_crt_noncoprime": false,
+          "math:m_recurrence_6": false,
+          "math:m_grid_blocked": true,
+          "math:m_markov_ev": false,
+          "math:m_diophantine_cnt": true,
+          "math:m_dag_makespan": true,
+          "math:cot_zebra_csp": true,
+          "math:cot_derange_constrained": true,
+          "math:cot_dfa_shortest": false,
+          "long:doc_16k:q1_3hop_rps": true,
+          "long:doc_16k:q2_net_quota": true,
+          "long:doc_16k:q3_warn_sum": true,
+          "long:doc_16k:q4_ap2_max_svc": false,
+          "long:doc_16k:q5_3hop_owner": true,
+          "long:doc_16k:q6_active_events": false,
+          "long:doc_32k:q1_3hop_rev": true,
+          "long:doc_32k:q2_mesh_replicas": false,
+          "long:doc_32k:q3_retry_unique_reg": true,
+          "long:doc_32k:q4_retry_total_inc": true,
+          "long:doc_32k:q5_latest_schema": true,
+          "long:doc_32k:q6_cap_minus_rep": false,
+          "agent:traj1_warehouse_ckpt:t1": true,
+          "agent:traj1_warehouse_ckpt:t2": true,
+          "agent:traj1_warehouse_ckpt:t3": true,
+          "agent:traj1_warehouse_ckpt:t4": true,
+          "agent:traj1_warehouse_ckpt:t5": true,
+          "agent:traj2_triage_ckpt:t1": true,
+          "agent:traj2_triage_ckpt:t2": true,
+          "agent:traj2_triage_ckpt:t3": true,
+          "agent:traj2_triage_ckpt:t4": true,
+          "agent:traj2_triage_ckpt:t5": true,
+          "agent:traj3_sql_ckpt:t1": true,
+          "agent:traj3_sql_ckpt:t2": true,
+          "agent:traj3_sql_ckpt:t3": true,
+          "agent:traj3_sql_ckpt:t4": true,
+          "agent:traj3_sql_ckpt:t5": true,
+          "agent:traj4_ledger_auto:t1": true,
+          "agent:traj4_ledger_auto:t2": true,
+          "agent:traj4_ledger_auto:t3": true,
+          "agent:traj4_ledger_auto:t4": true,
+          "agent:traj4_ledger_auto:t5": true
+        }
+      },
+      "total_model_wall_s": 321.68
+    },
+    "muse_int4_qat": {
+      "tag": "muse_int4_qat",
+      "model_dir": "/home/dario/models/Muse-Glimmer-1.5-30B-INT4",
+      "kv_quant": "bf16",
+      "part1_systems": {
+        "part1_boot_and_eval_wall_s": 25.57,
+        "eval_logits_s": 19.97,
+        "engine_load_s": 5.6,
+        "vram_weights_gib": 13.38,
+        "vram_kv_gib": 0.43,
+        "cpu_nll_score_s": 7.56
+      },
+      "part1_ref_free_nll": {
+        "overall": {
+          "n_tokens": 9212,
+          "mean_nll": 0.95039,
+          "ci95_nll": [
+            0.82599,
+            1.09021
+          ],
+          "ppl": 2.5867,
+          "tail_nll_cvar5": 7.8587,
+          "tail_nll_cvar1": 10.6916
+        },
+        "in_swa_pos_lt_2048": {
+          "n_tokens": 8192,
+          "mean_nll": 0.98521,
+          "ci95_nll": [
+            0.85574,
+            1.11069
+          ],
+          "ppl": 2.6784,
+          "tail_nll_cvar5": 7.9501,
+          "tail_nll_cvar1": 10.8231
+        },
+        "per_domain": {
+          "code_ast": {
+            "n_tokens": 2303,
+            "mean_nll": 0.30378,
+            "ci95_nll": [
+              0.19654,
+              0.39934
+            ],
+            "ppl": 1.355,
+            "tail_nll_cvar5": 4.4163,
+            "tail_nll_cvar1": 7.6289
+          },
+          "comp_math": {
+            "n_tokens": 2303,
+            "mean_nll": 0.36889,
+            "ci95_nll": [
+              0.24753,
+              0.48808
+            ],
+            "ppl": 1.4461,
+            "tail_nll_cvar5": 4.8271,
+            "tail_nll_cvar1": 8.2887
+          },
+          "agent_30t": {
+            "n_tokens": 2303,
+            "mean_nll": 1.53392,
+            "ci95_nll": [
+              1.35647,
+              1.77109
+            ],
+            "ppl": 4.6363,
+            "tail_nll_cvar5": 9.0926,
+            "tail_nll_cvar1": 11.6301
+          },
+          "rare_long_ctx": {
+            "n_tokens": 2303,
+            "mean_nll": 1.59497,
+            "ci95_nll": [
+              1.47207,
+              1.75922
+            ],
+            "ppl": 4.9282,
+            "tail_nll_cvar5": 8.8605,
+            "tail_nll_cvar1": 11.3869
+          }
+        },
+        "post_swa_pos_ge_2048": {
+          "n_tokens": 1020,
+          "mean_nll": 0.67073,
+          "ci95_nll": [
+            0.33207,
+            0.98596
+          ],
+          "ppl": 1.9557,
+          "tail_nll_cvar5": 6.9472,
+          "tail_nll_cvar1": 9.5096
+        }
+      },
+      "part2_boot": {
+        "boot_wall_s": 6.05,
+        "vram_weights_gib": 13.38,
+        "vram_kv_gib": 0.84
+      },
+      "part2_generation": {
+        "wall_s": 157.68,
+        "tg256": {
+          "prompt_tokens": 187,
+          "completion_tokens": 256,
+          "wall_s": 6.324,
+          "tg256_tok_s": 40.48,
+          "sample_head": "Modern GPU memory hierarchies, L2 cache partitioning, subgroup warp scheduling, and mixed-precision matrix multiply-accu"
+        },
+        "summary": {
+          "overall_pass": "40/51",
+          "overall_pct": 78.43,
+          "code_pass": "4/10",
+          "code_assertions": "34/73",
+          "code_assertion_pct": 46.58,
+          "math_pass": "6/9",
+          "cot_pass": "2/3",
+          "cot_max_tokens_hits": "1/3",
+          "long_ctx_pass": "10/12",
+          "agentic_turns": "20/20",
+          "agentic_fields": "66/66",
+          "agentic_auto_first_err": null
+        },
+        "long_ctx_prefill": [
+          {
+            "doc": "doc_16k",
+            "prompt_tokens": 16391,
+            "wall_s": 6.35,
+            "est_pp_tok_s": 2580.0
+          },
+          {
+            "doc": "doc_32k",
+            "prompt_tokens": 31460,
+            "wall_s": 11.54,
+            "est_pp_tok_s": 2726.9
+          }
+        ],
+        "code_details": [
+          {
+            "id": "bug_interval_sub",
+            "pass": false,
+            "assertions": "0/9",
+            "tok": 240
+          },
+          {
+            "id": "bug_varint_stream",
+            "pass": true,
+            "assertions": "8/8",
+            "tok": 134
+          },
+          {
+            "id": "bug_lex_topo",
+            "pass": true,
+            "assertions": "8/8",
+            "tok": 212
+          },
+          {
+            "id": "bug_ttl_byte_lru",
+            "pass": false,
+            "assertions": "1/7",
+            "tok": 240
+          },
+          {
+            "id": "bug_expr_parser",
+            "pass": false,
+            "assertions": "0/9",
+            "tok": 240
+          },
+          {
+            "id": "bug_semver_resolve",
+            "pass": false,
+            "assertions": "0/8",
+            "tok": 240
+          },
+          {
+            "id": "spec_mini_vm",
+            "pass": false,
+            "assertions": "1/6",
+            "tok": 240
+          },
+          {
+            "id": "spec_hunk_apply",
+            "pass": true,
+            "assertions": "7/7",
+            "tok": 210
+          },
+          {
+            "id": "spec_cron_bday",
+            "pass": true,
+            "assertions": "7/7",
+            "tok": 193
+          },
+          {
+            "id": "trace_py_semantics",
+            "pass": false,
+            "assertions": "2/4",
+            "tok": 55
+          }
+        ],
+        "math_details": [
+          {
+            "id": "m_crt_noncoprime",
+            "pass": false,
+            "got": 221,
+            "exp": 209,
+            "think": false,
+            "tok": 132
+          },
+          {
+            "id": "m_recurrence_6",
+            "pass": true,
+            "got": 248,
+            "exp": 248,
+            "think": false,
+            "tok": 98
+          },
+          {
+            "id": "m_grid_blocked",
+            "pass": true,
+            "got": 34,
+            "exp": 34,
+            "think": false,
+            "tok": 61
+          },
+          {
+            "id": "m_markov_ev",
+            "pass": false,
+            "got": 4,
+            "exp": 23,
+            "think": false,
+            "tok": 232
+          },
+          {
+            "id": "m_diophantine_cnt",
+            "pass": true,
+            "got": 23,
+            "exp": 23,
+            "think": false,
+            "tok": 270
+          },
+          {
+            "id": "m_dag_makespan",
+            "pass": true,
+            "got": 24,
+            "exp": 24,
+            "think": false,
+            "tok": 78
+          },
+          {
+            "id": "cot_zebra_csp",
+            "pass": true,
+            "got": 34521,
+            "exp": 34521,
+            "think": true,
+            "tok": 566
+          },
+          {
+            "id": "cot_derange_constrained",
+            "pass": true,
+            "got": 33,
+            "exp": 33,
+            "think": true,
+            "tok": 880
+          },
+          {
+            "id": "cot_dfa_shortest",
+            "pass": false,
+            "got": 3,
+            "exp": 73,
+            "think": true,
+            "tok": 1024
+          }
+        ],
+        "binary_items": {
+          "code:bug_interval_sub": false,
+          "code:bug_varint_stream": true,
+          "code:bug_lex_topo": true,
+          "code:bug_ttl_byte_lru": false,
+          "code:bug_expr_parser": false,
+          "code:bug_semver_resolve": false,
+          "code:spec_mini_vm": false,
+          "code:spec_hunk_apply": true,
+          "code:spec_cron_bday": true,
+          "code:trace_py_semantics": false,
+          "math:m_crt_noncoprime": false,
+          "math:m_recurrence_6": true,
+          "math:m_grid_blocked": true,
+          "math:m_markov_ev": false,
+          "math:m_diophantine_cnt": true,
+          "math:m_dag_makespan": true,
+          "math:cot_zebra_csp": true,
+          "math:cot_derange_constrained": true,
+          "math:cot_dfa_shortest": false,
+          "long:doc_16k:q1_3hop_rps": true,
+          "long:doc_16k:q2_net_quota": true,
+          "long:doc_16k:q3_warn_sum": true,
+          "long:doc_16k:q4_ap2_max_svc": true,
+          "long:doc_16k:q5_3hop_owner": true,
+          "long:doc_16k:q6_active_events": true,
+          "long:doc_32k:q1_3hop_rev": true,
+          "long:doc_32k:q2_mesh_replicas": false,
+          "long:doc_32k:q3_retry_unique_reg": true,
+          "long:doc_32k:q4_retry_total_inc": true,
+          "long:doc_32k:q5_latest_schema": true,
+          "long:doc_32k:q6_cap_minus_rep": false,
+          "agent:traj1_warehouse_ckpt:t1": true,
+          "agent:traj1_warehouse_ckpt:t2": true,
+          "agent:traj1_warehouse_ckpt:t3": true,
+          "agent:traj1_warehouse_ckpt:t4": true,
+          "agent:traj1_warehouse_ckpt:t5": true,
+          "agent:traj2_triage_ckpt:t1": true,
+          "agent:traj2_triage_ckpt:t2": true,
+          "agent:traj2_triage_ckpt:t3": true,
+          "agent:traj2_triage_ckpt:t4": true,
+          "agent:traj2_triage_ckpt:t5": true,
+          "agent:traj3_sql_ckpt:t1": true,
+          "agent:traj3_sql_ckpt:t2": true,
+          "agent:traj3_sql_ckpt:t3": true,
+          "agent:traj3_sql_ckpt:t4": true,
+          "agent:traj3_sql_ckpt:t5": true,
+          "agent:traj4_ledger_auto:t1": true,
+          "agent:traj4_ledger_auto:t2": true,
+          "agent:traj4_ledger_auto:t3": true,
+          "agent:traj4_ledger_auto:t4": true,
+          "agent:traj4_ledger_auto:t5": true
+        }
+      },
+      "total_model_wall_s": 197.13
+    }
+  },
+  "pairwise_full_vocab": {
+    "muse_frank_nl": {
+      "muse_int4_qat": {
+        "overall": {
+          "n_tokens": 9216,
+          "mean_kl_mnat": 67.429,
+          "ci95_kl_mnat": [
+            56.4,
+            77.298
+          ],
+          "median_kl_mnat": 3.241,
+          "p99_kl_mnat": 943.801,
+          "mean_jsd_mnat": 15.361,
+          "mean_tv": 0.06879,
+          "cvar_1pct_tv": 0.69319,
+          "top1_pct": 92.925,
+          "top5_pct": 99.588,
+          "confident_flips_1nat_pct": 1.4314,
+          "confident_flips_2nat_pct": 0.582,
+          "geomean_logit_ldd_m05": 0.1195
+        },
+        "in_swa_pos_lt_2048": {
+          "n_tokens": 8192,
+          "mean_kl_mnat": 69.861,
+          "ci95_kl_mnat": [
+            59.629,
+            81.207
+          ],
+          "median_kl_mnat": 3.741,
+          "p99_kl_mnat": 951.102,
+          "mean_jsd_mnat": 15.919,
+          "mean_tv": 0.07132,
+          "cvar_1pct_tv": 0.69626,
+          "top1_pct": 92.529,
+          "top5_pct": 99.548,
+          "confident_flips_1nat_pct": 1.5323,
+          "confident_flips_2nat_pct": 0.612,
+          "geomean_logit_ldd_m05": 0.1195
+        },
+        "per_domain": {
+          "code_ast": {
+            "n_tokens": 2304,
+            "mean_kl_mnat": 26.867,
+            "ci95_kl_mnat": [
+              19.805,
+              33.832
+            ],
+            "median_kl_mnat": 0.426,
+            "p99_kl_mnat": 390.767,
+            "mean_jsd_mnat": 6.122,
+            "mean_tv": 0.03005,
+            "cvar_1pct_tv": 0.53963,
+            "top1_pct": 96.875,
+            "top5_pct": 99.913,
+            "confident_flips_1nat_pct": 0.7937,
+            "confident_flips_2nat_pct": 0.1487,
+            "geomean_logit_ldd_m05": 0.1046
+          },
+          "comp_math": {
+            "n_tokens": 2304,
+            "mean_kl_mnat": 23.12,
+            "ci95_kl_mnat": [
+              16.798,
+              29.151
+            ],
+            "median_kl_mnat": 0.097,
+            "p99_kl_mnat": 360.198,
+            "mean_jsd_mnat": 5.397,
+            "mean_tv": 0.02973,
+            "cvar_1pct_tv": 0.49171,
+            "top1_pct": 96.832,
+            "top5_pct": 99.957,
+            "confident_flips_1nat_pct": 0.3833,
+            "confident_flips_2nat_pct": 0.3085,
+            "geomean_logit_ldd_m05": 0.0794
+          },
+          "agent_30t": {
+            "n_tokens": 2304,
+            "mean_kl_mnat": 103.101,
+            "ci95_kl_mnat": [
+              90.824,
+              118.614
+            ],
+            "median_kl_mnat": 20.608,
+            "p99_kl_mnat": 1300.571,
+            "mean_jsd_mnat": 23.618,
+            "mean_tv": 0.10165,
+            "cvar_1pct_tv": 0.77922,
+            "top1_pct": 89.627,
+            "top5_pct": 99.392,
+            "confident_flips_1nat_pct": 2.4698,
+            "confident_flips_2nat_pct": 1.4378,
+            "geomean_logit_ldd_m05": 0.1606
+          },
+          "rare_long_ctx": {
+            "n_tokens": 2304,
+            "mean_kl_mnat": 116.626,
+            "ci95_kl_mnat": [
+              98.41,
+              138.873
+            ],
+            "median_kl_mnat": 29.615,
+            "p99_kl_mnat": 1279.046,
+            "mean_jsd_mnat": 26.31,
+            "mean_tv": 0.11372,
+            "cvar_1pct_tv": 0.73016,
+            "top1_pct": 88.368,
+            "top5_pct": 99.089,
+            "confident_flips_1nat_pct": 2.449,
+            "confident_flips_2nat_pct": 0.7418,
+            "geomean_logit_ldd_m05": 0.1623
+          }
+        },
+        "post_swa_pos_ge_2048": {
+          "n_tokens": 1024,
+          "mean_kl_mnat": 47.969,
+          "ci95_kl_mnat": [
+            30.629,
+            64.513
+          ],
+          "median_kl_mnat": 1.25,
+          "p99_kl_mnat": 722.861,
+          "mean_jsd_mnat": 10.903,
+          "mean_tv": 0.04851,
+          "cvar_1pct_tv": 0.66383,
+          "top1_pct": 96.094,
+          "top5_pct": 99.902,
+          "confident_flips_1nat_pct": 0.6682,
+          "confident_flips_2nat_pct": 0.3663,
+          "geomean_logit_ldd_m05": 0.1191
+        }
+      }
+    },
+    "muse_int4_qat": {
+      "muse_frank_nl": {
+        "overall": {
+          "n_tokens": 9216,
+          "mean_kl_mnat": 88.995,
+          "ci95_kl_mnat": [
+            74.284,
+            102.513
+          ],
+          "median_kl_mnat": 5.214,
+          "p99_kl_mnat": 1308.065,
+          "mean_jsd_mnat": 15.361,
+          "mean_tv": 0.06879,
+          "cvar_1pct_tv": 0.69319,
+          "top1_pct": 92.925,
+          "top5_pct": 99.436,
+          "confident_flips_1nat_pct": 1.1875,
+          "confident_flips_2nat_pct": 0.3497,
+          "geomean_logit_ldd_m05": 0.1638
+        },
+        "in_swa_pos_lt_2048": {
+          "n_tokens": 8192,
+          "mean_kl_mnat": 90.425,
+          "ci95_kl_mnat": [
+            76.749,
+            105.223
+          ],
+          "median_kl_mnat": 5.808,
+          "p99_kl_mnat": 1303.11,
+          "mean_jsd_mnat": 15.919,
+          "mean_tv": 0.07132,
+          "cvar_1pct_tv": 0.69626,
+          "top1_pct": 92.529,
+          "top5_pct": 99.365,
+          "confident_flips_1nat_pct": 1.1974,
+          "confident_flips_2nat_pct": 0.347,
+          "geomean_logit_ldd_m05": 0.1618
+        },
+        "per_domain": {
+          "code_ast": {
+            "n_tokens": 2304,
+            "mean_kl_mnat": 38.635,
+            "ci95_kl_mnat": [
+              25.747,
+              52.803
+            ],
+            "median_kl_mnat": 0.789,
+            "p99_kl_mnat": 504.49,
+            "mean_jsd_mnat": 6.122,
+            "mean_tv": 0.03005,
+            "cvar_1pct_tv": 0.53963,
+            "top1_pct": 96.875,
+            "top5_pct": 99.957,
+            "confident_flips_1nat_pct": 0.4237,
+            "confident_flips_2nat_pct": 0.1993,
+            "geomean_logit_ldd_m05": 0.1619
+          },
+          "comp_math": {
+            "n_tokens": 2304,
+            "mean_kl_mnat": 27.894,
+            "ci95_kl_mnat": [
+              19.932,
+              36.162
+            ],
+            "median_kl_mnat": 0.145,
+            "p99_kl_mnat": 386.896,
+            "mean_jsd_mnat": 5.397,
+            "mean_tv": 0.02973,
+            "cvar_1pct_tv": 0.49171,
+            "top1_pct": 96.832,
+            "top5_pct": 99.826,
+            "confident_flips_1nat_pct": 0.5271,
+            "confident_flips_2nat_pct": 0.1029,
+            "geomean_logit_ldd_m05": 0.094
+          },
+          "agent_30t": {
+            "n_tokens": 2304,
+            "mean_kl_mnat": 143.534,
+            "ci95_kl_mnat": [
+              124.8,
+              165.753
+            ],
+            "median_kl_mnat": 29.482,
+            "p99_kl_mnat": 2050.401,
+            "mean_jsd_mnat": 23.618,
+            "mean_tv": 0.10165,
+            "cvar_1pct_tv": 0.77922,
+            "top1_pct": 89.627,
+            "top5_pct": 99.175,
+            "confident_flips_1nat_pct": 2.0432,
+            "confident_flips_2nat_pct": 0.5189,
+            "geomean_logit_ldd_m05": 0.2191
+          },
+          "rare_long_ctx": {
+            "n_tokens": 2304,
+            "mean_kl_mnat": 145.917,
+            "ci95_kl_mnat": [
+              120.646,
+              173.908
+            ],
+            "median_kl_mnat": 38.462,
+            "p99_kl_mnat": 1753.693,
+            "mean_jsd_mnat": 26.31,
+            "mean_tv": 0.11372,
+            "cvar_1pct_tv": 0.73016,
+            "top1_pct": 88.368,
+            "top5_pct": 98.785,
+            "confident_flips_1nat_pct": 2.1148,
+            "confident_flips_2nat_pct": 0.7825,
+            "geomean_logit_ldd_m05": 0.2308
+          }
+        },
+        "post_swa_pos_ge_2048": {
+          "n_tokens": 1024,
+          "mean_kl_mnat": 77.555,
+          "ci95_kl_mnat": [
+            49.813,
+            107.904
+          ],
+          "median_kl_mnat": 2.41,
+          "p99_kl_mnat": 1316.251,
+          "mean_jsd_mnat": 10.903,
+          "mean_tv": 0.04851,
+          "cvar_1pct_tv": 0.66383,
+          "top1_pct": 96.094,
+          "top5_pct": 100.0,
+          "confident_flips_1nat_pct": 1.1136,
+          "confident_flips_2nat_pct": 0.3681,
+          "geomean_logit_ldd_m05": 0.1805
+        }
+      }
+    }
+  },
+  "pairwise_mcnemar": {
+    "muse_frank_nl_vs_muse_int4_qat": {
+      "a_only_pass": 0,
+      "b_only_pass": 3,
+      "mcnemar_exact_p": 0.25,
+      "a_only_items": [],
+      "b_only_items": [
+        "math:m_recurrence_6",
+        "long:doc_16k:q4_ap2_max_svc",
+        "long:doc_16k:q6_active_events"
+      ]
+    }
+  }
+}
