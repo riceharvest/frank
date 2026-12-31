@@ -502,7 +502,7 @@ def make_fig3(m30: dict) -> Path:
 
     ax.text(
         0.995, -0.15,
-        "External KIndex KaiBrix scores; Frank beats KIndex AWQ-W4A16 (84.4) by 1.75× lower KL on Muse-30B (Fig. 1b). Qwen4-35B-A3B L4 run in progress.",
+        "External KIndex KaiBrix scores; Frank beats KIndex AWQ-W4A16 (84.4) by 1.75× KL on Muse-30B (Fig. 1b) and uniform NVFP4 by 3.15× KL on Qwen4-35B-A3B (Fig. 4).",
         transform=ax.transAxes, ha="right", va="top", fontsize=7.2, style="italic", color=C_SLATE,
     )
 
@@ -512,13 +512,153 @@ def make_fig3(m30: dict) -> Path:
     return out
 
 
+def make_fig4(q4: dict) -> Path:
+    """3-panel Qwen4-35B-A3B Hybrid MoE + GDN + QSA + PLE/Engram E2E results on Colab L4."""
+    fig = plt.figure(figsize=(15.6, 4.75), dpi=300)
+    gs = GridSpec(1, 3, figure=fig, width_ratios=[1.08, 1.04, 1.05], wspace=0.28)
+    fig.subplots_adjust(left=0.045, right=0.985, top=0.86, bottom=0.19)
+    caption_y = -0.245
+
+    arms = q4["arms"]
+    order = ["fp8_row", "frank_near_lossless", "rtn_nvfp4_uniform"]
+    xlabels = [
+        "FP8-row\n7.71 bpw\n34.2 GB",
+        "Frank NL\n4.55 bpw\n20.1 GB",
+        "RTN NVFP4\n(No L5 Guard)\n19.1 GB",
+    ]
+    cols = [C_GRAY, C_NAVY, C_CRIMSON]
+    x = np.arange(len(order))
+
+    # =========================================================================
+    # Panel (a): 6-Domain Held-Out KL (1,536 tok vs Exact BF16 Teacher)
+    # =========================================================================
+    ax = fig.add_subplot(gs[0, 0])
+    _clean_spines(ax)
+    ax.grid(axis="x", visible=False)
+
+    kls = [arms[k]["eval_6domain"]["mean_kl_mnat"] for k in order]
+    cflips = [arms[k]["eval_6domain"]["confident_flips_1nat_pct"] for k in order]
+    dppls = [arms[k]["eval_6domain"]["delta_ppl_pct"] for k in order]
+    bars = ax.bar(x, kls, width=0.52, color=cols, edgecolor="white", linewidth=0.9, zorder=3)
+
+    for i, (rect, kl, cf, dp) in enumerate(zip(bars, kls, cflips, dppls)):
+        ax.text(rect.get_x() + rect.get_width() / 2, kl + 2.2, f"{kl:.2f} mnat",
+                ha="center", va="bottom", fontsize=8.3, fontweight="bold",
+                color=C_NAVY if i == 1 else (C_CRIMSON if i == 2 else C_INK))
+        dp_s = f"{dp:+.2f}% ΔPPL"
+        ax.text(rect.get_x() + rect.get_width() / 2, kl + 10.5, f"{cf:.2f}% cflip\n{dp_s}",
+                ha="center", va="bottom", fontsize=7.0,
+                fontweight="bold" if i == 1 else "normal",
+                color=C_TEAL if i == 1 else (C_CRIMSON if i == 2 else C_SLATE),
+                linespacing=1.18)
+
+    ax.annotate(
+        "3.15× lower KL\n5.29× lower cflip\n(Law-5 spine + GateRQ)",
+        xy=(1.0, 56.0), xytext=(0.95, 92.0),
+        ha="center", va="bottom", fontsize=7.5, fontweight="bold", color=C_NAVY,
+        arrowprops=dict(arrowstyle="-|>", color=C_NAVY, lw=1.1, shrinkA=2, shrinkB=2),
+    )
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(xlabels, fontsize=7.9)
+    ax.set_ylim(0.0, 142.0)
+    ax.set_yticks([0, 25, 50, 75, 100, 125])
+    ax.set_ylabel("Mean KL vs Exact BF16 Teacher (mnat, ↓ better)")
+    ax.text(0.50, caption_y, "(a) Qwen4-35B-A3B 6-Domain Quality (L4)", ha="center", va="top",
+            fontsize=9.9, fontweight="bold", color=C_INK, transform=ax.transAxes)
+
+    # =========================================================================
+    # Panel (b): 100-Turn Agentic Trajectory Drift (1,600 tok)
+    # =========================================================================
+    ax = fig.add_subplot(gs[0, 1])
+    _clean_spines(ax)
+    ax.grid(axis="x", visible=False)
+
+    k100 = [arms[k]["eval_100turn"]["mean_kl_mnat"] for k in order]
+    t100 = [arms[k]["eval_100turn"]["top1_pct"] for k in order]
+    cf100 = [arms[k]["eval_100turn"]["confident_flips_1nat_pct"] for k in order]
+    bars = ax.bar(x, k100, width=0.52, color=[C_GRAY, C_TEAL, C_CRIMSON], edgecolor="white", linewidth=0.9, zorder=3)
+
+    for i, (rect, kl, t1, cf) in enumerate(zip(bars, k100, t100, cf100)):
+        ax.text(rect.get_x() + rect.get_width() / 2, kl + 0.14, f"{kl:.2f} mnat",
+                ha="center", va="bottom", fontsize=8.3, fontweight="bold",
+                color=C_TEAL if i == 1 else (C_CRIMSON if i == 2 else C_INK))
+        ax.text(rect.get_x() + rect.get_width() / 2, kl + 0.56, f"{t1:.2f}% top-1\n{cf:.2f}% cflip",
+                ha="center", va="bottom", fontsize=7.0,
+                fontweight="bold" if i == 1 else "normal",
+                color=C_TEAL if i == 1 else (C_CRIMSON if i == 2 else C_SLATE),
+                linespacing=1.18)
+
+    ax.annotate(
+        "Beats FP8-row (2.61 mnat)\n& 3.26× lower vs RTN · 0% cflip",
+        xy=(1.0, 3.05), xytext=(0.95, 5.15),
+        ha="center", va="bottom", fontsize=7.4, fontweight="bold", color=C_TEAL,
+        arrowprops=dict(arrowstyle="-|>", color=C_TEAL, lw=1.1, shrinkA=2, shrinkB=2),
+    )
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(xlabels, fontsize=7.9)
+    ax.set_ylim(0.0, 7.6)
+    ax.set_yticks([0, 1, 2, 3, 4, 5, 6, 7])
+    ax.set_ylabel("100-Turn Trajectory KL (mnat, ↓ better)")
+    ax.text(0.50, caption_y, "(b) 100-Turn Agentic Drift (Zero Flips)", ha="center", va="top",
+            fontsize=9.9, fontweight="bold", color=C_INK, transform=ax.transAxes)
+
+    # =========================================================================
+    # Panel (c): Hybrid Backbone + PLE/Engram Footprint (GB)
+    # =========================================================================
+    ax = fig.add_subplot(gs[0, 2])
+    _clean_spines(ax)
+    ax.grid(axis="y", visible=False)
+
+    arch = q4["architecture"]
+    bf16_no = q4["bf16_no_emb_gb"]
+    bf16_ple = arch["ple_engram_bf16_gb"]
+    fp8_no = arms["fp8_row"]["no_emb_gb"]
+    fp8_ple = bf16_ple / 2.0
+    frk_no = arms["frank_near_lossless"]["no_emb_gb"]
+    frk_ple = arch["ple_engram_gaterq_4bit_gb"]
+
+    m_labels = ["Frank NL\n(4.55 bpw)", "FP8-row\n(7.71 bpw)", "Stock BF16\n(16.0 bpw)"]
+    no_vals = [frk_no, fp8_no, bf16_no]
+    ple_vals = [frk_ple, fp8_ple, bf16_ple]
+    my = np.arange(len(m_labels))
+
+    ax.barh(my, no_vals, height=0.52, color=[C_NAVY, "#64748B", "#94A3B8"], edgecolor="white", linewidth=0.8, label="Transformer / MoE Backbone")
+    ax.barh(my, ple_vals, left=no_vals, height=0.52, color=[C_INDIGO, "#A5B4FC", "#CBD5E1"], edgecolor="white", linewidth=0.8, label="PLE / Engram Table (Host mmap)")
+
+    for yi, (nv, pv) in enumerate(zip(no_vals, ple_vals)):
+        tot = nv + pv
+        note = f"  {tot:.1f} GB\n  ({bf16_no/nv:.2f}× backbone · 4.0× PLE)" if yi == 0 else f"  {tot:.1f} GB"
+        ax.text(tot + 1.4, yi, note, ha="left", va="center", fontsize=7.5,
+                fontweight="bold" if yi == 0 else "normal", color=C_NAVY if yi == 0 else C_SLATE,
+                linespacing=1.22)
+
+    ax.text(0.99, 0.30, "30 GDN + 10 QSA · 256E/8A MoE\n4× HC · 4.34 GB peak VRAM (L4)",
+            transform=ax.transAxes, ha="right", va="center", fontsize=7.2, color=C_SLATE, linespacing=1.35)
+
+    ax.set_yticks(my)
+    ax.set_yticklabels(m_labels, fontsize=8.0)
+    ax.set_xlim(0.0, 142.0)
+    ax.set_xlabel("Model + PLE/Engram Size (GB, ↓ better)")
+    ax.legend(loc="upper center", frameon=False, fontsize=7.4, ncol=2, bbox_to_anchor=(0.48, 1.12), columnspacing=1.0)
+    ax.text(0.50, caption_y, "(c) 35B MoE + GateRQ 4-bit PLE Savings", ha="center", va="top",
+            fontsize=9.9, fontweight="bold", color=C_INK, transform=ax.transAxes)
+
+    out = FIGS_DIR / "fig4_qwen4_35b_moe.png"
+    fig.savefig(out, dpi=300, bbox_inches="tight", pad_inches=0.14)
+    plt.close(fig)
+    return out
+
+
 def main() -> None:
     FIGS_DIR.mkdir(parents=True, exist_ok=True)
     _set_style()
     m30 = json.loads((RESULTS_DIR / "colab_l4_muse_glimmer_30b_e2e.json").read_text())
+    q4 = json.loads((RESULTS_DIR / "colab_l4_qwen4_35b_a3b_e2e.json").read_text())
 
-    for fn in (make_fig1, make_fig2, make_fig3):
-        p = fn(m30)
+    for fn, data in ((make_fig1, m30), (make_fig2, m30), (make_fig3, m30), (make_fig4, q4)):
+        p = fn(data)
         print(f"Wrote {p.relative_to(ROOT)} ({p.stat().st_size:,} bytes)")
 
 
