@@ -22,7 +22,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
 from matplotlib.lines import Line2D
-from matplotlib.patches import FancyArrowPatch
+from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS_DIR = ROOT / "results"
@@ -517,6 +517,157 @@ def make_fig3(m30: dict, m30_v2: dict, q4: dict) -> Path:
     return out
 
 
+def make_headline_card(m30: dict, m30_v2: dict, q4: dict) -> Path:
+    """16:9 high-impact dark-mode social / GitHub headline showcase card (2400x1350)."""
+    fig = plt.figure(figsize=(16.0, 9.0), dpi=150, facecolor="#060A14")
+    ax = fig.add_axes([0.0, 0.0, 1.0, 1.0])
+    ax.set_xlim(0.0, 1.0)
+    ax.set_ylim(0.0, 1.0)
+    ax.axis("off")
+
+    # Smooth radial/linear dark ambient gradient background (zero harsh rectangle seams!)
+    gx = np.linspace(0, 1, 320)[None, :]
+    gy = np.linspace(0, 1, 180)[:, None]
+    r1 = np.exp(-((gx - 0.15) ** 2 / 0.18 + (gy - 0.88) ** 2 / 0.16))
+    r2 = np.exp(-((gx - 0.85) ** 2 / 0.22 + (gy - 0.15) ** 2 / 0.18))
+    r3 = np.exp(-((gx - 0.52) ** 2 / 0.20 + (gy - 0.72) ** 2 / 0.20))
+    bg = np.zeros((180, 320, 3), dtype=np.float32)
+    bg[..., 0] = np.clip(0.024 + 0.020 * r1 + 0.012 * r2 + 0.042 * r3, 0, 1)
+    bg[..., 1] = np.clip(0.039 + 0.065 * r1 + 0.060 * r2 + 0.025 * r3, 0, 1)
+    bg[..., 2] = np.clip(0.078 + 0.135 * r1 + 0.055 * r2 + 0.115 * r3, 0, 1)
+    ax.imshow(bg, extent=[0, 1, 0, 1], origin="lower", aspect="auto", zorder=0)
+
+    # Top accent hairline
+    ax.plot([0.035, 0.965], [0.955, 0.955], color="#1E293B", lw=1.2, zorder=1)
+    ax.plot([0.035, 0.30], [0.955, 0.955], color="#38BDF8", lw=2.8, zorder=2)
+
+    # Header title + punchy subtitle + right-aligned compact badges (zero overlap!)
+    ax.text(0.038, 0.922, "FRANK (FRK1)", fontsize=33, fontweight="bold", color="#F8FAFC", va="top", ha="left", zorder=4)
+    ax.text(0.038, 0.844, "Multi-Regime Weight Quantization  ·  Real 30B Dense & 35B Hybrid MoE Results",
+            fontsize=13.5, color="#94A3B8", va="top", ha="left", zorder=4)
+
+    badges = [
+        ("vLLM MARLIN PTX", "#38BDF8", "#0B243B"),
+        ("0% CONFIDENT FLIPS", "#34D399", "#062E24"),
+        ("6-LAW FIREWALL", "#F87171", "#351115"),
+        ("APACHE 2.0", "#A78BFA", "#221642"),
+    ]
+    bx = 0.962
+    for text, fg, bg_c in reversed(badges):
+        bw = 0.0068 * len(text) + 0.022
+        bx -= bw
+        ax.add_patch(FancyBboxPatch((bx, 0.880), bw, 0.042, boxstyle="round,pad=0.003,rounding_size=0.011",
+                                    facecolor=bg_c, edgecolor=fg, lw=1.15, zorder=3))
+        ax.text(bx + bw / 2, 0.901, text, fontsize=8.9, fontweight="bold", color=fg, ha="center", va="center", zorder=4)
+        bx -= 0.010
+
+    # 4 GIANT HERO KPI CARDS
+    cards = [
+        (
+            "2.41×",
+            "LOWER KL vs AWQ-W4A16",
+            "8.21 vs 19.80 mnat (Muse-30B)\n97.4% Top-1 · 100% Top-5\n0.000% confident flips · +0.32% ΔPPL",
+            "#38BDF8",
+            "#0C192E",
+        ),
+        (
+            "BEATS FP8",
+            "ON 100-TURN DRIFT (4.55 bpw)",
+            "1.82 vs 2.61 mnat (Qwen4-35B MoE)\n3.15× lower KL · 5.29× fewer flips\nvs uniform NVFP4 · 0.000% 100t flips",
+            "#A78BFA",
+            "#181230",
+        ),
+        (
+            "169.5",
+            "LIVE vLLM tok/s (1× 24 GB GPU)",
+            "260/260 CUDA Marlin PTX layers\n4/4 FULL CUDA Graphs · ~97% BW parity\n2.13× faster boot than AWQ (143s vs 304s)",
+            "#34D399",
+            "#07231E",
+        ),
+        (
+            "4.34 GB",
+            "PEAK VRAM TO QUANTIZE 35B",
+            "O(1 layer) streaming · no cluster\n4.0× GateRQ PLE/Engram (41 → 10.2 GB)\n4.66× lower KV err w/ ManifoldKV v5",
+            "#FBBF24",
+            "#241908",
+        ),
+    ]
+
+    card_w = 0.219
+    card_h = 0.355
+    gap = 0.016
+    x0 = 0.038
+    cy = 0.432
+    for i, (big, title, body, accent, fill) in enumerate(cards):
+        cx = x0 + i * (card_w + gap)
+        ax.add_patch(FancyBboxPatch((cx, cy), card_w, card_h, boxstyle="round,pad=0.005,rounding_size=0.016",
+                                    facecolor=fill, edgecolor=accent, lw=1.55, zorder=2))
+        ax.plot([cx + 0.016, cx + card_w - 0.016], [cy + card_h - 0.012, cy + card_h - 0.012],
+                color=accent, lw=3.0, solid_capstyle="round", zorder=3)
+        ax.text(cx + 0.017, cy + card_h - 0.044, big, fontsize=38 if len(big) <= 6 else 30,
+                fontweight="bold", color=accent, va="top", ha="left", zorder=4)
+        ax.text(cx + 0.017, cy + card_h - 0.160, title, fontsize=10.3, fontweight="bold",
+                color="#F8FAFC", va="top", ha="left", zorder=4)
+        ax.text(cx + 0.017, cy + card_h - 0.212, body, fontsize=9.8, color="#CBD5E1",
+                va="top", ha="left", linespacing=1.52, zorder=4)
+
+    # Bottom dual proof strip
+    panel_y, panel_h, panel_w = 0.092, 0.292, 0.453
+    for px_left, heading, accent, rows, max_v in [
+        (
+            0.038,
+            "Muse-Glimmer-1.5-30B (Dense)  ·  6-Domain KL vs Exact BF16 (↓ better)",
+            "#38BDF8",
+            [
+                ("Frank NL + SVD (5.16 bpw)", 8.21, "#38BDF8", "8.21 mnat  (2.41× vs AWQ · 0% cflip)"),
+                ("RTN NVFP4 (4.50 bpw)", 15.56, "#64748B", "15.56 mnat"),
+                ("Law-1 Viol. H32→FP4", 17.91, "#F87171", "17.91 mnat  (blocked by firewall)"),
+                ("AWQ-W4A16 (KIndex 84.4)", 19.80, "#FBBF24", "19.80 mnat  (0.16% cflip)"),
+            ],
+            34.0,
+        ),
+        (
+            0.509,
+            "Qwen4-35B-A3B (256E MoE + GDN + QSA + 41G PLE)  ·  6-Domain KL (↓ better)",
+            "#A78BFA",
+            [
+                ("FP8-row (34.2G + 20G PLE)", 23.06, "#64748B", "23.06 mnat  (2.61 mnat @ 100t)"),
+                ("Frank NL (20.1G + 10G PLE)", 35.58, "#A78BFA", "35.58 mnat  (1.82 @ 100t — beats FP8!)"),
+                ("RTN NVFP4 (Law-5 Viol.)", 112.04, "#F87171", "112.04 mnat  (3.15× worse · +5.4% PPL)"),
+            ],
+            255.0,
+        ),
+    ]:
+        ax.add_patch(FancyBboxPatch((px_left, panel_y), panel_w, panel_h, boxstyle="round,pad=0.005,rounding_size=0.015",
+                                    facecolor="#0D1526", edgecolor="#1E293B", lw=1.25, zorder=2))
+        ax.text(px_left + 0.016, panel_y + panel_h - 0.022, heading, fontsize=10.3, fontweight="bold",
+                color="#F1F5F9", va="top", ha="left", zorder=4)
+        n_r = len(rows)
+        ys = np.linspace(panel_y + panel_h - 0.090, panel_y + 0.042, n_r)
+        bar_x = px_left + 0.165
+        bar_max_w = panel_w - 0.182
+        for ry, (lbl, val, col, val_txt) in zip(ys, rows):
+            is_hero = col in ("#38BDF8", "#A78BFA")
+            ax.text(bar_x - 0.010, ry, lbl, fontsize=9.3, fontweight="bold" if is_hero else "normal",
+                    color="#F8FAFC" if is_hero else "#94A3B8", ha="right", va="center", zorder=4)
+            bw = max(0.014, (val / max_v) * bar_max_w)
+            ax.add_patch(FancyBboxPatch((bar_x, ry - 0.015), bw, 0.030, boxstyle="round,pad=0.0,rounding_size=0.006",
+                                        facecolor=col, edgecolor="none", alpha=0.95 if is_hero else 0.72, zorder=3))
+            ax.text(bar_x + bw + 0.008, ry, val_txt, fontsize=8.9, fontweight="bold" if is_hero else "normal",
+                    color=col if is_hero else "#CBD5E1", ha="left", va="center", zorder=4)
+
+    # Clean footer bar
+    ax.text(0.038, 0.038, "github.com/riceharvest/frank   ·   huggingface.co/darioooooo0o/Muse-Glimmer-1.5-30B-Frank-NL",
+            fontsize=10.5, fontweight="bold", color="#94A3B8", va="center", ha="left")
+    ax.text(0.962, 0.038, "100% Real Verified Receipts  ·  Exact O(1 Layer) BF16 Teacher  ·  Zero Synthetic Claims",
+            fontsize=9.8, color="#64748B", va="center", ha="right")
+
+    out = FIGS_DIR / "fig0_headline_card.png"
+    fig.savefig(out, dpi=150, facecolor="#060A14")
+    plt.close(fig)
+    return out
+
+
 def main() -> None:
     FIGS_DIR.mkdir(parents=True, exist_ok=True)
     _style()
@@ -524,7 +675,7 @@ def main() -> None:
     m30_v2 = json.loads((RESULTS_DIR / "colab_l4_muse_glimmer_30b_v2_marlin_svd.json").read_text())
     q4 = json.loads((RESULTS_DIR / "colab_l4_qwen4_35b_a3b_e2e.json").read_text())
 
-    for fn in (make_fig1, make_fig2, make_fig3):
+    for fn in (make_headline_card, make_fig1, make_fig2, make_fig3):
         p = fn(m30, m30_v2, q4)
         print(f"Wrote {p.relative_to(ROOT)} ({p.stat().st_size:,} bytes)")
 

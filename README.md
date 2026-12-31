@@ -13,6 +13,10 @@ Hardware-native FP4 formats (`NVFP4`, `MXFP4`) keep falling off cliffs on real 3
 On **`meta-models/Muse-Glimmer-1.5-30B`** (single 24 GB Colab L4, exact `O(1 layer)` BF16 teacher), **`Frank near-lossless`** (`16.23 GB no_emb`, `5.16 bpw`, `FP8-row` attn/edge + `NVFP4` MLP + `200` X-weighted BF16 SVD compensators) cuts 6-domain KL **`2.41×` below KIndex `AWQ-W4A16`** (`8.21` vs `19.80 mnat`) and **`1.90×` below `RTN NVFP4`** (`15.56 mnat`), hits **`97.40%` Top-1 (`100.0%` Top-5)** with **`0.000%` confident flips** (`+0.32%` ΔPPL), and runs live on **stock `vLLM 0.36.0` Marlin PTX** (`260/260` Marlin layers, `4/4 FULL CG`) at **`12.01 / 44.91 / 89.07 / 169.51 tok/s`** (`B=1/4/8/16`, **`1.50×` faster** than pure Triton, **`2.13×` faster boot** than AWQ `143s` vs `304s`, **`~97%` HBM-bandwidth parity** with AWQ Marlin). On **`Qwen/Qwen4-35B-A3B`** (hybrid 30 GDN + 10 QSA + 256E/8A MoE + 4× HC + 41 GB PLE/Engram, streamed in **`4.34 GB` peak VRAM**), **`Frank near-lossless`** (`20.14 GB no_emb`, `4.55 bpw`, `GateRQ 4-bit PLE` `10.24 GB`) cuts 6-domain KL **`3.15×` below uniform `RTN NVFP4`** (`35.58` vs `112.04 mnat`), **`5.29×` fewer confident flips** (`0.561%` vs `2.965%`), eliminates perplexity collapse (`-0.23%` vs `+5.38%` ΔPPL), and hits **`1.82 mnat` on 100-turn trajectories** (`99.63%` Top-1, `0.000%` cflip — **beating `FP8-row` `2.61 mnat`**).
 
 <p align="center">
+  <img src="figs/fig0_headline_card.png" alt="Frank (FRK1) Headline Results Showcase — 2.41x Lower KL vs AWQ, Beats FP8 on 100-Turn Drift, 169.5 tok/s Live vLLM Marlin PTX, 4.34 GB Peak VRAM" width="100%">
+</p>
+
+<p align="center">
   <img src="figs/fig1_pareto_frontier.png" alt="Frank FRK1 Dual-Model Rate-Distortion Pareto Frontier (Dense 30B & Hybrid 35B MoE) and Live Stock vLLM 0.36.0 Speed-Quality Pareto on Single 24 GB L4" width="100%">
 </p>
 
@@ -308,7 +312,7 @@ frank/
 ├── scripts/
 │   └── make_figures.py  # Reproduces figs/fig1..3 directly from verified 30B/35B JSON receipts
 ├── results/             # Verified L4 receipts (Muse-30B Marlin+SVD, Muse-30B E2E, Qwen4-35B-A3B)
-├── figs/                # fig1_pareto_frontier.png, fig2_tail_risk_and_svd.png, fig3_systems_and_memory.png
+├── figs/                # fig0_headline_card.png, fig1_pareto_frontier.png, fig2_tail_risk_and_svd.png, fig3_systems_and_memory.png
 └── tests/               # test_frank.py, test_frank_prod.py (unit, adversarial, streaming, Marlin PTX & CG suites)
 ```
 
