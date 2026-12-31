@@ -23,9 +23,12 @@ from .codesign import ModelMemorySpec, allocate_unified_vram_budget
 from .container import FRK1IntegrityError, read_frk1_header
 from .hf_quantize import QUANTIZE_PRESETS, quantize_hf_model
 from .vram_ladder import (
+    DEFAULT_SERVE_BRACKETS_GB,
     DEFAULT_VRAM_TIERS_GB,
+    VALID_LM_HEAD_MODES,
     build_hf_ladder_release,
     build_vram_ladder,
+    format_serve_matrix,
     format_vram_ladder,
     render_hf_ladder_card,
 )
@@ -304,7 +307,8 @@ def _cmd_quantize(ns: argparse.Namespace) -> int:
 
 def _cmd_ladder(ns: argparse.Namespace) -> int:
     tiers = [float(x.strip()) for x in ns.vram_tiers.split(",") if x.strip()]
-    target_ctx = None if (ns.ctx is None or str(ns.ctx).strip().lower() == "max") else int(ns.ctx)
+    ctx_raw = None if ns.ctx is None else str(ns.ctx).strip().lower()
+    target_ctx = None if (ctx_raw is None or ctx_raw in ("auto", "default", "max")) else int(ns.ctx)
     off_vis = None if ns.offload_vision == "auto" else (ns.offload_vision == "always")
     off_ple = None if ns.offload_ple == "auto" else (ns.offload_ple == "always")
     recipes = build_vram_ladder(
@@ -316,9 +320,14 @@ def _cmd_ladder(ns: argparse.Namespace) -> int:
         allow_manifold_kv=(not ns.no_manifold_kv),
         offload_engram_ple=off_ple,
         offload_vision=off_vis,
+        gpu_memory_utilization=float(ns.gpu_memory_utilization),
+        lm_head_mode=str(ns.lm_head_mode),
+        shippable_only=bool(ns.shippable_only),
     )
     if ns.json:
         print(json.dumps([r.to_dict() for r in recipes], indent=2))
+    elif ns.serve_matrix:
+        print(format_serve_matrix(recipes))
     else:
         print(format_vram_ladder(recipes))
     return 0
@@ -326,7 +335,8 @@ def _cmd_ladder(ns: argparse.Namespace) -> int:
 
 def _cmd_ladder_build(ns: argparse.Namespace) -> int:
     tiers = [float(x.strip()) for x in ns.vram_tiers.split(",") if x.strip()]
-    target_ctx = None if (ns.ctx is None or str(ns.ctx).strip().lower() == "max") else int(ns.ctx)
+    ctx_raw = None if ns.ctx is None else str(ns.ctx).strip().lower()
+    target_ctx = None if (ctx_raw is None or ctx_raw in ("auto", "default", "max")) else int(ns.ctx)
     dtype = torch.bfloat16 if ns.dtype == "bfloat16" else torch.float16
     res = build_hf_ladder_release(
         ns.model,
@@ -341,6 +351,9 @@ def _cmd_ladder_build(ns: argparse.Namespace) -> int:
         cleanup_after_upload=bool(ns.cleanup_after_upload),
         device=ns.device,
         dtype=dtype,
+        gpu_memory_utilization=float(ns.gpu_memory_utilization),
+        lm_head_mode=str(ns.lm_head_mode),
+        shippable_only=bool(ns.shippable_only),
         verbose=True,
     )
     print(json.dumps(res, indent=2))
@@ -402,7 +415,7 @@ def build_frank_parser() -> argparse.ArgumentParser:
         "--preset",
         choices=tuple(QUANTIZE_PRESETS.keys()),
         default=None,
-        help="Quality/compression preset: lossless-max (~6.3 bpw), near-lossless (~4.7-5.2 bpw), balanced, max-compress",
+        help="Quality/compression preset: lossless-max (~6.3 bpw), near-lossless (~4.7-5.2 bpw), compact (Stage-2 Mode-C 0x3600), balanced, max-compress",
     )
     p_q.add_argument(
         "--mode-n",
@@ -507,37 +520,72 @@ def build_frank_parser() -> argparse.ArgumentParser:
 
     p_l = sub.add_parser(
         "ladder",
-        help="Compute optimal VRAM-tier quantization recipes (48/32/24/16/12 GB) with max context + PLE/vision offload",
+        help="Compute downward-only VRAM-tier quantization ladder & 5-bracket serve matrix (48/32/24/16/12/8 GB)",
     )
     p_l.add_argument("model", help="HF repo ID, local model/config.json path, or built-in key (qwen4-35b-a3b, muse-glimmer-30b)")
     p_l.add_argument(
         "--vram-tiers",
         default=",".join(str(int(x)) for x in DEFAULT_VRAM_TIERS_GB),
-        help="Comma-separated GPU VRAM tiers in GB (default: 96,80,64,48,32,24,16,12,8)",
+        help="Comma-separated GPU VRAM tiers in GB (default: 48,32,24,16,12,8)",
     )
-    p_l.add_argument("--ctx", default="max", help="Target context length (integer or 'max')")
+    p_l.add_argument("--ctx", default="auto", help="Target context length (integer or 'auto' for 64K / 32K<=12GB)")
     p_l.add_argument("--min-ctx-ratio", type=float, default=0.75, help="Minimum fraction of target_ctx preferred before dropping precision")
     p_l.add_argument("--batch", type=int, default=1, help="Concurrent batch size to reserve KV + GDN state for")
     p_l.add_argument("--no-manifold-kv", action="store_true", help="Restrict KV cache to BF16/FP8 only (no ManifoldKV)")
     p_l.add_argument("--offload-vision", choices=("auto", "always", "never"), default="auto")
     p_l.add_argument("--offload-ple", choices=("auto", "always", "never"), default="auto")
+    p_l.add_argument(
+        "--gpu-memory-utilization",
+        type=float,
+        default=0.90,
+        help="Usable GPU VRAM fraction (default: 0.90 matching stock vLLM)",
+    )
+    p_l.add_argument(
+        "--lm-head-mode",
+        choices=VALID_LM_HEAD_MODES,
+        default="zipf_native",
+        help="lm_head VRAM accounting mode: zipf_native or vllm_bf16_dequant (default: zipf_native)",
+    )
+    p_l.add_argument(
+        "--shippable-only",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Only recommend KL-verified shippable weight artifacts (use --no-shippable-only to include Stage-2 compact)",
+    )
+    p_l.add_argument(
+        "--serve-matrix",
+        action="store_true",
+        help="Render the full 5-bracket serve matrix with ready-to-run vllm & xe-serve one-liners",
+    )
     p_l.add_argument("--json", action="store_true", help="Emit full JSON recipes + VRAM ledgers")
     p_l.set_defaults(func=_cmd_ladder)
 
     p_lb = sub.add_parser(
         "ladder-build",
-        help="Quantize a full VRAM-tier ladder, write HuggingFace README.md cards, and optionally upload",
+        help="Quantize distinct downward weight artifacts (nl/ + optional compact/), write HF README.md cards, and optionally upload",
     )
     p_lb.add_argument("model", help="Local path or HuggingFace repo ID")
-    p_lb.add_argument("--out-root", required=True, help="Output root directory for per-tier folders")
-    p_lb.add_argument("--vram-tiers", default="48,32,24,16", help="Comma-separated GPU VRAM tiers in GB")
-    p_lb.add_argument("--ctx", default="max", help="Target context length (integer or 'max')")
+    p_lb.add_argument("--out-root", required=True, help="Output root directory for deduplicated artifact folders")
+    p_lb.add_argument(
+        "--vram-tiers",
+        default=",".join(str(int(x)) for x in DEFAULT_SERVE_BRACKETS_GB),
+        help="Comma-separated GPU VRAM tiers in GB (default: 32,24,16,12,8)",
+    )
+    p_lb.add_argument("--ctx", default="auto", help="Target context length (integer or 'auto')")
     p_lb.add_argument("--calib-mode", choices=("online", "full"), default="online")
     p_lb.add_argument("--calib-data", default=None)
     p_lb.add_argument("--calib-cache", default=None, help="Reusable calibration + sensitivity cache directory")
-    p_lb.add_argument("--push-hf-prefix", default=None, help="Optional per-tier HF repo prefix (e.g. user/Model-Frank)")
-    p_lb.add_argument("--push-hf-repo", default=None, help="Single HF repo ID hosting all tiers as branches (48gb/32gb/24gb/16gb)")
-    p_lb.add_argument("--cleanup-after-upload", action="store_true", help="Delete each local tier directory right after HF upload")
+    p_lb.add_argument("--push-hf-prefix", default=None, help="Optional per-artifact HF repo prefix (e.g. user/Model-Frank)")
+    p_lb.add_argument("--push-hf-repo", default=None, help="Single HF repo ID hosting deduplicated folders (nl/, compact/)")
+    p_lb.add_argument("--cleanup-after-upload", action="store_true", help="Delete each local artifact directory right after HF upload")
+    p_lb.add_argument("--gpu-memory-utilization", type=float, default=0.90)
+    p_lb.add_argument("--lm-head-mode", choices=VALID_LM_HEAD_MODES, default="zipf_native")
+    p_lb.add_argument(
+        "--shippable-only",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Only emit KL-verified shippable weight artifacts (use --no-shippable-only to include compact/)",
+    )
     p_lb.add_argument("--device", default="auto")
     p_lb.add_argument("--dtype", choices=("bfloat16", "float16"), default="bfloat16")
     p_lb.set_defaults(func=_cmd_ladder_build)

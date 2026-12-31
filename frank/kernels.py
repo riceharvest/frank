@@ -120,6 +120,27 @@ if HAVE_TRITON:
         return tl.where(code == 0, 5.877471754111438e-39, norm)
 
     @triton.jit
+    def _horner_r6_triton(code):
+        """Exact zero-SLM 0x3600 Horner int8 decode for radix=6: [-127, -48, -11, 11, 48, 127]."""
+        sym = tl.where(code < 3, 2 - code, code - 3)
+        sgn = tl.where(code < 3, -1.0, 1.0)
+        mag = tl.where(sym == 0, 11.0, tl.where(sym == 1, 48.0, 127.0))
+        return sgn * mag
+
+    @triton.jit
+    def _horner_r7_triton(code):
+        """Exact zero-SLM 0x3600 Horner int8 decode for radix=7: [-127, -58, -21, 0, 21, 58, 127]."""
+        d = code - 3
+        ad = tl.abs(d)
+        sgn = tl.where(d < 0, -1.0, 1.0)
+        mag = tl.where(
+            ad == 0,
+            0.0,
+            tl.where(ad == 1, 21.0, tl.where(ad == 2, 58.0, 127.0)),
+        )
+        return sgn * mag
+
+    @triton.jit
     def _horner_r8_triton(code):
         """Exact zero-SLM 0x3600 Horner int8 decode for radix=8 (n16=48, 3.0 bpw)."""
         sym = tl.where(code < 4, 3 - code, code - 4)
@@ -134,6 +155,12 @@ if HAVE_TRITON:
     @triton.jit
     def _horner_general_triton(code, RADIX: tl.constexpr):
         """Exact zero-SLM 0x3600 Horner int8 decode for arbitrary radix in 5..12."""
+        if RADIX == 8:
+            return _horner_r8_triton(code)
+        if RADIX == 7:
+            return _horner_r7_triton(code)
+        if RADIX == 6:
+            return _horner_r6_triton(code)
         u = (2.0 * code.to(tl.float32) / float(RADIX - 1)) - 1.0
         val = u * (54.0 + 73.0 * (u * u))
         return tl.extra.cuda.libdevice.rint(val)
@@ -304,30 +331,30 @@ if HAVE_TRITON:
                 acc3 += tl.sum(tl.sum(tl.reshape(p3, (BLOCK_N, BLOCKS_PER_ITER, 8)), axis=2) * scale, axis=1)
 
         if HAS_DEST_IDX:
-            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0)
+            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0).to(tl.int64)
         else:
-            out_cols = offs_n
+            out_cols = offs_n.to(tl.int64)
         if HAS_BIAS:
             b_val = tl.load(bias_ptr + out_cols, mask=mask_n, other=0.0).to(tl.float32)
 
         acc0 = acc0 * s_global
         if HAS_BIAS:
             acc0 = acc0 + b_val
-        tl.store(out_ptr + m0 * stride_om + out_cols * stride_on, acc0, mask=mask_n)
+        tl.store(out_ptr + m0.to(tl.int64) * stride_om + out_cols * stride_on, acc0, mask=mask_n)
 
         if M_TILE >= 2:
             acc1 = acc1 * s_global
             if HAS_BIAS:
                 acc1 = acc1 + b_val
-            tl.store(out_ptr + (m0 + 1) * stride_om + out_cols * stride_on, acc1, mask=mask_n & ((m0 + 1) < M))
+            tl.store(out_ptr + (m0 + 1).to(tl.int64) * stride_om + out_cols * stride_on, acc1, mask=mask_n & ((m0 + 1) < M))
         if M_TILE >= 4:
             acc2 = acc2 * s_global
             acc3 = acc3 * s_global
             if HAS_BIAS:
                 acc2 = acc2 + b_val
                 acc3 = acc3 + b_val
-            tl.store(out_ptr + (m0 + 2) * stride_om + out_cols * stride_on, acc2, mask=mask_n & ((m0 + 2) < M))
-            tl.store(out_ptr + (m0 + 3) * stride_om + out_cols * stride_on, acc3, mask=mask_n & ((m0 + 3) < M))
+            tl.store(out_ptr + (m0 + 2).to(tl.int64) * stride_om + out_cols * stride_on, acc2, mask=mask_n & ((m0 + 2) < M))
+            tl.store(out_ptr + (m0 + 3).to(tl.int64) * stride_om + out_cols * stride_on, acc3, mask=mask_n & ((m0 + 3) < M))
 
     @triton.jit
     def _int4_uint4b8_gemv_kernel(
@@ -416,24 +443,24 @@ if HAVE_TRITON:
                 acc3 += tl.sum(w_lo * x3_e[None, :] + w_hi * x3_o[None, :], axis=1) * scale
 
         if HAS_DEST_IDX:
-            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0)
+            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0).to(tl.int64)
         else:
-            out_cols = offs_n
+            out_cols = offs_n.to(tl.int64)
         if HAS_BIAS:
             b_val = tl.load(bias_ptr + out_cols, mask=mask_n, other=0.0).to(tl.float32)
             acc0 = acc0 + b_val
-        tl.store(out_ptr + m0 * stride_om + out_cols * stride_on, acc0, mask=mask_n)
+        tl.store(out_ptr + m0.to(tl.int64) * stride_om + out_cols * stride_on, acc0, mask=mask_n)
 
         if M_TILE >= 2:
             if HAS_BIAS:
                 acc1 = acc1 + b_val
-            tl.store(out_ptr + (m0 + 1) * stride_om + out_cols * stride_on, acc1, mask=mask_n & ((m0 + 1) < M))
+            tl.store(out_ptr + (m0 + 1).to(tl.int64) * stride_om + out_cols * stride_on, acc1, mask=mask_n & ((m0 + 1) < M))
         if M_TILE >= 4:
             if HAS_BIAS:
                 acc2 = acc2 + b_val
                 acc3 = acc3 + b_val
-            tl.store(out_ptr + (m0 + 2) * stride_om + out_cols * stride_on, acc2, mask=mask_n & ((m0 + 2) < M))
-            tl.store(out_ptr + (m0 + 3) * stride_om + out_cols * stride_on, acc3, mask=mask_n & ((m0 + 3) < M))
+            tl.store(out_ptr + (m0 + 2).to(tl.int64) * stride_om + out_cols * stride_on, acc2, mask=mask_n & ((m0 + 2) < M))
+            tl.store(out_ptr + (m0 + 3).to(tl.int64) * stride_om + out_cols * stride_on, acc3, mask=mask_n & ((m0 + 3) < M))
 
     @triton.jit
     def _mxfp4_gemv_kernel(
@@ -536,24 +563,24 @@ if HAVE_TRITON:
                 acc3 += tl.sum(tl.sum(tl.reshape(p3, (BLOCK_N, BLOCKS_PER_ITER, 16)), axis=2) * scale, axis=1)
 
         if HAS_DEST_IDX:
-            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0)
+            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0).to(tl.int64)
         else:
-            out_cols = offs_n
+            out_cols = offs_n.to(tl.int64)
         if HAS_BIAS:
             b_val = tl.load(bias_ptr + out_cols, mask=mask_n, other=0.0).to(tl.float32)
             acc0 = acc0 + b_val
-        tl.store(out_ptr + m0 * stride_om + out_cols * stride_on, acc0, mask=mask_n)
+        tl.store(out_ptr + m0.to(tl.int64) * stride_om + out_cols * stride_on, acc0, mask=mask_n)
 
         if M_TILE >= 2:
             if HAS_BIAS:
                 acc1 = acc1 + b_val
-            tl.store(out_ptr + (m0 + 1) * stride_om + out_cols * stride_on, acc1, mask=mask_n & ((m0 + 1) < M))
+            tl.store(out_ptr + (m0 + 1).to(tl.int64) * stride_om + out_cols * stride_on, acc1, mask=mask_n & ((m0 + 1) < M))
         if M_TILE >= 4:
             if HAS_BIAS:
                 acc2 = acc2 + b_val
                 acc3 = acc3 + b_val
-            tl.store(out_ptr + (m0 + 2) * stride_om + out_cols * stride_on, acc2, mask=mask_n & ((m0 + 2) < M))
-            tl.store(out_ptr + (m0 + 3) * stride_om + out_cols * stride_on, acc3, mask=mask_n & ((m0 + 3) < M))
+            tl.store(out_ptr + (m0 + 2).to(tl.int64) * stride_om + out_cols * stride_on, acc2, mask=mask_n & ((m0 + 2) < M))
+            tl.store(out_ptr + (m0 + 3).to(tl.int64) * stride_om + out_cols * stride_on, acc3, mask=mask_n & ((m0 + 3) < M))
 
     @triton.jit
     def _mxfp6_gemv_u32_kernel(
@@ -817,29 +844,29 @@ if HAVE_TRITON:
 
         row_scale = tl.load(w_scales_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
         if HAS_DEST_IDX:
-            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0)
+            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0).to(tl.int64)
         else:
-            out_cols = offs_n
+            out_cols = offs_n.to(tl.int64)
         if HAS_BIAS:
             b_val = tl.load(bias_ptr + out_cols, mask=mask_n, other=0.0).to(tl.float32)
 
         acc0 = acc0 * row_scale
         if HAS_BIAS:
             acc0 = acc0 + b_val
-        tl.store(out_ptr + m0 * stride_om + out_cols * stride_on, acc0, mask=mask_n)
+        tl.store(out_ptr + m0.to(tl.int64) * stride_om + out_cols * stride_on, acc0, mask=mask_n)
         if M_TILE >= 2:
             acc1 = acc1 * row_scale
             if HAS_BIAS:
                 acc1 = acc1 + b_val
-            tl.store(out_ptr + (m0 + 1) * stride_om + out_cols * stride_on, acc1, mask=mask_n & ((m0 + 1) < M))
+            tl.store(out_ptr + (m0 + 1).to(tl.int64) * stride_om + out_cols * stride_on, acc1, mask=mask_n & ((m0 + 1) < M))
         if M_TILE >= 4:
             acc2 = acc2 * row_scale
             acc3 = acc3 * row_scale
             if HAS_BIAS:
                 acc2 = acc2 + b_val
                 acc3 = acc3 + b_val
-            tl.store(out_ptr + (m0 + 2) * stride_om + out_cols * stride_on, acc2, mask=mask_n & ((m0 + 2) < M))
-            tl.store(out_ptr + (m0 + 3) * stride_om + out_cols * stride_on, acc3, mask=mask_n & ((m0 + 3) < M))
+            tl.store(out_ptr + (m0 + 2).to(tl.int64) * stride_om + out_cols * stride_on, acc2, mask=mask_n & ((m0 + 2) < M))
+            tl.store(out_ptr + (m0 + 3).to(tl.int64) * stride_om + out_cols * stride_on, acc3, mask=mask_n & ((m0 + 3) < M))
 
     @triton.jit
     def _fp8_block_gemv_kernel(
@@ -931,13 +958,13 @@ if HAVE_TRITON:
         mask_n = offs_n < N
 
         row_bytes = (K // 8) * 3
-        row_byte_base = offs_n[:, None] * row_bytes
+        row_byte_base = offs_n[:, None].to(tl.int64) * row_bytes
         acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
 
         offs_s = tl.arange(0, 4)  # 4 subtiles = 32 elements = 12 bytes per row per iter
         offs_x = tl.arange(0, 32)
         num_iters = K // 32
-        x_row_ptr = x_ptr + pid_m * stride_xm
+        x_row_ptr = x_ptr + pid_m.to(tl.int64) * stride_xm
 
         for it in range(0, num_iters):
             k_base = it * 32
@@ -982,13 +1009,13 @@ if HAVE_TRITON:
         scale = tl.load(row_scales_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
         acc = acc * (scale * (1.0 / 127.0))
         if HAS_DEST_IDX:
-            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0)
+            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0).to(tl.int64)
         else:
-            out_cols = offs_n
+            out_cols = offs_n.to(tl.int64)
         if HAS_BIAS:
             b_val = tl.load(bias_ptr + out_cols, mask=mask_n, other=0.0).to(tl.float32)
             acc = acc + b_val
-        tl.store(out_ptr + pid_m * stride_om + out_cols * stride_on, acc, mask=mask_n)
+        tl.store(out_ptr + pid_m.to(tl.int64) * stride_om + out_cols * stride_on, acc, mask=mask_n)
 
     @triton.jit
     def _mode_c_general_gemv_kernel(
@@ -1025,14 +1052,14 @@ if HAVE_TRITON:
         mask_n = offs_n < N
 
         words_per_row = K // 8
-        row_word_base = offs_n[:, None] * words_per_row
+        row_word_base = offs_n[:, None].to(tl.int64) * words_per_row
         acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
 
         offs_s = tl.arange(0, 4)
         offs_x = tl.arange(0, 32)
         num_iters = K // 32
-        x_row_ptr = x_ptr + pid_m * stride_xm
-        word_mask = (1 << N8) - 1
+        x_row_ptr = x_ptr + pid_m.to(tl.int64) * stride_xm
+        word_mask: tl.constexpr = (1 << N8) - 1
 
         for it in range(0, num_iters):
             k_base = it * 32
@@ -1052,16 +1079,25 @@ if HAVE_TRITON:
             in_grp = w_idx & 7
             bit_off = in_grp * N8
             byte_start = grp * N8 + (bit_off >> 3)
-            bit_shift = (bit_off & 7).to(tl.int64)
 
             m_b = mask_n[:, None]
-            b0 = tl.load(slab_ptr + byte_start + 0, mask=m_b & (byte_start + 0 < slab_len), other=0).to(tl.int64)
-            b1 = tl.load(slab_ptr + byte_start + 1, mask=m_b & (byte_start + 1 < slab_len), other=0).to(tl.int64)
-            b2 = tl.load(slab_ptr + byte_start + 2, mask=m_b & (byte_start + 2 < slab_len), other=0).to(tl.int64)
-            b3 = tl.load(slab_ptr + byte_start + 3, mask=m_b & (byte_start + 3 < slab_len), other=0).to(tl.int64)
-            b4 = tl.load(slab_ptr + byte_start + 4, mask=m_b & (byte_start + 4 < slab_len), other=0).to(tl.int64)
-            raw = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32)
-            rem = ((raw >> bit_shift) & word_mask).to(tl.int32)
+            if N8 <= 25:
+                bit_shift = (bit_off & 7).to(tl.int32)
+                b0 = tl.load(slab_ptr + byte_start + 0, mask=m_b & (byte_start + 0 < slab_len), other=0).to(tl.int32)
+                b1 = tl.load(slab_ptr + byte_start + 1, mask=m_b & (byte_start + 1 < slab_len), other=0).to(tl.int32)
+                b2 = tl.load(slab_ptr + byte_start + 2, mask=m_b & (byte_start + 2 < slab_len), other=0).to(tl.int32)
+                b3 = tl.load(slab_ptr + byte_start + 3, mask=m_b & (byte_start + 3 < slab_len), other=0).to(tl.int32)
+                raw = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+                rem = (raw >> bit_shift) & word_mask
+            else:
+                bit_shift = (bit_off & 7).to(tl.int64)
+                b0 = tl.load(slab_ptr + byte_start + 0, mask=m_b & (byte_start + 0 < slab_len), other=0).to(tl.int64)
+                b1 = tl.load(slab_ptr + byte_start + 1, mask=m_b & (byte_start + 1 < slab_len), other=0).to(tl.int64)
+                b2 = tl.load(slab_ptr + byte_start + 2, mask=m_b & (byte_start + 2 < slab_len), other=0).to(tl.int64)
+                b3 = tl.load(slab_ptr + byte_start + 3, mask=m_b & (byte_start + 3 < slab_len), other=0).to(tl.int64)
+                b4 = tl.load(slab_ptr + byte_start + 4, mask=m_b & (byte_start + 4 < slab_len), other=0).to(tl.int64)
+                raw = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32)
+                rem = ((raw >> bit_shift) & word_mask).to(tl.int32)
 
             c0 = rem % R0; rem = rem // R0
             c1 = rem % R1; rem = rem // R1
@@ -1087,13 +1123,528 @@ if HAVE_TRITON:
         scale = tl.load(row_scales_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
         acc = acc * (scale * (1.0 / 127.0))
         if HAS_DEST_IDX:
-            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0)
+            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0).to(tl.int64)
         else:
-            out_cols = offs_n
+            out_cols = offs_n.to(tl.int64)
         if HAS_BIAS:
             b_val = tl.load(bias_ptr + out_cols, mask=mask_n, other=0.0).to(tl.float32)
             acc = acc + b_val
-        tl.store(out_ptr + pid_m * stride_om + out_cols * stride_on, acc, mask=mask_n)
+        tl.store(out_ptr + pid_m.to(tl.int64) * stride_om + out_cols * stride_on, acc, mask=mask_n)
+
+    # =========================================================================
+    # CUDA-Graph-Safe Fused 3D Mode-C 0x3600 MoE Kernels (Zero CPU-GPU Syncs)
+    # =========================================================================
+
+    @triton.jit
+    def _mode_c_moe_w13_swiglu_n24_kernel(
+        x_ptr,
+        w13_slab_ptr,
+        w13_scales_ptr,
+        topk_ids_ptr,
+        topk_weights_ptr,
+        expert_map_ptr,
+        inter_ptr,
+        E,
+        I,
+        H,
+        slab_stride,
+        expert_map_len,
+        stride_xm,
+        stride_xk,
+        stride_se,
+        stride_sn,
+        stride_im,
+        stride_in,
+        TOP_K: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        APPLY_WEIGHT_ON_INPUT: tl.constexpr,
+        HAS_EXPERT_MAP: tl.constexpr,
+    ):
+        """Fused Mode-C n16=48 (n8=24) 3D MoE W13 (gate+up) + SwiGLU kernel.
+
+        Grid: (M * TOP_K, cdiv(I, BLOCK_N)). Zero host syncs, zero dynamic shapes,
+        loads x[tok, :] once for both gate and up rows, Law-6 row-independent.
+        """
+        pid_mk = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        tok_id = pid_mk // TOP_K
+
+        eid = tl.load(topk_ids_ptr + pid_mk).to(tl.int64)
+        if HAS_EXPERT_MAP:
+            in_emap = (eid >= 0) & (eid < expert_map_len)
+            eid = tl.load(expert_map_ptr + tl.where(in_emap, eid, 0), mask=in_emap, other=-1).to(tl.int64)
+        valid_e = (eid >= 0) & (eid < E)
+        safe_eid = tl.where(valid_e, eid, 0)
+
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < I
+        mask_load = mask_n & valid_e
+
+        row_bytes = (H // 8) * 3
+        exp_slab_ptr = w13_slab_ptr + safe_eid * slab_stride
+        gate_row_base = offs_n[:, None].to(tl.int64) * row_bytes
+        up_row_base = (offs_n[:, None].to(tl.int64) + I) * row_bytes
+
+        acc_g = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        acc_u = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        offs_s = tl.arange(0, 4)
+        offs_x = tl.arange(0, 32)
+        num_iters = H // 32
+        x_row_ptr = x_ptr + tok_id.to(tl.int64) * stride_xm
+
+        rw_in = 1.0
+        if APPLY_WEIGHT_ON_INPUT:
+            rw_in = tl.load(topk_weights_ptr + pid_mk).to(tl.float32)
+
+        for it in range(0, num_iters):
+            k_base = it * 32
+            b_base = it * 12
+
+            x32 = tl.load(x_row_ptr + (k_base + offs_x) * stride_xk).to(tl.float32)
+            if APPLY_WEIGHT_ON_INPUT:
+                x32 = x32 * rw_in
+            x_e, x_o = tl.split(tl.reshape(x32, (16, 2)))
+            x_04, x_26 = tl.split(tl.reshape(x_e, (8, 2)))
+            x_15, x_37 = tl.split(tl.reshape(x_o, (8, 2)))
+            x0, x4 = tl.split(tl.reshape(x_04, (4, 2)))
+            x2, x6 = tl.split(tl.reshape(x_26, (4, 2)))
+            x1, x5 = tl.split(tl.reshape(x_15, (4, 2)))
+            x3, x7 = tl.split(tl.reshape(x_37, (4, 2)))
+
+            # Gate rows [0..I-1]
+            sg_off = gate_row_base + b_base + offs_s[None, :] * 3
+            gb0 = tl.load(exp_slab_ptr + sg_off + 0, mask=mask_load[:, None], other=0).to(tl.int32)
+            gb1 = tl.load(exp_slab_ptr + sg_off + 1, mask=mask_load[:, None], other=0).to(tl.int32)
+            gb2 = tl.load(exp_slab_ptr + sg_off + 2, mask=mask_load[:, None], other=0).to(tl.int32)
+            dot_g = (
+                _horner_r8_triton(gb0 & 7) * x0[None, :]
+                + _horner_r8_triton((gb0 >> 3) & 7) * x1[None, :]
+                + _horner_r8_triton(((gb0 >> 6) & 3) | ((gb1 & 1) << 2)) * x2[None, :]
+                + _horner_r8_triton((gb1 >> 1) & 7) * x3[None, :]
+                + _horner_r8_triton((gb1 >> 4) & 7) * x4[None, :]
+                + _horner_r8_triton(((gb1 >> 7) & 1) | ((gb2 & 3) << 1)) * x5[None, :]
+                + _horner_r8_triton((gb2 >> 2) & 7) * x6[None, :]
+                + _horner_r8_triton((gb2 >> 5) & 7) * x7[None, :]
+            )
+            acc_g += tl.sum(dot_g, axis=1)
+
+            # Up rows [I..2*I-1]
+            su_off = up_row_base + b_base + offs_s[None, :] * 3
+            ub0 = tl.load(exp_slab_ptr + su_off + 0, mask=mask_load[:, None], other=0).to(tl.int32)
+            ub1 = tl.load(exp_slab_ptr + su_off + 1, mask=mask_load[:, None], other=0).to(tl.int32)
+            ub2 = tl.load(exp_slab_ptr + su_off + 2, mask=mask_load[:, None], other=0).to(tl.int32)
+            dot_u = (
+                _horner_r8_triton(ub0 & 7) * x0[None, :]
+                + _horner_r8_triton((ub0 >> 3) & 7) * x1[None, :]
+                + _horner_r8_triton(((ub0 >> 6) & 3) | ((ub1 & 1) << 2)) * x2[None, :]
+                + _horner_r8_triton((ub1 >> 1) & 7) * x3[None, :]
+                + _horner_r8_triton((ub1 >> 4) & 7) * x4[None, :]
+                + _horner_r8_triton(((ub1 >> 7) & 1) | ((ub2 & 3) << 1)) * x5[None, :]
+                + _horner_r8_triton((ub2 >> 2) & 7) * x6[None, :]
+                + _horner_r8_triton((ub2 >> 5) & 7) * x7[None, :]
+            )
+            acc_u += tl.sum(dot_u, axis=1)
+
+        sc_base = w13_scales_ptr + safe_eid * stride_se
+        sc_g = tl.load(sc_base + offs_n * stride_sn, mask=mask_load, other=0.0).to(tl.float32)
+        sc_u = tl.load(sc_base + (offs_n + I) * stride_sn, mask=mask_load, other=0.0).to(tl.float32)
+        g_val = acc_g * (sc_g * (1.0 / 127.0))
+        u_val = acc_u * (sc_u * (1.0 / 127.0))
+        act = tl.where(valid_e, (g_val * tl.sigmoid(g_val)) * u_val, 0.0)
+        tl.store(inter_ptr + pid_mk.to(tl.int64) * stride_im + offs_n * stride_in, act, mask=mask_n)
+
+    @triton.jit
+    def _mode_c_moe_w13_swiglu_general_kernel(
+        x_ptr,
+        w13_slab_ptr,
+        w13_scales_ptr,
+        topk_ids_ptr,
+        topk_weights_ptr,
+        expert_map_ptr,
+        inter_ptr,
+        E,
+        I,
+        H,
+        slab_stride,
+        expert_map_len,
+        stride_xm,
+        stride_xk,
+        stride_se,
+        stride_sn,
+        stride_im,
+        stride_in,
+        TOP_K: tl.constexpr,
+        N8: tl.constexpr,
+        R0: tl.constexpr,
+        R1: tl.constexpr,
+        R2: tl.constexpr,
+        R3: tl.constexpr,
+        R4: tl.constexpr,
+        R5: tl.constexpr,
+        R6: tl.constexpr,
+        R7: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        APPLY_WEIGHT_ON_INPUT: tl.constexpr,
+        HAS_EXPERT_MAP: tl.constexpr,
+    ):
+        """Fused Mode-C general n8 in [20..28] (including n16=44 -> n8=22) 3D MoE W13 + SwiGLU."""
+        pid_mk = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        tok_id = pid_mk // TOP_K
+
+        eid = tl.load(topk_ids_ptr + pid_mk).to(tl.int64)
+        if HAS_EXPERT_MAP:
+            in_emap = (eid >= 0) & (eid < expert_map_len)
+            eid = tl.load(expert_map_ptr + tl.where(in_emap, eid, 0), mask=in_emap, other=-1).to(tl.int64)
+        valid_e = (eid >= 0) & (eid < E)
+        safe_eid = tl.where(valid_e, eid, 0)
+
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < I
+        mask_load = mask_n & valid_e
+
+        words_per_row = H // 8
+        exp_slab_ptr = w13_slab_ptr + safe_eid * slab_stride
+        gate_word_base = offs_n[:, None].to(tl.int64) * words_per_row
+        up_word_base = (offs_n[:, None].to(tl.int64) + I) * words_per_row
+
+        acc_g = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        acc_u = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        offs_s = tl.arange(0, 4)
+        offs_x = tl.arange(0, 32)
+        num_iters = H // 32
+        x_row_ptr = x_ptr + tok_id.to(tl.int64) * stride_xm
+        word_mask: tl.constexpr = (1 << N8) - 1
+
+        rw_in = 1.0
+        if APPLY_WEIGHT_ON_INPUT:
+            rw_in = tl.load(topk_weights_ptr + pid_mk).to(tl.float32)
+
+        for it in range(0, num_iters):
+            k_base = it * 32
+            s_base = it * 4
+
+            x32 = tl.load(x_row_ptr + (k_base + offs_x) * stride_xk).to(tl.float32)
+            if APPLY_WEIGHT_ON_INPUT:
+                x32 = x32 * rw_in
+            x_e, x_o = tl.split(tl.reshape(x32, (16, 2)))
+            x_04, x_26 = tl.split(tl.reshape(x_e, (8, 2)))
+            x_15, x_37 = tl.split(tl.reshape(x_o, (8, 2)))
+            x0, x4 = tl.split(tl.reshape(x_04, (4, 2)))
+            x2, x6 = tl.split(tl.reshape(x_26, (4, 2)))
+            x1, x5 = tl.split(tl.reshape(x_15, (4, 2)))
+            x3, x7 = tl.split(tl.reshape(x_37, (4, 2)))
+
+            m_b = mask_load[:, None]
+
+            # Gate rows
+            gw_idx = gate_word_base + s_base + offs_s[None, :]
+            g_grp = gw_idx >> 3
+            g_boff = (gw_idx & 7) * N8
+            g_bs = g_grp * N8 + (g_boff >> 3)
+            if N8 <= 25:
+                g_sh = (g_boff & 7).to(tl.int32)
+                gb0 = tl.load(exp_slab_ptr + g_bs + 0, mask=m_b & (g_bs + 0 < slab_stride), other=0).to(tl.int32)
+                gb1 = tl.load(exp_slab_ptr + g_bs + 1, mask=m_b & (g_bs + 1 < slab_stride), other=0).to(tl.int32)
+                gb2 = tl.load(exp_slab_ptr + g_bs + 2, mask=m_b & (g_bs + 2 < slab_stride), other=0).to(tl.int32)
+                gb3 = tl.load(exp_slab_ptr + g_bs + 3, mask=m_b & (g_bs + 3 < slab_stride), other=0).to(tl.int32)
+                g_rem = ((gb0 | (gb1 << 8) | (gb2 << 16) | (gb3 << 24)) >> g_sh) & word_mask
+            else:
+                g_sh = (g_boff & 7).to(tl.int64)
+                gb0 = tl.load(exp_slab_ptr + g_bs + 0, mask=m_b & (g_bs + 0 < slab_stride), other=0).to(tl.int64)
+                gb1 = tl.load(exp_slab_ptr + g_bs + 1, mask=m_b & (g_bs + 1 < slab_stride), other=0).to(tl.int64)
+                gb2 = tl.load(exp_slab_ptr + g_bs + 2, mask=m_b & (g_bs + 2 < slab_stride), other=0).to(tl.int64)
+                gb3 = tl.load(exp_slab_ptr + g_bs + 3, mask=m_b & (g_bs + 3 < slab_stride), other=0).to(tl.int64)
+                gb4 = tl.load(exp_slab_ptr + g_bs + 4, mask=m_b & (g_bs + 4 < slab_stride), other=0).to(tl.int64)
+                g_rem = (((gb0 | (gb1 << 8) | (gb2 << 16) | (gb3 << 24) | (gb4 << 32)) >> g_sh) & word_mask).to(tl.int32)
+
+            gc0 = g_rem % R0; g_rem = g_rem // R0
+            gc1 = g_rem % R1; g_rem = g_rem // R1
+            gc2 = g_rem % R2; g_rem = g_rem // R2
+            gc3 = g_rem % R3; g_rem = g_rem // R3
+            gc4 = g_rem % R4; g_rem = g_rem // R4
+            gc5 = g_rem % R5; g_rem = g_rem // R5
+            gc6 = g_rem % R6; g_rem = g_rem // R6
+            gc7 = g_rem % R7
+            dot_g = (
+                _horner_general_triton(gc0, R0) * x0[None, :]
+                + _horner_general_triton(gc1, R1) * x1[None, :]
+                + _horner_general_triton(gc2, R2) * x2[None, :]
+                + _horner_general_triton(gc3, R3) * x3[None, :]
+                + _horner_general_triton(gc4, R4) * x4[None, :]
+                + _horner_general_triton(gc5, R5) * x5[None, :]
+                + _horner_general_triton(gc6, R6) * x6[None, :]
+                + _horner_general_triton(gc7, R7) * x7[None, :]
+            )
+            acc_g += tl.sum(dot_g, axis=1)
+
+            # Up rows
+            uw_idx = up_word_base + s_base + offs_s[None, :]
+            u_grp = uw_idx >> 3
+            u_boff = (uw_idx & 7) * N8
+            u_bs = u_grp * N8 + (u_boff >> 3)
+            if N8 <= 25:
+                u_sh = (u_boff & 7).to(tl.int32)
+                ub0 = tl.load(exp_slab_ptr + u_bs + 0, mask=m_b & (u_bs + 0 < slab_stride), other=0).to(tl.int32)
+                ub1 = tl.load(exp_slab_ptr + u_bs + 1, mask=m_b & (u_bs + 1 < slab_stride), other=0).to(tl.int32)
+                ub2 = tl.load(exp_slab_ptr + u_bs + 2, mask=m_b & (u_bs + 2 < slab_stride), other=0).to(tl.int32)
+                ub3 = tl.load(exp_slab_ptr + u_bs + 3, mask=m_b & (u_bs + 3 < slab_stride), other=0).to(tl.int32)
+                u_rem = ((ub0 | (ub1 << 8) | (ub2 << 16) | (ub3 << 24)) >> u_sh) & word_mask
+            else:
+                u_sh = (u_boff & 7).to(tl.int64)
+                ub0 = tl.load(exp_slab_ptr + u_bs + 0, mask=m_b & (u_bs + 0 < slab_stride), other=0).to(tl.int64)
+                ub1 = tl.load(exp_slab_ptr + u_bs + 1, mask=m_b & (u_bs + 1 < slab_stride), other=0).to(tl.int64)
+                ub2 = tl.load(exp_slab_ptr + u_bs + 2, mask=m_b & (u_bs + 2 < slab_stride), other=0).to(tl.int64)
+                ub3 = tl.load(exp_slab_ptr + u_bs + 3, mask=m_b & (u_bs + 3 < slab_stride), other=0).to(tl.int64)
+                ub4 = tl.load(exp_slab_ptr + u_bs + 4, mask=m_b & (u_bs + 4 < slab_stride), other=0).to(tl.int64)
+                u_rem = (((ub0 | (ub1 << 8) | (ub2 << 16) | (ub3 << 24) | (ub4 << 32)) >> u_sh) & word_mask).to(tl.int32)
+
+            uc0 = u_rem % R0; u_rem = u_rem // R0
+            uc1 = u_rem % R1; u_rem = u_rem // R1
+            uc2 = u_rem % R2; u_rem = u_rem // R2
+            uc3 = u_rem % R3; u_rem = u_rem // R3
+            uc4 = u_rem % R4; u_rem = u_rem // R4
+            uc5 = u_rem % R5; u_rem = u_rem // R5
+            uc6 = u_rem % R6; u_rem = u_rem // R6
+            uc7 = u_rem % R7
+            dot_u = (
+                _horner_general_triton(uc0, R0) * x0[None, :]
+                + _horner_general_triton(uc1, R1) * x1[None, :]
+                + _horner_general_triton(uc2, R2) * x2[None, :]
+                + _horner_general_triton(uc3, R3) * x3[None, :]
+                + _horner_general_triton(uc4, R4) * x4[None, :]
+                + _horner_general_triton(uc5, R5) * x5[None, :]
+                + _horner_general_triton(uc6, R6) * x6[None, :]
+                + _horner_general_triton(uc7, R7) * x7[None, :]
+            )
+            acc_u += tl.sum(dot_u, axis=1)
+
+        sc_base = w13_scales_ptr + safe_eid * stride_se
+        sc_g = tl.load(sc_base + offs_n * stride_sn, mask=mask_load, other=0.0).to(tl.float32)
+        sc_u = tl.load(sc_base + (offs_n + I) * stride_sn, mask=mask_load, other=0.0).to(tl.float32)
+        g_val = acc_g * (sc_g * (1.0 / 127.0))
+        u_val = acc_u * (sc_u * (1.0 / 127.0))
+        act = tl.where(valid_e, (g_val * tl.sigmoid(g_val)) * u_val, 0.0)
+        tl.store(inter_ptr + pid_mk.to(tl.int64) * stride_im + offs_n * stride_in, act, mask=mask_n)
+
+    @triton.jit
+    def _mode_c_moe_w2_reduce_n24_kernel(
+        inter_ptr,
+        w2_slab_ptr,
+        w2_scales_ptr,
+        topk_ids_ptr,
+        topk_weights_ptr,
+        expert_map_ptr,
+        out_ptr,
+        E,
+        H,
+        I,
+        slab_stride,
+        expert_map_len,
+        stride_im,
+        stride_ik,
+        stride_se,
+        stride_sn,
+        stride_om,
+        stride_on,
+        TOP_K: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        APPLY_WEIGHT_ON_INPUT: tl.constexpr,
+        HAS_EXPERT_MAP: tl.constexpr,
+    ):
+        """Fused Mode-C n16=48 (n8=24) 3D MoE W2 + deterministic FP32 top-k weighted reduction.
+
+        Grid: (M, cdiv(H, BLOCK_N)). Zero atomics, zero host syncs, bit-exact across M=1..32.
+        """
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < H
+
+        row_bytes = (I // 8) * 3
+        row_byte_base = offs_n[:, None].to(tl.int64) * row_bytes
+        offs_s = tl.arange(0, 4)
+        offs_x = tl.arange(0, 32)
+        num_iters = I // 32
+
+        out_acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        for slot in range(0, TOP_K):
+            mk = pid_m * TOP_K + slot
+            eid = tl.load(topk_ids_ptr + mk).to(tl.int64)
+            if HAS_EXPERT_MAP:
+                in_emap = (eid >= 0) & (eid < expert_map_len)
+                eid = tl.load(expert_map_ptr + tl.where(in_emap, eid, 0), mask=in_emap, other=-1).to(tl.int64)
+            valid_e = (eid >= 0) & (eid < E)
+            safe_eid = tl.where(valid_e, eid, 0)
+            mask_load = mask_n & valid_e
+
+            rw = 1.0
+            if not APPLY_WEIGHT_ON_INPUT:
+                rw = tl.load(topk_weights_ptr + mk).to(tl.float32)
+
+            exp_slab_ptr = w2_slab_ptr + safe_eid * slab_stride
+            x_row_ptr = inter_ptr + mk.to(tl.int64) * stride_im
+            acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+
+            for it in range(0, num_iters):
+                k_base = it * 32
+                b_base = it * 12
+
+                x32 = tl.load(x_row_ptr + (k_base + offs_x) * stride_ik).to(tl.float32)
+                x_e, x_o = tl.split(tl.reshape(x32, (16, 2)))
+                x_04, x_26 = tl.split(tl.reshape(x_e, (8, 2)))
+                x_15, x_37 = tl.split(tl.reshape(x_o, (8, 2)))
+                x0, x4 = tl.split(tl.reshape(x_04, (4, 2)))
+                x2, x6 = tl.split(tl.reshape(x_26, (4, 2)))
+                x1, x5 = tl.split(tl.reshape(x_15, (4, 2)))
+                x3, x7 = tl.split(tl.reshape(x_37, (4, 2)))
+
+                s_off = row_byte_base + b_base + offs_s[None, :] * 3
+                b0 = tl.load(exp_slab_ptr + s_off + 0, mask=mask_load[:, None], other=0).to(tl.int32)
+                b1 = tl.load(exp_slab_ptr + s_off + 1, mask=mask_load[:, None], other=0).to(tl.int32)
+                b2 = tl.load(exp_slab_ptr + s_off + 2, mask=mask_load[:, None], other=0).to(tl.int32)
+
+                dot = (
+                    _horner_r8_triton(b0 & 7) * x0[None, :]
+                    + _horner_r8_triton((b0 >> 3) & 7) * x1[None, :]
+                    + _horner_r8_triton(((b0 >> 6) & 3) | ((b1 & 1) << 2)) * x2[None, :]
+                    + _horner_r8_triton((b1 >> 1) & 7) * x3[None, :]
+                    + _horner_r8_triton((b1 >> 4) & 7) * x4[None, :]
+                    + _horner_r8_triton(((b1 >> 7) & 1) | ((b2 & 3) << 1)) * x5[None, :]
+                    + _horner_r8_triton((b2 >> 2) & 7) * x6[None, :]
+                    + _horner_r8_triton((b2 >> 5) & 7) * x7[None, :]
+                )
+                acc += tl.sum(dot, axis=1)
+
+            sc = tl.load(w2_scales_ptr + safe_eid * stride_se + offs_n * stride_sn, mask=mask_load, other=0.0).to(tl.float32)
+            out_acc += tl.where(valid_e, acc * (sc * (1.0 / 127.0)) * rw, 0.0)
+
+        tl.store(out_ptr + pid_m.to(tl.int64) * stride_om + offs_n * stride_on, out_acc, mask=mask_n)
+
+    @triton.jit
+    def _mode_c_moe_w2_reduce_general_kernel(
+        inter_ptr,
+        w2_slab_ptr,
+        w2_scales_ptr,
+        topk_ids_ptr,
+        topk_weights_ptr,
+        expert_map_ptr,
+        out_ptr,
+        E,
+        H,
+        I,
+        slab_stride,
+        expert_map_len,
+        stride_im,
+        stride_ik,
+        stride_se,
+        stride_sn,
+        stride_om,
+        stride_on,
+        TOP_K: tl.constexpr,
+        N8: tl.constexpr,
+        R0: tl.constexpr,
+        R1: tl.constexpr,
+        R2: tl.constexpr,
+        R3: tl.constexpr,
+        R4: tl.constexpr,
+        R5: tl.constexpr,
+        R6: tl.constexpr,
+        R7: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        APPLY_WEIGHT_ON_INPUT: tl.constexpr,
+        HAS_EXPERT_MAP: tl.constexpr,
+    ):
+        """Fused Mode-C general n8 in [20..28] (including n16=44 -> n8=22) 3D MoE W2 + reduction."""
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < H
+
+        words_per_row = I // 8
+        row_word_base = offs_n[:, None].to(tl.int64) * words_per_row
+        offs_s = tl.arange(0, 4)
+        offs_x = tl.arange(0, 32)
+        num_iters = I // 32
+        word_mask: tl.constexpr = (1 << N8) - 1
+
+        out_acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        for slot in range(0, TOP_K):
+            mk = pid_m * TOP_K + slot
+            eid = tl.load(topk_ids_ptr + mk).to(tl.int64)
+            if HAS_EXPERT_MAP:
+                in_emap = (eid >= 0) & (eid < expert_map_len)
+                eid = tl.load(expert_map_ptr + tl.where(in_emap, eid, 0), mask=in_emap, other=-1).to(tl.int64)
+            valid_e = (eid >= 0) & (eid < E)
+            safe_eid = tl.where(valid_e, eid, 0)
+            mask_load = mask_n & valid_e
+            m_b = mask_load[:, None]
+
+            rw = 1.0
+            if not APPLY_WEIGHT_ON_INPUT:
+                rw = tl.load(topk_weights_ptr + mk).to(tl.float32)
+
+            exp_slab_ptr = w2_slab_ptr + safe_eid * slab_stride
+            x_row_ptr = inter_ptr + mk.to(tl.int64) * stride_im
+            acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+
+            for it in range(0, num_iters):
+                k_base = it * 32
+                s_base = it * 4
+
+                x32 = tl.load(x_row_ptr + (k_base + offs_x) * stride_ik).to(tl.float32)
+                x_e, x_o = tl.split(tl.reshape(x32, (16, 2)))
+                x_04, x_26 = tl.split(tl.reshape(x_e, (8, 2)))
+                x_15, x_37 = tl.split(tl.reshape(x_o, (8, 2)))
+                x0, x4 = tl.split(tl.reshape(x_04, (4, 2)))
+                x2, x6 = tl.split(tl.reshape(x_26, (4, 2)))
+                x1, x5 = tl.split(tl.reshape(x_15, (4, 2)))
+                x3, x7 = tl.split(tl.reshape(x_37, (4, 2)))
+
+                w_idx = row_word_base + s_base + offs_s[None, :]
+                grp = w_idx >> 3
+                boff = (w_idx & 7) * N8
+                bs = grp * N8 + (boff >> 3)
+                if N8 <= 25:
+                    sh = (boff & 7).to(tl.int32)
+                    b0 = tl.load(exp_slab_ptr + bs + 0, mask=m_b & (bs + 0 < slab_stride), other=0).to(tl.int32)
+                    b1 = tl.load(exp_slab_ptr + bs + 1, mask=m_b & (bs + 1 < slab_stride), other=0).to(tl.int32)
+                    b2 = tl.load(exp_slab_ptr + bs + 2, mask=m_b & (bs + 2 < slab_stride), other=0).to(tl.int32)
+                    b3 = tl.load(exp_slab_ptr + bs + 3, mask=m_b & (bs + 3 < slab_stride), other=0).to(tl.int32)
+                    rem = ((b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) >> sh) & word_mask
+                else:
+                    sh = (boff & 7).to(tl.int64)
+                    b0 = tl.load(exp_slab_ptr + bs + 0, mask=m_b & (bs + 0 < slab_stride), other=0).to(tl.int64)
+                    b1 = tl.load(exp_slab_ptr + bs + 1, mask=m_b & (bs + 1 < slab_stride), other=0).to(tl.int64)
+                    b2 = tl.load(exp_slab_ptr + bs + 2, mask=m_b & (bs + 2 < slab_stride), other=0).to(tl.int64)
+                    b3 = tl.load(exp_slab_ptr + bs + 3, mask=m_b & (bs + 3 < slab_stride), other=0).to(tl.int64)
+                    b4 = tl.load(exp_slab_ptr + bs + 4, mask=m_b & (bs + 4 < slab_stride), other=0).to(tl.int64)
+                    rem = (((b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32)) >> sh) & word_mask).to(tl.int32)
+
+                c0 = rem % R0; rem = rem // R0
+                c1 = rem % R1; rem = rem // R1
+                c2 = rem % R2; rem = rem // R2
+                c3 = rem % R3; rem = rem // R3
+                c4 = rem % R4; rem = rem // R4
+                c5 = rem % R5; rem = rem // R5
+                c6 = rem % R6; rem = rem // R6
+                c7 = rem % R7
+                dot = (
+                    _horner_general_triton(c0, R0) * x0[None, :]
+                    + _horner_general_triton(c1, R1) * x1[None, :]
+                    + _horner_general_triton(c2, R2) * x2[None, :]
+                    + _horner_general_triton(c3, R3) * x3[None, :]
+                    + _horner_general_triton(c4, R4) * x4[None, :]
+                    + _horner_general_triton(c5, R5) * x5[None, :]
+                    + _horner_general_triton(c6, R6) * x6[None, :]
+                    + _horner_general_triton(c7, R7) * x7[None, :]
+                )
+                acc += tl.sum(dot, axis=1)
+
+            sc = tl.load(w2_scales_ptr + safe_eid * stride_se + offs_n * stride_sn, mask=mask_load, other=0.0).to(tl.float32)
+            out_acc += tl.where(valid_e, acc * (sc * (1.0 / 127.0)) * rw, 0.0)
+
+        tl.store(out_ptr + pid_m.to(tl.int64) * stride_om + offs_n * stride_on, out_acc, mask=mask_n)
 
     # =========================================================================
     # Zero-Host-Sync Tied Embedding Lookup Kernels (100% CUDA-Graph Safe)
@@ -1293,6 +1844,7 @@ if HAVE_TRITON:
         partials_ptr,
         row_scale_ptr,
         bias_ptr,
+        dest_idx_ptr,
         out_ptr,
         s_global,
         M,
@@ -1307,13 +1859,14 @@ if HAVE_TRITON:
         HAS_ROW_SCALE: tl.constexpr,
         HAS_S_GLOBAL: tl.constexpr,
         HAS_BIAS: tl.constexpr,
+        HAS_DEST_IDX: tl.constexpr,
     ):
-        """Deterministic Split-K reduction + optional scale/bias epilogue (Law 6 exact)."""
+        """Deterministic Split-K reduction + optional scale/bias/dest_idx epilogue (Law 6 exact)."""
         pid_m = tl.program_id(0)
         pid_n = tl.program_id(1)
         offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         mask_n = offs_n < N
-        base = pid_m * stride_pm + offs_n * stride_pn
+        base = pid_m.to(tl.int64) * stride_pm + offs_n.to(tl.int64) * stride_pn
         acc = tl.load(partials_ptr + base, mask=mask_n, other=0.0)
         for s in tl.static_range(1, SPLIT_K):
             acc = acc + tl.load(partials_ptr + s * stride_ps + base, mask=mask_n, other=0.0)
@@ -1321,9 +1874,13 @@ if HAVE_TRITON:
             acc = acc * s_global
         if HAS_ROW_SCALE:
             acc = acc * tl.load(row_scale_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+        if HAS_DEST_IDX:
+            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0).to(tl.int64)
+        else:
+            out_cols = offs_n.to(tl.int64)
         if HAS_BIAS:
-            acc = acc + tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
-        tl.store(out_ptr + pid_m * stride_om + offs_n * stride_on, acc, mask=mask_n)
+            acc = acc + tl.load(bias_ptr + out_cols, mask=mask_n, other=0.0).to(tl.float32)
+        tl.store(out_ptr + pid_m.to(tl.int64) * stride_om + out_cols * stride_on, acc, mask=mask_n)
 
     @triton.jit
     def _nvfp4_gemm_kernel(
@@ -1331,6 +1888,7 @@ if HAVE_TRITON:
         w_packed_ptr,
         w_scales_ptr,
         bias_ptr,
+        dest_idx_ptr,
         out_ptr,
         s_global,
         M,
@@ -1350,6 +1908,7 @@ if HAVE_TRITON:
         BLOCK_K: tl.constexpr,
         SPLIT_K: tl.constexpr,
         HAS_BIAS: tl.constexpr,
+        HAS_DEST_IDX: tl.constexpr,
     ):
         """Fused tiled NVFP4 (G=16, E2M1, UE4M3) Tensor-Core GEMM with deterministic Split-K."""
         pid_m = tl.program_id(0)
@@ -1373,14 +1932,14 @@ if HAVE_TRITON:
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         for k_base in range(k_start, k_end, BLOCK_K):
             x_tile = tl.load(
-                x_ptr + offs_m[:, None] * stride_xm + (k_base + offs_k[None, :]) * stride_xk,
+                x_ptr + offs_m[:, None].to(tl.int64) * stride_xm + (k_base + offs_k[None, :]) * stride_xk,
                 mask=mask_m[:, None],
                 other=0.0,
             )
             b_base = k_base // 2
             s_base = k_base // 16
             packed = tl.load(
-                w_packed_ptr + offs_n[:, None] * stride_wn + (b_base + offs_b[None, :]) * stride_wk,
+                w_packed_ptr + offs_n[:, None].to(tl.int64) * stride_wn + (b_base + offs_b[None, :]) * stride_wk,
                 mask=mask_n[:, None],
                 other=0,
             ).to(tl.int32)
@@ -1389,7 +1948,7 @@ if HAVE_TRITON:
             w_u = tl.reshape(tl.join(w_lo, w_hi), (BLOCK_N, NUM_SUB, 16))
 
             sc_code = tl.load(
-                w_scales_ptr + offs_n[:, None] * stride_sn + (s_base + offs_s[None, :]) * stride_sk,
+                w_scales_ptr + offs_n[:, None].to(tl.int64) * stride_sn + (s_base + offs_s[None, :]) * stride_sk,
                 mask=mask_n[:, None],
                 other=0,
             ).to(tl.int32)
@@ -1399,17 +1958,21 @@ if HAVE_TRITON:
 
         if SPLIT_K == 1:
             acc = acc * s_global
+            if HAS_DEST_IDX:
+                out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0).to(tl.int64)
+            else:
+                out_cols = offs_n.to(tl.int64)
             if HAS_BIAS:
-                b_val = tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+                b_val = tl.load(bias_ptr + out_cols, mask=mask_n, other=0.0).to(tl.float32)
                 acc = acc + b_val[None, :]
             tl.store(
-                out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
+                out_ptr + offs_m[:, None].to(tl.int64) * stride_om + out_cols[None, :] * stride_on,
                 acc,
                 mask=mask_m[:, None] & mask_n[None, :],
             )
         else:
             tl.store(
-                out_ptr + pid_k * stride_os + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
+                out_ptr + pid_k * stride_os + offs_m[:, None].to(tl.int64) * stride_om + offs_n[None, :] * stride_on,
                 acc,
                 mask=mask_m[:, None] & mask_n[None, :],
             )
@@ -1420,6 +1983,7 @@ if HAVE_TRITON:
         w_packed_ptr,
         w_scales_ptr,
         bias_ptr,
+        dest_idx_ptr,
         out_ptr,
         M,
         N,
@@ -1439,6 +2003,7 @@ if HAVE_TRITON:
         BLOCK_K: tl.constexpr,
         SPLIT_K: tl.constexpr,
         HAS_BIAS: tl.constexpr,
+        HAS_DEST_IDX: tl.constexpr,
     ):
         """Fused tiled Mode-N-INT4 uint4b8 Tensor-Core GEMM with deterministic Split-K."""
         pid_m = tl.program_id(0)
@@ -1460,21 +2025,21 @@ if HAVE_TRITON:
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         for k_base in range(k_start, k_end, BLOCK_K):
             x_tile = tl.load(
-                x_ptr + offs_m[:, None] * stride_xm + (k_base + offs_k[None, :]) * stride_xk,
+                x_ptr + offs_m[:, None].to(tl.int64) * stride_xm + (k_base + offs_k[None, :]) * stride_xk,
                 mask=mask_m[:, None],
                 other=0.0,
             )
             b_base = k_base // 2
             g_idx = k_base // GROUP_SIZE
             packed = tl.load(
-                w_packed_ptr + offs_n[:, None] * stride_wn + (b_base + offs_b[None, :]) * stride_wk,
+                w_packed_ptr + offs_n[:, None].to(tl.int64) * stride_wn + (b_base + offs_b[None, :]) * stride_wk,
                 mask=mask_n[:, None],
                 other=0x88,
             ).to(tl.int32)
             w_lo = (packed & 0xF).to(tl.float32) - 8.0
             w_hi = ((packed >> 4) & 0xF).to(tl.float32) - 8.0
             scale = tl.load(
-                w_scales_ptr + offs_n * stride_sn + g_idx * stride_sk,
+                w_scales_ptr + offs_n.to(tl.int64) * stride_sn + g_idx * stride_sk,
                 mask=mask_n,
                 other=0.0,
             ).to(tl.float32)
@@ -1482,17 +2047,21 @@ if HAVE_TRITON:
             acc = tl.dot(x_tile, tl.trans(w_tile), acc)
 
         if SPLIT_K == 1:
+            if HAS_DEST_IDX:
+                out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0).to(tl.int64)
+            else:
+                out_cols = offs_n.to(tl.int64)
             if HAS_BIAS:
-                b_val = tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+                b_val = tl.load(bias_ptr + out_cols, mask=mask_n, other=0.0).to(tl.float32)
                 acc = acc + b_val[None, :]
             tl.store(
-                out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
+                out_ptr + offs_m[:, None].to(tl.int64) * stride_om + out_cols[None, :] * stride_on,
                 acc,
                 mask=mask_m[:, None] & mask_n[None, :],
             )
         else:
             tl.store(
-                out_ptr + pid_k * stride_os + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
+                out_ptr + pid_k * stride_os + offs_m[:, None].to(tl.int64) * stride_om + offs_n[None, :] * stride_on,
                 acc,
                 mask=mask_m[:, None] & mask_n[None, :],
             )
@@ -1789,6 +2358,7 @@ if HAVE_TRITON:
         w_fp8_ptr,
         w_scales_ptr,
         bias_ptr,
+        dest_idx_ptr,
         out_ptr,
         M,
         N,
@@ -1805,6 +2375,7 @@ if HAVE_TRITON:
         BLOCK_K: tl.constexpr,
         SPLIT_K: tl.constexpr,
         HAS_BIAS: tl.constexpr,
+        HAS_DEST_IDX: tl.constexpr,
     ):
         """Fused tiled signed FP8 E4M3FN per-row Tensor-Core GEMM with deterministic Split-K."""
         pid_m = tl.program_id(0)
@@ -1825,12 +2396,12 @@ if HAVE_TRITON:
             k_idx = k_base + offs_k
             mask_k = k_idx < k_end
             x_tile = tl.load(
-                x_ptr + offs_m[:, None] * stride_xm + k_idx[None, :] * stride_xk,
+                x_ptr + offs_m[:, None].to(tl.int64) * stride_xm + k_idx[None, :] * stride_xk,
                 mask=mask_m[:, None] & mask_k[None, :],
                 other=0.0,
             )
             w_code = tl.load(
-                w_fp8_ptr + offs_n[:, None] * stride_wn + k_idx[None, :] * stride_wk,
+                w_fp8_ptr + offs_n[:, None].to(tl.int64) * stride_wn + k_idx[None, :] * stride_wk,
                 mask=mask_n[:, None] & mask_k[None, :],
                 other=0,
             ).to(tl.int32)
@@ -1840,17 +2411,21 @@ if HAVE_TRITON:
         if SPLIT_K == 1:
             row_scale = tl.load(w_scales_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
             acc = acc * row_scale[None, :]
+            if HAS_DEST_IDX:
+                out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0).to(tl.int64)
+            else:
+                out_cols = offs_n.to(tl.int64)
             if HAS_BIAS:
-                b_val = tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+                b_val = tl.load(bias_ptr + out_cols, mask=mask_n, other=0.0).to(tl.float32)
                 acc = acc + b_val[None, :]
             tl.store(
-                out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
+                out_ptr + offs_m[:, None].to(tl.int64) * stride_om + out_cols[None, :] * stride_on,
                 acc,
                 mask=mask_m[:, None] & mask_n[None, :],
             )
         else:
             tl.store(
-                out_ptr + pid_k * stride_os + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
+                out_ptr + pid_k * stride_os + offs_m[:, None].to(tl.int64) * stride_om + offs_n[None, :] * stride_on,
                 acc,
                 mask=mask_m[:, None] & mask_n[None, :],
             )
@@ -1888,18 +2463,24 @@ def _reduce_split_k(
     has_s_global: bool = False,
     row_scales: Optional[torch.Tensor] = None,
     bias: Optional[torch.Tensor] = None,
+    dest_idx: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    m, n = out.shape
+    m, n = partials.shape[1], partials.shape[2]
+    if m == 0 or n == 0:
+        return out
     dev = out.device
     has_rs = row_scales is not None
     has_b = bias is not None
+    has_d = dest_idx is not None
     rs_ptr = row_scales if has_rs else _get_dummy_tensor(dev, torch.float32)
     b_ptr = bias if has_b else _get_dummy_tensor(dev, out.dtype)
+    d_ptr = dest_idx if has_d else _get_dummy_tensor(dev, torch.int64)
     block_n = 128 if n >= 128 else 64
     _splitk_reduce_kernel[(m, (n + block_n - 1) // block_n)](
         partials,
         rs_ptr,
         b_ptr,
+        d_ptr,
         out,
         float(s_global),
         m,
@@ -1914,6 +2495,7 @@ def _reduce_split_k(
         HAS_ROW_SCALE=has_rs,
         HAS_S_GLOBAL=has_s_global,
         HAS_BIAS=has_b,
+        HAS_DEST_IDX=has_d,
         num_warps=4,
     )
     return out
@@ -1961,6 +2543,8 @@ def fast_nvfp4_gemv(
     m = x2d.shape[0]
     if out is None:
         out = torch.empty((m, n), device=x2d.device, dtype=x2d.dtype)
+    if m == 0 or n == 0:
+        return out
     has_bias = bias is not None
     has_dest = dest_idx is not None
     b_ptr = bias if has_bias else _get_dummy_tensor(x2d.device, x2d.dtype)
@@ -2007,13 +2591,18 @@ def fast_nvfp4_gemm(
     k: int,
     bias: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
+    dest_idx: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Zero-sync, CUDA-graph-safe fused tiled NVFP4 Tensor-Core GEMM (Split-K, Law 6 exact M<=16)."""
     m = x2d.shape[0]
     if out is None:
         out = torch.empty((m, n), device=x2d.device, dtype=x2d.dtype)
+    if m == 0 or n == 0:
+        return out
     has_bias = bias is not None
+    has_dest = dest_idx is not None
     b_ptr = bias if has_bias else _get_dummy_tensor(x2d.device, x2d.dtype)
+    d_ptr = dest_idx if has_dest else _get_dummy_tensor(x2d.device, torch.int64)
     block_m = 16 if m <= 16 else (32 if m <= 32 else 64)
     block_n = 64 if (n >= 4096 or m > 16) else 32
     block_k = 128 if (n >= 4096 and k % 128 == 0) else (64 if (k % 64 == 0) else 32)
@@ -2021,22 +2610,24 @@ def fast_nvfp4_gemm(
     grid = ((m + block_m - 1) // block_m, (n + block_n - 1) // block_n, split_k)
     if split_k == 1:
         _nvfp4_gemm_kernel[grid](
-            x2d, w_packed, w_scales, b_ptr, out, float(s_global), m, n, k,
+            x2d, w_packed, w_scales, b_ptr, d_ptr, out, float(s_global), m, n, k,
             x2d.stride(0), x2d.stride(1), w_packed.stride(0), w_packed.stride(1),
             w_scales.stride(0), w_scales.stride(1), 0, out.stride(0), out.stride(1),
-            BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, SPLIT_K=1, HAS_BIAS=has_bias,
+            BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, SPLIT_K=1,
+            HAS_BIAS=has_bias, HAS_DEST_IDX=has_dest,
             num_warps=4, num_stages=3,
         )
         return out
     partials = torch.empty((split_k, m, n), device=x2d.device, dtype=torch.float32)
     _nvfp4_gemm_kernel[grid](
-        x2d, w_packed, w_scales, b_ptr, partials, float(s_global), m, n, k,
+        x2d, w_packed, w_scales, b_ptr, d_ptr, partials, float(s_global), m, n, k,
         x2d.stride(0), x2d.stride(1), w_packed.stride(0), w_packed.stride(1),
         w_scales.stride(0), w_scales.stride(1), partials.stride(0), partials.stride(1), partials.stride(2),
-        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, SPLIT_K=split_k, HAS_BIAS=False,
+        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, SPLIT_K=split_k,
+        HAS_BIAS=False, HAS_DEST_IDX=False,
         num_warps=4, num_stages=3,
     )
-    return _reduce_split_k(partials, out, split_k, s_global=s_global, has_s_global=True, bias=bias)
+    return _reduce_split_k(partials, out, split_k, s_global=s_global, has_s_global=True, bias=bias, dest_idx=dest_idx)
 
 
 def fast_int4_gemv(
@@ -2054,6 +2645,8 @@ def fast_int4_gemv(
     m = x2d.shape[0]
     if out is None:
         out = torch.empty((m, n), device=x2d.device, dtype=x2d.dtype)
+    if m == 0 or n == 0:
+        return out
     has_bias = bias is not None
     has_dest = dest_idx is not None
     b_ptr = bias if has_bias else _get_dummy_tensor(x2d.device, x2d.dtype)
@@ -2098,13 +2691,18 @@ def fast_int4_gemm(
     k: int,
     bias: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
+    dest_idx: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Zero-sync, CUDA-graph-safe fused tiled Mode-N-INT4 Tensor-Core GEMM (Split-K, Law 6 exact M<=16)."""
     m = x2d.shape[0]
     if out is None:
         out = torch.empty((m, n), device=x2d.device, dtype=x2d.dtype)
+    if m == 0 or n == 0:
+        return out
     has_bias = bias is not None
+    has_dest = dest_idx is not None
     b_ptr = bias if has_bias else _get_dummy_tensor(x2d.device, x2d.dtype)
+    d_ptr = dest_idx if has_dest else _get_dummy_tensor(x2d.device, torch.int64)
     block_m = 16 if m <= 16 else (32 if m <= 32 else 64)
     block_n = 64 if (n >= 4096 or m > 16) else 32
     gs = int(group_size)
@@ -2113,26 +2711,28 @@ def fast_int4_gemm(
     grid = ((m + block_m - 1) // block_m, (n + block_n - 1) // block_n, split_k)
     if split_k == 1:
         _int4_gemm_kernel[grid](
-            x2d, w_packed, w_scales, b_ptr, out, m, n, k, GROUP_SIZE=gs,
+            x2d, w_packed, w_scales, b_ptr, d_ptr, out, m, n, k, GROUP_SIZE=gs,
             stride_xm=x2d.stride(0), stride_xk=x2d.stride(1),
             stride_wn=w_packed.stride(0), stride_wk=w_packed.stride(1),
             stride_sn=w_scales.stride(0), stride_sk=w_scales.stride(1),
             stride_os=0, stride_om=out.stride(0), stride_on=out.stride(1),
-            BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, SPLIT_K=1, HAS_BIAS=has_bias,
+            BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, SPLIT_K=1,
+            HAS_BIAS=has_bias, HAS_DEST_IDX=has_dest,
             num_warps=4, num_stages=3,
         )
         return out
     partials = torch.empty((split_k, m, n), device=x2d.device, dtype=torch.float32)
     _int4_gemm_kernel[grid](
-        x2d, w_packed, w_scales, b_ptr, partials, m, n, k, GROUP_SIZE=gs,
+        x2d, w_packed, w_scales, b_ptr, d_ptr, partials, m, n, k, GROUP_SIZE=gs,
         stride_xm=x2d.stride(0), stride_xk=x2d.stride(1),
         stride_wn=w_packed.stride(0), stride_wk=w_packed.stride(1),
         stride_sn=w_scales.stride(0), stride_sk=w_scales.stride(1),
         stride_os=partials.stride(0), stride_om=partials.stride(1), stride_on=partials.stride(2),
-        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, SPLIT_K=split_k, HAS_BIAS=False,
+        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, SPLIT_K=split_k,
+        HAS_BIAS=False, HAS_DEST_IDX=False,
         num_warps=4, num_stages=3,
     )
-    return _reduce_split_k(partials, out, split_k, bias=bias)
+    return _reduce_split_k(partials, out, split_k, bias=bias, dest_idx=dest_idx)
 
 
 def fast_mxfp4_gemv(
@@ -2375,6 +2975,8 @@ def fast_fp8_row_gemv(
     m = x2d.shape[0]
     if out is None:
         out = torch.empty((m, n), device=x2d.device, dtype=x2d.dtype)
+    if m == 0 or n == 0:
+        return out
     has_bias = bias is not None
     has_dest = dest_idx is not None
     b_ptr = bias if has_bias else _get_dummy_tensor(x2d.device, x2d.dtype)
@@ -2418,13 +3020,18 @@ def fast_fp8_row_gemm(
     k: int,
     bias: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
+    dest_idx: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Zero-sync, CUDA-graph-safe fused tiled signed FP8 E4M3FN Tensor-Core GEMM (Split-K)."""
     m = x2d.shape[0]
     if out is None:
         out = torch.empty((m, n), device=x2d.device, dtype=x2d.dtype)
+    if m == 0 or n == 0:
+        return out
     has_bias = bias is not None
+    has_dest = dest_idx is not None
     b_ptr = bias if has_bias else _get_dummy_tensor(x2d.device, x2d.dtype)
+    d_ptr = dest_idx if has_dest else _get_dummy_tensor(x2d.device, torch.int64)
     w_u8 = w_fp8.view(torch.uint8) if w_fp8.dtype != torch.uint8 else w_fp8
     block_m = 16 if m <= 16 else (32 if m <= 32 else 64)
     block_n = 64 if (n >= 4096 or m > 16) else 32
@@ -2433,22 +3040,24 @@ def fast_fp8_row_gemm(
     grid = ((m + block_m - 1) // block_m, (n + block_n - 1) // block_n, split_k)
     if split_k == 1:
         _fp8_row_gemm_kernel[grid](
-            x2d, w_u8, w_scales, b_ptr, out, m, n, k,
+            x2d, w_u8, w_scales, b_ptr, d_ptr, out, m, n, k,
             x2d.stride(0), x2d.stride(1), w_u8.stride(0), w_u8.stride(1),
             0, out.stride(0), out.stride(1),
-            BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, SPLIT_K=1, HAS_BIAS=has_bias,
+            BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, SPLIT_K=1,
+            HAS_BIAS=has_bias, HAS_DEST_IDX=has_dest,
             num_warps=4, num_stages=3,
         )
         return out
     partials = torch.empty((split_k, m, n), device=x2d.device, dtype=torch.float32)
     _fp8_row_gemm_kernel[grid](
-        x2d, w_u8, w_scales, b_ptr, partials, m, n, k,
+        x2d, w_u8, w_scales, b_ptr, d_ptr, partials, m, n, k,
         x2d.stride(0), x2d.stride(1), w_u8.stride(0), w_u8.stride(1),
         partials.stride(0), partials.stride(1), partials.stride(2),
-        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, SPLIT_K=split_k, HAS_BIAS=False,
+        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, SPLIT_K=split_k,
+        HAS_BIAS=False, HAS_DEST_IDX=False,
         num_warps=4, num_stages=3,
     )
-    return _reduce_split_k(partials, out, split_k, row_scales=w_scales, bias=bias)
+    return _reduce_split_k(partials, out, split_k, row_scales=w_scales, bias=bias, dest_idx=dest_idx)
 
 
 def fast_fp8_block_gemv(
@@ -2521,6 +3130,8 @@ def fast_mode_c_gemv(
     m = x2d.shape[0]
     if out is None:
         out = torch.empty((m, n), device=x2d.device, dtype=x2d.dtype)
+    if m == 0 or n == 0:
+        return out
     has_bias = bias is not None
     has_dest = dest_idx is not None
     b_ptr = bias if has_bias else _get_dummy_tensor(x2d.device, x2d.dtype)
@@ -2578,6 +3189,177 @@ def fast_mode_c_gemv(
             HAS_BIAS=has_bias,
             HAS_DEST_IDX=has_dest,
             num_warps=num_warps,
+        )
+    return out
+
+
+def fast_mode_c_moe(
+    x2d: torch.Tensor,
+    w13_slab: torch.Tensor,
+    w13_scales: torch.Tensor,
+    w2_slab: torch.Tensor,
+    w2_scales: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    n16_13: int,
+    n16_2: int,
+    inter_size: int,
+    hidden_size: int,
+    apply_router_weight_on_input: bool = False,
+    expert_map: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Zero-sync, 100% CUDA-graph-safe fused 3D Mode-C 0x3600 MoE (W13 SwiGLU + W2 top-k reduce)."""
+    m = int(x2d.shape[0])
+    if m == 0:
+        return torch.empty_like(x2d)
+    if not x2d.is_contiguous():
+        x2d = x2d.contiguous()
+    if not topk_ids.is_contiguous():
+        topk_ids = topk_ids.contiguous()
+    if not topk_weights.is_contiguous():
+        topk_weights = topk_weights.contiguous()
+
+    top_k = int(topk_ids.shape[1])
+    num_experts = int(w13_slab.shape[0])
+    if top_k == 0 or num_experts == 0:
+        return torch.zeros_like(x2d)
+
+    has_emap = expert_map is not None
+    emap_len = int(expert_map.numel()) if has_emap else 0
+    emap_ptr = expert_map if (has_emap and emap_len > 0) else _get_dummy_tensor(x2d.device, torch.int32)
+    inter = torch.empty((m * top_k, inter_size), device=x2d.device, dtype=x2d.dtype)
+    out = torch.empty((m, hidden_size), device=x2d.device, dtype=x2d.dtype)
+
+    block_n1 = 16 if inter_size <= 4096 else 32
+    grid1 = (m * top_k, (inter_size + block_n1 - 1) // block_n1)
+    n8_13 = int(n16_13) // 2
+    if n8_13 == 24:
+        _mode_c_moe_w13_swiglu_n24_kernel[grid1](
+            x2d,
+            w13_slab,
+            w13_scales,
+            topk_ids,
+            topk_weights,
+            emap_ptr,
+            inter,
+            num_experts,
+            inter_size,
+            hidden_size,
+            int(w13_slab.stride(0)),
+            emap_len,
+            x2d.stride(0),
+            x2d.stride(1),
+            w13_scales.stride(0),
+            w13_scales.stride(1),
+            inter.stride(0),
+            inter.stride(1),
+            TOP_K=top_k,
+            BLOCK_N=block_n1,
+            APPLY_WEIGHT_ON_INPUT=bool(apply_router_weight_on_input),
+            HAS_EXPERT_MAP=has_emap,
+            num_warps=4,
+        )
+    else:
+        r0, r1, r2, r3, r4, r5, r6, r7 = _MIXED_RADIX_TABLE[n8_13]
+        _mode_c_moe_w13_swiglu_general_kernel[grid1](
+            x2d,
+            w13_slab,
+            w13_scales,
+            topk_ids,
+            topk_weights,
+            emap_ptr,
+            inter,
+            num_experts,
+            inter_size,
+            hidden_size,
+            int(w13_slab.stride(0)),
+            emap_len,
+            x2d.stride(0),
+            x2d.stride(1),
+            w13_scales.stride(0),
+            w13_scales.stride(1),
+            inter.stride(0),
+            inter.stride(1),
+            TOP_K=top_k,
+            N8=n8_13,
+            R0=r0,
+            R1=r1,
+            R2=r2,
+            R3=r3,
+            R4=r4,
+            R5=r5,
+            R6=r6,
+            R7=r7,
+            BLOCK_N=block_n1,
+            APPLY_WEIGHT_ON_INPUT=bool(apply_router_weight_on_input),
+            HAS_EXPERT_MAP=has_emap,
+            num_warps=4,
+        )
+
+    block_n2 = 16 if hidden_size <= 4096 else 32
+    grid2 = (m, (hidden_size + block_n2 - 1) // block_n2)
+    n8_2 = int(n16_2) // 2
+    if n8_2 == 24:
+        _mode_c_moe_w2_reduce_n24_kernel[grid2](
+            inter,
+            w2_slab,
+            w2_scales,
+            topk_ids,
+            topk_weights,
+            emap_ptr,
+            out,
+            num_experts,
+            hidden_size,
+            inter_size,
+            int(w2_slab.stride(0)),
+            emap_len,
+            inter.stride(0),
+            inter.stride(1),
+            w2_scales.stride(0),
+            w2_scales.stride(1),
+            out.stride(0),
+            out.stride(1),
+            TOP_K=top_k,
+            BLOCK_N=block_n2,
+            APPLY_WEIGHT_ON_INPUT=bool(apply_router_weight_on_input),
+            HAS_EXPERT_MAP=has_emap,
+            num_warps=4,
+        )
+    else:
+        r0, r1, r2, r3, r4, r5, r6, r7 = _MIXED_RADIX_TABLE[n8_2]
+        _mode_c_moe_w2_reduce_general_kernel[grid2](
+            inter,
+            w2_slab,
+            w2_scales,
+            topk_ids,
+            topk_weights,
+            emap_ptr,
+            out,
+            num_experts,
+            hidden_size,
+            inter_size,
+            int(w2_slab.stride(0)),
+            emap_len,
+            inter.stride(0),
+            inter.stride(1),
+            w2_scales.stride(0),
+            w2_scales.stride(1),
+            out.stride(0),
+            out.stride(1),
+            TOP_K=top_k,
+            N8=n8_2,
+            R0=r0,
+            R1=r1,
+            R2=r2,
+            R3=r3,
+            R4=r4,
+            R5=r5,
+            R6=r6,
+            R7=r7,
+            BLOCK_N=block_n2,
+            APPLY_WEIGHT_ON_INPUT=bool(apply_router_weight_on_input),
+            HAS_EXPERT_MAP=has_emap,
+            num_warps=4,
         )
     return out
 

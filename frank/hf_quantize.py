@@ -197,7 +197,7 @@ QUANTIZE_PRESETS: Dict[str, Dict[str, Any]] = {
         "allow_cold_mode_c": False,
     },
     "near-lossless": {
-        "description": "Quality-first (~4.9-5.2 bpw, ~3.1x vs BF16, 100% Marlin PTX): FP8 attn & edge MLP, NVFP4 interior MLP (asymmetric Qronos + X-weighted BF16 SVD compensators), MXFP4 cold MoE, no Mode-C lm_head tail",
+        "description": "Quality-first ceiling (~4.9-5.2 bpw, ~3.1x vs BF16, 100% Marlin PTX): FP8 attn & edge MLP, NVFP4 interior MLP (asymmetric Qronos + X-weighted BF16 SVD compensators), MXFP4 cold MoE, no Mode-C lm_head tail",
         "base_mode": FrankMode.MODE_N_NVFP4,
         "attn_precision": "fp8",
         "cold_moe_mode": "mxfp4",
@@ -207,6 +207,21 @@ QUANTIZE_PRESETS: Dict[str, Dict[str, Any]] = {
         "lm_head_policy": "no_mode_c_tail",  # Tier-0 FP8 + Tier-1 NVFP4, 0 Mode-C rows
         "default_calib_mode": "full",
         "allow_cold_mode_c": False,
+    },
+    "compact": {
+        "description": "Downward compact tier below near-lossless (Stage-2 KL-gated Mode-C 0x3600): preserves 100% of Law-5 spine (FP8 attn/GDN/shared/L0, BF16 SVD-64/32 on dense, no_mode_c_tail lm_head), keeps top-K sensitive 3D MoE layers in NVFP4, and packs remaining interior MoE (n16=44, 2.75 bpw) or dense interior MLP (n16=48, 3.00 bpw) in Mode-C",
+        "base_mode": FrankMode.MODE_N_NVFP4,
+        "attn_precision": "fp8",
+        "cold_moe_mode": "mode_c",
+        "cold_mode_c_n16": 44,
+        "dense_mode_c_n16": 48,
+        "compact_nvfp4_layers": 2,
+        "protect_edge_mlp_mxfp6": True,
+        "elevate_down_proj_fisher": False,
+        "default_compensator_rank": 64,
+        "lm_head_policy": "no_mode_c_tail",
+        "default_calib_mode": "online",
+        "allow_cold_mode_c": True,
     },
     "balanced": {
         "description": "Default balanced (~4.4-4.8 bpw): MXFP6 attn + Mode-N NVFP4 MLP + Mode-C cold MoE + FP8/NVFP4 Zipf-MCKP lm_head (no Mode-C tail)",
@@ -233,6 +248,129 @@ QUANTIZE_PRESETS: Dict[str, Dict[str, Any]] = {
         "allow_cold_mode_c": True,
     },
 }
+
+
+def _rank_2d_experts_by_importance(
+    exp_map: Mapping[int, Sequence[str]],
+    weight_lookup: Mapping[str, torch.Tensor] | Callable[[str], Optional[torch.Tensor]],
+    *,
+    x_ref_map: Optional[Mapping[str, torch.Tensor]] = None,
+    row_fisher_map: Optional[Mapping[str, torch.Tensor]] = None,
+) -> List[int]:
+    """Rank 2D MoE expert IDs from hottest (most important) to coldest (least important).
+
+    Priority:
+      1. Calibration Fisher importance (`row_fisher_map`) when available and positive.
+      2. Calibration activation RMS * weight RMS (`x_ref_map`) when available and positive.
+      3. Weight Frobenius/RMS norm fallback when uncalibrated (never arbitrary integer ID order!).
+    """
+    scored: List[Tuple[float, int]] = []
+    for eid in sorted(exp_map.keys()):
+        lin_names = exp_map[eid]
+        fisher_score = 0.0
+        act_rms_score = 0.0
+        weight_rms_score = 0.0
+        for lin_name in lin_names:
+            if row_fisher_map is not None and lin_name in row_fisher_map and row_fisher_map[lin_name] is not None:
+                rf = torch.nan_to_num(row_fisher_map[lin_name].detach().to(torch.float32), nan=0.0, posinf=0.0, neginf=0.0)
+                fisher_score += float(rf.abs().sum().item())
+            w_key = f"{lin_name}.weight"
+            w_t = weight_lookup(w_key) if callable(weight_lookup) else weight_lookup.get(w_key)
+            w_rms = 0.0
+            if w_t is not None and w_t.numel() > 0:
+                wf = torch.nan_to_num(w_t.detach().to(torch.float32), nan=0.0, posinf=0.0, neginf=0.0)
+                w_rms = float(wf.pow(2).mean().sqrt().item())
+                weight_rms_score += w_rms
+            if x_ref_map is not None and lin_name in x_ref_map and x_ref_map[lin_name] is not None:
+                xt = x_ref_map[lin_name]
+                if xt.numel() > 0:
+                    xf = torch.nan_to_num(xt.detach().to(torch.float32), nan=0.0, posinf=0.0, neginf=0.0)
+                    x_rms = float(xf.pow(2).mean().sqrt().item())
+                    act_rms_score += x_rms * (w_rms if w_rms > 0.0 else 1.0)
+        if fisher_score > 0.0:
+            imp = fisher_score
+        elif act_rms_score > 0.0:
+            imp = act_rms_score
+        else:
+            imp = weight_rms_score
+        scored.append((imp, int(eid)))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [eid for _, eid in scored]
+
+
+def _select_compact_nvfp4_moe_layers(
+    num_layers: int,
+    moe_3d_scores: Mapping[int, float],
+    promoted_moe_fp8_layers: Sequence[int] | set[int],
+    *,
+    k_nvfp4: int = 2,
+    qsa_layers: Optional[Sequence[int] | set[int]] = None,
+) -> set[int]:
+    """Select top-K sensitive non-FP8 3D MoE layers to keep in NVFP4 under `compact` hybrid MoE.
+
+    Preserves `promoted_moe_fp8_layers` (e.g. L0 Law-5 spine) untouched, prioritizes the last
+    decoder edge layer plus highest quantization-error (or QSA-adjacent) interior MoE layers.
+    """
+    k = max(0, int(k_nvfp4))
+    if k <= 0 or num_layers <= 1:
+        return set()
+    fp8_set = set(int(x) for x in promoted_moe_fp8_layers)
+    qsa_set = set(int(x) for x in (qsa_layers or ()))
+
+    available = [
+        li for li in (sorted(moe_3d_scores.keys()) if moe_3d_scores else list(range(num_layers)))
+        if li not in fp8_set
+    ]
+    if not available:
+        return set()
+    k = min(k, len(available))
+
+    chosen: set[int] = set()
+    # Always prioritize the final edge layer when present and not already FP8
+    last_li = num_layers - 1
+    if last_li in available and len(chosen) < k:
+        chosen.add(last_li)
+
+    rem = k - len(chosen)
+    if rem <= 0:
+        return chosen
+
+    if moe_3d_scores:
+        # Rank remaining layers by measured NVFP4 error (tie-break: QSA-adjacent, then edge proximity)
+        ranked = sorted(
+            (
+                (
+                    float(moe_3d_scores.get(li, 0.0)),
+                    1 if (li in qsa_set or (li - 1) in qsa_set or (li + 1) in qsa_set) else 0,
+                    -min(li, abs(last_li - li)),
+                    -li,
+                )
+                for li in available
+                if li not in chosen
+            ),
+            reverse=True,
+        )
+        for item in ranked[:rem]:
+            chosen.add(-int(item[3]))
+    else:
+        # Deterministic edge + QSA-adjacent priority order when no per-layer error scan ran
+        fallback_order: List[int] = []
+        if 1 in available and 1 not in chosen:
+            fallback_order.append(1)
+        for ql in sorted(qsa_set):
+            for cand in (ql, ql - 1, ql + 1):
+                if cand in available and cand not in chosen and cand not in fallback_order:
+                    fallback_order.append(cand)
+        lo, hi = 1, last_li - 1
+        while lo <= hi:
+            for cand in (hi, lo):
+                if cand in available and cand not in chosen and cand not in fallback_order:
+                    fallback_order.append(cand)
+            lo += 1
+            hi -= 1
+        for li in fallback_order[:rem]:
+            chosen.add(li)
+    return chosen
 
 
 def _is_engram_or_ple(name: str) -> bool:
@@ -1496,6 +1634,8 @@ def quantize_hf_model(
     protect_edge_mlp_mxfp6 = False
     elevate_down_proj_fisher = False
     lm_head_policy = "zipf_3tier"
+    compact_nvfp4_k = 0
+    eff_dense_mc_n16 = 48
 
     if preset is not None:
         preset_name = str(preset).strip().lower()
@@ -1511,14 +1651,17 @@ def quantize_hf_model(
         protect_edge_mlp_mxfp6 = bool(pspec["protect_edge_mlp_mxfp6"])
         elevate_down_proj_fisher = bool(pspec["elevate_down_proj_fisher"])
         lm_head_policy = str(pspec["lm_head_policy"])
+        compact_nvfp4_k = int(pspec.get("compact_nvfp4_layers", 0))
         eff_allow_cold_mc = bool(pspec["allow_cold_mode_c"]) if allow_cold_mode_c is None else bool(allow_cold_mode_c)
         eff_mc_n16 = int(pspec.get("cold_mode_c_n16", 48)) if cold_mode_c_n16 is None else int(cold_mode_c_n16)
+        eff_dense_mc_n16 = int(pspec.get("dense_mode_c_n16", 48)) if cold_mode_c_n16 is None else int(cold_mode_c_n16)
     else:
         eff_mode_arg = FrankMode.MODE_N_NVFP4 if mode is None else mode
         eff_calib_arg = "online" if calib_mode is None else calib_mode
         eff_attn_arg = "elevated" if attn_precision is None else attn_precision
         eff_allow_cold_mc = False if allow_cold_mode_c is None else bool(allow_cold_mode_c)
         eff_mc_n16 = 48 if cold_mode_c_n16 is None else int(cold_mode_c_n16)
+        eff_dense_mc_n16 = 48 if cold_mode_c_n16 is None else int(cold_mode_c_n16)
 
     q_mode = _resolve_mode_arg(eff_mode_arg)
     calib_mode_norm = str(eff_calib_arg).strip().lower()
@@ -1945,25 +2088,30 @@ def quantize_hf_model(
     # Step 4: Determine Cold vs Hot MoE Experts (Law 2) & Near-Lossless Edge/Fisher Elevations
     # -------------------------------------------------------------------------
     cold_expert_weights = set()
-    protect_spine = preset_name in ("lossless-max", "near-lossless")
+    protect_spine = preset_name in ("lossless-max", "near-lossless", "compact")
     if arch.moe_experts_by_block and (eff_allow_cold_mc or cold_moe_mode in ("nvfp4", "mxfp4")):
         # Mode-C cold slabs require max_batch_m < 32 (Law 2); NVFP4/MXFP4 cold experts are legal at any batch
         if cold_moe_mode != "mode_c" or (eff_allow_cold_mc and max_batch_m < 32):
             for block_prefix, exp_map in arch.moe_experts_by_block.items():
-                eids = sorted(exp_map.keys())
-                n_hot = max(1, int(math.ceil(len(eids) * float(hot_expert_fraction))))
-                for eid in eids[n_hot:]:
+                ranked_eids = _rank_2d_experts_by_importance(
+                    exp_map,
+                    work_params,
+                    x_ref_map=x_ref_map,
+                    row_fisher_map=row_fisher_map,
+                )
+                n_hot = max(1, int(math.ceil(len(ranked_eids) * float(hot_expert_fraction))))
+                for eid in ranked_eids[n_hot:]:
                     for lin_name in exp_map[eid]:
                         # ICE5 reasoning spine protection: never drop shared_expert or Layer-0 MoE
-                        # gate_proj/up_proj experts into cold 4b/Mode-C under lossless-max/near-lossless!
+                        # gate_proj/up_proj experts into cold 4b/Mode-C under lossless-max/near-lossless/compact!
                         if _is_shared_expert(lin_name):
                             continue
                         if protect_spine and _is_layer0_moe_gate_or_up(lin_name):
                             continue
                         cold_expert_weights.add(f"{lin_name}.weight")
 
-    # Near-lossless preset: identify edge MLP layers (L0 + last layer for >=3L, L0 for 2L)
-    # and Fisher-top down_proj layers to elevate to MXFP6!
+    # Near-lossless / compact preset: identify edge MLP layers (L0 + last layer for >=3L, L0 for 2L)
+    # and Fisher-top down_proj layers to elevate!
     edge_mlp_layer_indices = set()
     if protect_edge_mlp_mxfp6 and arch.num_layers >= 1:
         edge_mlp_layer_indices.add(0)
@@ -1972,14 +2120,12 @@ def quantize_hf_model(
 
     elevated_down_proj_weights = set()
     use_marlin_fp8_elevation = (fisher_fp8_frac is not None and float(fisher_fp8_frac) > 0.0)
-    # Measured per-layer 3D MoE NVFP4 quantization-error ranking for FP8 promotion!
-    # Always protects L0 (+ last layer if k>=2), then promotes the highest-error interior MoE layers
-    # (capturing attention-adjacent error spikes in hybrid GDN+attention MoEs like Qwen4!).
+    # Measured per-layer 3D MoE NVFP4 quantization-error ranking for FP8 spine / compact hybrid NVFP4!
     promoted_moe_fp8_layers: set[int] = set()
+    moe_3d_scores: Dict[int, float] = {}
     if q_mode == FrankMode.FP8_BLK128:
         promoted_moe_fp8_layers = set(range(arch.num_layers))
     else:
-        moe_3d_scores: Dict[int, float] = {}
         for pname_m, wm in work_params.items():
             if wm.ndim == 3 and ".experts." in pname_m and (wm.shape[2] % 32 == 0):
                 li_m = _extract_layer_index(pname_m)
@@ -2011,6 +2157,16 @@ def quantize_hf_model(
                     promoted_moe_fp8_layers.add(li)
         elif protect_spine:
             promoted_moe_fp8_layers.add(0)
+
+    # Layer-wise hybrid 3D MoE for `compact`: keep L0 FP8 + top-K sensitive layers NVFP4 + interior Mode-C!
+    compact_nvfp4_moe_layers: set[int] = set()
+    if eff_allow_cold_mc and cold_moe_mode == "mode_c" and compact_nvfp4_k > 0:
+        compact_nvfp4_moe_layers = _select_compact_nvfp4_moe_layers(
+            arch.num_layers,
+            moe_3d_scores,
+            promoted_moe_fp8_layers,
+            k_nvfp4=compact_nvfp4_k,
+        )
 
     if elevate_down_proj_fisher or use_marlin_fp8_elevation:
         mid_down_candidates: List[Tuple[float, str]] = []
@@ -2384,6 +2540,17 @@ def quantize_hf_model(
                 )
             ):
                 eff_mode = FrankMode.FP8_BLK128 if use_marlin_fp8_elevation else FrankMode.MODE_M_MXFP6_H32
+            elif (
+                (not arch.is_moe)
+                and (preset_name == "compact")
+                and eff_allow_cold_mc
+                and (not is_attn_proj)
+                and (lidx_cur not in edge_mlp_layer_indices)
+                and (_extract_expert_index(mod_name) is None)
+                and (not _is_shared_expert(mod_name))
+                and (int(max_batch_m) < 32)
+            ):
+                eff_mode = FrankMode.MODE_C_SLAB
 
             # Pass-through preservation of already-native Block128 FP8 attention weights
             # in `lossless-max` / `near-lossless` (or `attn_precision="fp8"`) so we NEVER double-quantize them!
@@ -2436,6 +2603,28 @@ def quantize_hf_model(
                         rotation_block_size=1,
                         rot_seed=0,
                         max_batch_m=int(max_batch_m),
+                    )
+                )
+                continue
+
+            if eff_mode == FrankMode.MODE_C_SLAB:
+                mc_dense = quantize_mode_c(w_f32, n16=eff_dense_mc_n16)
+                rec_mc = to_frk1_record(pname, mc_dense)
+                rec_mc.extra_meta["role"] = "dense_mlp_mode_c"
+                frk1_tensors[pname] = rec_mc
+                layer_specs.append(
+                    LayerQuantSpec(
+                        name=pname,
+                        mode=FrankMode.MODE_C_SLAB,
+                        fusion_group=0,
+                        s_global=1.0,
+                        rotation_kind="none",
+                        rotation_block_size=1,
+                        rot_seed=0,
+                        is_local_b1_tier=True,
+                        max_batch_m=min(int(max_batch_m), 16),
+                        codec_family="mode_c",
+                        target_mma="register_unpack",
                     )
                 )
                 continue
@@ -2591,8 +2780,8 @@ def quantize_hf_model(
                 )
                 frk1_tensors[pname] = rec_3d
                 continue
-            # GPU-resident 3D Mode-C (2.75-3.00 bpw) for ultra-tight 16GB/12GB VRAM tiers!
-            if eff_allow_cold_mc and cold_moe_mode == "mode_c":
+            # Layer-wise hybrid 3D MoE (`compact`): L0 FP8 + top-K sensitive layers NVFP4 + remaining interior Mode-C!
+            if eff_allow_cold_mc and cold_moe_mode == "mode_c" and (lidx_cur not in compact_nvfp4_moe_layers):
                 mc_3d = quantize_mode_c(w.to(device=dev, dtype=torch.float32), n16=eff_mc_n16)
                 rec_mc = to_frk1_record(pname, mc_3d)
                 rec_mc.extra_meta.update({"role": "moe_packed_3d_mode_c", "packed_3d_shape": [e_cnt, n_out, k_in]})
@@ -2857,6 +3046,8 @@ def quantize_hf_model(
         },
     }
 
+    if compact_nvfp4_moe_layers:
+        frk1_metadata["compact_nvfp4_moe_layers"] = sorted(compact_nvfp4_moe_layers)
     if vram_recipe_dict is not None:
         frk1_metadata["vram_recipe"] = vram_recipe_dict
     if offload_vision:
@@ -3691,6 +3882,8 @@ def quantize_hf_model_streaming(
     elevate_down_proj_fisher = False
     default_comp_rank = 0
     lm_head_policy = "zipf_3tier"
+    compact_nvfp4_k = 0
+    eff_dense_mc_n16 = 48
 
     if preset is not None:
         preset_name = str(preset).strip().lower()
@@ -3705,14 +3898,17 @@ def quantize_hf_model_streaming(
         elevate_down_proj_fisher = bool(pspec["elevate_down_proj_fisher"])
         default_comp_rank = int(pspec.get("default_compensator_rank", 0))
         lm_head_policy = str(pspec["lm_head_policy"])
+        compact_nvfp4_k = int(pspec.get("compact_nvfp4_layers", 0))
         eff_allow_cold_mc = bool(pspec["allow_cold_mode_c"]) if allow_cold_mode_c is None else bool(allow_cold_mode_c)
         eff_mc_n16 = int(pspec.get("cold_mode_c_n16", 48)) if cold_mode_c_n16 is None else int(cold_mode_c_n16)
+        eff_dense_mc_n16 = int(pspec.get("dense_mode_c_n16", 48)) if cold_mode_c_n16 is None else int(cold_mode_c_n16)
     else:
         eff_mode_arg = FrankMode.MODE_N_NVFP4 if mode is None else mode
         eff_calib_arg = "online" if calib_mode is None else calib_mode
         eff_attn_arg = "elevated" if attn_precision is None else attn_precision
         eff_allow_cold_mc = False if allow_cold_mode_c is None else bool(allow_cold_mode_c)
         eff_mc_n16 = 48 if cold_mode_c_n16 is None else int(cold_mode_c_n16)
+        eff_dense_mc_n16 = 48 if cold_mode_c_n16 is None else int(cold_mode_c_n16)
 
     eff_comp_rank_cfg = default_comp_rank if compensator_rank is None else max(0, int(compensator_rank))
     explicit_comp_rank = compensator_rank is not None
@@ -3846,29 +4042,9 @@ def quantize_hf_model_streaming(
         if len(tensors_dict) > peak_loaded_tensors:
             peak_loaded_tensors = len(tensors_dict)
 
-    # Pre-determine cold MoE experts & edge/Fisher-elevated down_proj weights (O(1 tensor) scan!)
-    cold_expert_weights = set()
-    protect_spine = preset_name in ("lossless-max", "near-lossless")
-    if arch.moe_experts_by_block and (eff_allow_cold_mc or cold_moe_mode in ("nvfp4", "mxfp4")):
-        if cold_moe_mode != "mode_c" or (eff_allow_cold_mc and max_batch_m < 32):
-            for _bp, exp_map in arch.moe_experts_by_block.items():
-                eids = sorted(exp_map.keys())
-                n_hot = max(1, int(math.ceil(len(eids) * float(hot_expert_fraction))))
-                for eid in eids[n_hot:]:
-                    for lin_name in exp_map[eid]:
-                        if _is_shared_expert(lin_name):
-                            continue
-                        if protect_spine and _is_layer0_moe_gate_or_up(lin_name):
-                            continue
-                        cold_expert_weights.add(f"{lin_name}.weight")
-
-    edge_mlp_layer_indices = set()
-    if protect_edge_mlp_mxfp6 and arch.num_layers >= 1:
-        edge_mlp_layer_indices.add(0)
-        if arch.num_layers >= 3:
-            edge_mlp_layer_indices.add(arch.num_layers - 1)
-
+    # Load reusable sensitivity + calibration caches FIRST so 2D cold-expert ranking sees Fisher / x_ref!
     use_marlin_fp8_elevation = (fisher_fp8_frac is not None and float(fisher_fp8_frac) > 0.0)
+    need_compact_hybrid_moe = (eff_allow_cold_mc and cold_moe_mode == "mode_c" and compact_nvfp4_k > 0)
     cache_dir: Optional[Path] = None
     cached_sens: Dict[str, Any] = {}
     cached_calib: Optional[Dict[str, Any]] = None
@@ -3894,14 +4070,66 @@ def quantize_hf_model_streaming(
             except Exception:
                 cached_calib = None
 
+    cached_x_ref_flat: Dict[str, torch.Tensor] = {}
+    cached_row_fisher_flat: Dict[str, torch.Tensor] = {}
+    if isinstance(cached_calib, dict):
+        for _li_c, _lmap in (cached_calib.get("x_ref_by_layer") or {}).items():
+            if isinstance(_lmap, Mapping):
+                for _k_c, _v_c in _lmap.items():
+                    if isinstance(_v_c, torch.Tensor):
+                        cached_x_ref_flat[str(_k_c)] = _v_c
+        for _li_c, _fmap in (cached_calib.get("row_fisher_by_layer") or {}).items():
+            if isinstance(_fmap, Mapping):
+                for _k_c, _v_c in _fmap.items():
+                    if isinstance(_v_c, torch.Tensor):
+                        cached_row_fisher_flat[str(_k_c)] = _v_c
+        if isinstance(cached_calib.get("row_fisher_map"), Mapping):
+            for _k_c, _v_c in cached_calib["row_fisher_map"].items():
+                if isinstance(_v_c, torch.Tensor):
+                    cached_row_fisher_flat[str(_k_c)] = _v_c
+
+    # Pre-determine cold MoE experts & edge/Fisher-elevated down_proj weights (O(1 tensor) scan!)
+    cold_expert_weights = set()
+    protect_spine = preset_name in ("lossless-max", "near-lossless", "compact")
+    if arch.moe_experts_by_block and (eff_allow_cold_mc or cold_moe_mode in ("nvfp4", "mxfp4")):
+        if cold_moe_mode != "mode_c" or (eff_allow_cold_mc and max_batch_m < 32):
+            def _stream_w_lookup(w_key: str) -> Optional[torch.Tensor]:
+                if not reader.has_key(w_key):
+                    return None
+                loaded_e = reader.load_tensors([w_key], target_dtype=dtype)
+                _record_loaded_batch(loaded_e)
+                return loaded_e.get(w_key)
+
+            for _bp, exp_map in arch.moe_experts_by_block.items():
+                ranked_eids = _rank_2d_experts_by_importance(
+                    exp_map,
+                    _stream_w_lookup,
+                    x_ref_map=(cached_x_ref_flat or None),
+                    row_fisher_map=(cached_row_fisher_flat or None),
+                )
+                n_hot = max(1, int(math.ceil(len(ranked_eids) * float(hot_expert_fraction))))
+                for eid in ranked_eids[n_hot:]:
+                    for lin_name in exp_map[eid]:
+                        if _is_shared_expert(lin_name):
+                            continue
+                        if protect_spine and _is_layer0_moe_gate_or_up(lin_name):
+                            continue
+                        cold_expert_weights.add(f"{lin_name}.weight")
+
+    edge_mlp_layer_indices = set()
+    if protect_edge_mlp_mxfp6 and arch.num_layers >= 1:
+        edge_mlp_layer_indices.add(0)
+        if arch.num_layers >= 3:
+            edge_mlp_layer_indices.add(arch.num_layers - 1)
+
     # Streaming O(1-layer) measured per-layer 3D MoE NVFP4 quantization-error ranking!
     promoted_moe_fp8_layers: set[int] = set()
+    moe_3d_scores: Dict[int, float] = {}
     sens_dirty = False
     if q_mode == FrankMode.FP8_BLK128:
         promoted_moe_fp8_layers = set(range(arch.num_layers))
-    elif use_marlin_fp8_elevation:
+    elif use_marlin_fp8_elevation or need_compact_hybrid_moe:
         moe_3d_keys = [k for k in all_param_keys if ".experts." in k and ("gate_up_proj" in k or "down_proj" in k)]
-        moe_3d_scores: Dict[int, float] = {}
         if "moe_3d_scores" in cached_sens and cached_sens["moe_3d_scores"]:
             moe_3d_scores = {int(k): float(v) for k, v in cached_sens["moe_3d_scores"].items()}
         elif moe_3d_keys:
@@ -3921,7 +4149,7 @@ def quantize_hf_model_streaming(
                 del loaded_m, wm
             cached_sens["moe_3d_scores"] = {str(k): float(v) for k, v in moe_3d_scores.items()}
             sens_dirty = True
-        if moe_3d_scores:
+        if use_marlin_fp8_elevation and moe_3d_scores:
             target_k = int(round(max(0.0, min(1.0, float(fisher_fp8_frac))) * len(moe_3d_scores)))
             if protect_spine and 0 in moe_3d_scores:
                 target_k = max(1, target_k)
@@ -3936,8 +4164,20 @@ def quantize_hf_model_streaming(
                 )
                 for _, li in ranked_moe[:rem_slots]:
                     promoted_moe_fp8_layers.add(li)
+        elif protect_spine:
+            promoted_moe_fp8_layers.add(0)
     elif protect_spine:
         promoted_moe_fp8_layers.add(0)
+
+    # Layer-wise hybrid 3D MoE for `compact`: keep L0 FP8 + top-K sensitive layers NVFP4 + interior Mode-C!
+    compact_nvfp4_moe_layers: set[int] = set()
+    if need_compact_hybrid_moe:
+        compact_nvfp4_moe_layers = _select_compact_nvfp4_moe_layers(
+            arch.num_layers,
+            moe_3d_scores,
+            promoted_moe_fp8_layers,
+            k_nvfp4=compact_nvfp4_k,
+        )
 
     elevated_down_proj_weights = set()
     if elevate_down_proj_fisher or use_marlin_fp8_elevation:
@@ -4428,6 +4668,14 @@ def quantize_hf_model_streaming(
                         eff_mode = FrankMode.FP8_BLK128
                     elif not (use_svd_comp_on_mlp and use_marlin_fp8_edge):
                         eff_mode = FrankMode.MODE_M_MXFP6_H32
+                elif (
+                    (not arch.is_moe)
+                    and (preset_name == "compact")
+                    and eff_allow_cold_mc
+                    and (_extract_expert_index(mod_name) is None)
+                    and (int(max_batch_m) < 32)
+                ):
+                    eff_mode = FrankMode.MODE_C_SLAB
 
             if (
                 is_attn_proj
@@ -4479,6 +4727,51 @@ def quantize_hf_model_streaming(
                     )
                 )
                 return rec_fp8
+
+            if eff_mode == FrankMode.MODE_C_SLAB:
+                mc_dense = quantize_mode_c(w_f32, n16=eff_dense_mc_n16)
+                if use_svd_comp_on_mlp and extra_comp_out is not None and _extract_expert_index(mod_name) is None:
+                    from .compensator import fit_linear_svd_compensator
+
+                    is_down = _is_down_projection(mod_name)
+                    target_r = eff_comp_rank_cfg if is_down else max(0, eff_comp_rank_cfg // 2)
+                    if not explicit_comp_rank:
+                        target_r = min(target_r, min(int(w_f32.shape[0]), int(w_f32.shape[1])) // 64)
+                    if target_r > 0:
+                        mc_deq = mc_dense.dequantize(dtype=torch.float32).to(dev)
+                        comp_obj, _ = fit_linear_svd_compensator(
+                            w_f32,
+                            mc_deq,
+                            x_cal=x_q_cal.to(dev),
+                            rank=target_r,
+                            dtype=dtype,
+                        )
+                        if comp_obj is not None:
+                            ba_cpu = torch.matmul(
+                                comp_obj.b_weight.to(torch.float32), comp_obj.a_weight.to(torch.float32)
+                            )
+                            extra_comp_out.append(
+                                (f"{mod_name}.frank_comp", comp_obj.to_frk1_record(f"{mod_name}.frank_comp"), ba_cpu)
+                            )
+                        del mc_deq
+                rec_mc = to_frk1_record(pname, mc_dense)
+                rec_mc.extra_meta["role"] = "dense_mlp_mode_c"
+                layer_specs.append(
+                    LayerQuantSpec(
+                        name=pname,
+                        mode=FrankMode.MODE_C_SLAB,
+                        fusion_group=0,
+                        s_global=1.0,
+                        rotation_kind="none",
+                        rotation_block_size=1,
+                        rot_seed=0,
+                        is_local_b1_tier=True,
+                        max_batch_m=min(int(max_batch_m), 16),
+                        codec_family="mode_c",
+                        target_mma="register_unpack",
+                    )
+                )
+                return rec_mc
 
             if eff_mode == FrankMode.MODE_N_NVFP4:
                 # Never run slow rank-deficient Schur/Qronos on large layers when T < K
@@ -4655,8 +4948,8 @@ def quantize_hf_model_streaming(
                     )
                 )
                 return rec_3d
-            # GPU-resident 3D Mode-C (2.75-3.00 bpw) for ultra-tight 16GB/12GB VRAM tiers!
-            if eff_allow_cold_mc and cold_moe_mode == "mode_c":
+            # Layer-wise hybrid 3D MoE (`compact`): L0 FP8 + top-K sensitive layers NVFP4 + remaining interior Mode-C!
+            if eff_allow_cold_mc and cold_moe_mode == "mode_c" and (lidx_cur not in compact_nvfp4_moe_layers):
                 mc_3d = quantize_mode_c(w.to(device=dev, dtype=torch.float32), n16=eff_mc_n16)
                 rec_mc = to_frk1_record(pname, mc_3d)
                 rec_mc.extra_meta.update({"role": "moe_packed_3d_mode_c", "packed_3d_shape": [e_cnt, n_out, k_in]})
@@ -4944,6 +5237,30 @@ def quantize_hf_model_streaming(
                     if x_q_layer is not x_ref_layer:
                         _calib_save_x_q[lidx] = {k: v.detach().to("cpu", dtype=torch.bfloat16) for k, v in x_q_layer.items()}
 
+            # Re-rank 2D MoE experts in this layer using live/cached calibration activations or Fisher!
+            if arch.moe_experts_by_block and (x_ref_layer or cached_row_fisher_flat) and (eff_allow_cold_mc or cold_moe_mode in ("nvfp4", "mxfp4")):
+                if cold_moe_mode != "mode_c" or (eff_allow_cold_mc and max_batch_m < 32):
+                    for _bp, exp_map in arch.moe_experts_by_block.items():
+                        if _extract_layer_index(f"{_bp}.w") != lidx:
+                            continue
+                        for _elin_list in exp_map.values():
+                            for _elin in _elin_list:
+                                cold_expert_weights.discard(f"{_elin}.weight")
+                        ranked_live = _rank_2d_experts_by_importance(
+                            exp_map,
+                            layer_params,
+                            x_ref_map=(x_ref_layer or cached_x_ref_flat or None),
+                            row_fisher_map=(cached_row_fisher_flat or None),
+                        )
+                        n_hot = max(1, int(math.ceil(len(ranked_live) * float(hot_expert_fraction))))
+                        for eid in ranked_live[n_hot:]:
+                            for lin_name in exp_map[eid]:
+                                if _is_shared_expert(lin_name):
+                                    continue
+                                if protect_spine and _is_layer0_moe_gate_or_up(lin_name):
+                                    continue
+                                cold_expert_weights.add(f"{lin_name}.weight")
+
             # Step 5 (layer-local): GPU-accelerated shared norm folding + shared s_global (Law 3 & Law 4)
             layer_folded_norms: Dict[str, bool] = {}
             layer_group_s_global: Dict[int, float] = {}
@@ -4956,6 +5273,8 @@ def quantize_hf_model_streaming(
                     ) or (
                         bool(edge_mlp_layer_indices)
                         and any(_extract_layer_index(m) in edge_mlp_layer_indices for m in members)
+                    ) or (
+                        (not arch.is_moe) and (preset_name == "compact") and eff_allow_cold_mc
                     )
                     pnorm_name = arch.group_preceding_norm.get(gid)
                     if not skip_fold and pnorm_name is not None and pnorm_name in layer_params:
@@ -5074,6 +5393,20 @@ def quantize_hf_model_streaming(
                                     block_size=(int(blk[0]), int(blk[1])),
                                     dtype=dtype,
                                 )
+                            elif qobj.mode == FrankMode.MODE_C_SLAB:
+                                bmap = {b.name: b.tensor for b in qobj.blobs}
+                                mc_tmp = ModeCSlabTensor(
+                                    slab_payload=bmap["slab_payload"],
+                                    row_scales=bmap["row_scales"],
+                                    shape=tuple(int(d) for d in qobj.logical_shape),
+                                    n16=int(qobj.extra_meta.get("n16", 48)),
+                                    magic=int(qobj.extra_meta.get("magic", 0x3600)),
+                                    unpadded_expert_bytes=int(qobj.extra_meta.get("unpadded_expert_bytes", 0)),
+                                )
+                                w_deq = mc_tmp.dequantize(dtype=torch.float32)
+                                if extra_comps:
+                                    w_deq = w_deq + extra_comps[0][2]
+                                layer_deq_params[pname] = w_deq.to(dtype)
                             else:
                                 layer_deq_params[pname] = qobj.blobs[0].tensor
                     del qobj, extra_comps
@@ -5395,6 +5728,8 @@ def quantize_hf_model_streaming(
                 "polish_final_kl": polish_result.final_kl if polish_result else None,
             },
         }
+        if compact_nvfp4_moe_layers:
+            frk1_metadata["compact_nvfp4_moe_layers"] = sorted(compact_nvfp4_moe_layers)
         byte_report = writer.finalize(metadata=frk1_metadata)
 
     # Save config.json annotated with Frank quantization_config
@@ -5639,7 +5974,11 @@ def quantize_hf_model_multi_tier(
     moe_3d_scores: Dict[int, float] = {}
     if "moe_3d_scores" in cached_sens and cached_sens["moe_3d_scores"]:
         moe_3d_scores = {int(k): float(v) for k, v in cached_sens["moe_3d_scores"].items()}
-    elif moe_3d_keys and any(getattr(ts["recipe"], "fisher_fp8_frac", 0.0) > 0.0 for ts in tier_specs):
+    elif moe_3d_keys and any(
+        getattr(ts["recipe"], "fisher_fp8_frac", 0.0) > 0.0
+        or str(getattr(ts["recipe"], "preset", "")).lower() == "compact"
+        for ts in tier_specs
+    ):
         for mk in moe_3d_keys:
             li_m = _extract_layer_index(mk)
             if li_m is None:
@@ -5682,6 +6021,40 @@ def quantize_hf_model_multi_tier(
             json.dumps(cached_sens, indent=2, sort_keys=True), encoding="utf-8"
         )
 
+    # Shared 2D MoE expert importance ranking (computed once across all tiers!)
+    mt_cached_x_ref: Dict[str, torch.Tensor] = {}
+    mt_cached_fisher: Dict[str, torch.Tensor] = {}
+    if isinstance(cached_calib, dict):
+        for _li_c, _lmap in (cached_calib.get("x_ref_by_layer") or {}).items():
+            if isinstance(_lmap, Mapping):
+                for _k_c, _v_c in _lmap.items():
+                    if isinstance(_v_c, torch.Tensor):
+                        mt_cached_x_ref[str(_k_c)] = _v_c
+        for _li_c, _fmap in (cached_calib.get("row_fisher_by_layer") or {}).items():
+            if isinstance(_fmap, Mapping):
+                for _k_c, _v_c in _fmap.items():
+                    if isinstance(_v_c, torch.Tensor):
+                        mt_cached_fisher[str(_k_c)] = _v_c
+        if isinstance(cached_calib.get("row_fisher_map"), Mapping):
+            for _k_c, _v_c in cached_calib["row_fisher_map"].items():
+                if isinstance(_v_c, torch.Tensor):
+                    mt_cached_fisher[str(_k_c)] = _v_c
+
+    mt_ranked_2d_experts: Dict[str, List[int]] = {}
+    if arch.moe_experts_by_block:
+        def _mt_w_lookup(w_key: str) -> Optional[torch.Tensor]:
+            if not reader.has_key(w_key):
+                return None
+            return reader.load_tensors([w_key], target_dtype=dtype).get(w_key)
+
+        for _bp, exp_map in arch.moe_experts_by_block.items():
+            mt_ranked_2d_experts[_bp] = _rank_2d_experts_by_importance(
+                exp_map,
+                _mt_w_lookup,
+                x_ref_map=(mt_cached_x_ref or None),
+                row_fisher_map=(mt_cached_fisher or None),
+            )
+
     # 2. Build per-tier resolved state & writers
     tier_states: List[Dict[str, Any]] = []
     _reserve_hdr = (4 * 1024 * 1024) if (reader.total_param_bytes >= 512 * 1024 * 1024) else 0
@@ -5693,17 +6066,33 @@ def quantize_hf_model_multi_tier(
         pspec = QUANTIZE_PRESETS.get(preset_name, QUANTIZE_PRESETS["near-lossless"])
         q_mode = _resolve_mode_arg(rec.base_mode)
         attn_prec = str(rec.attn_precision).strip().lower()
-        protect_spine = preset_name in ("lossless-max", "near-lossless")
+        protect_spine = preset_name in ("lossless-max", "near-lossless", "compact")
         protect_edge = bool(pspec["protect_edge_mlp_mxfp6"])
         elevate_down = bool(pspec["elevate_down_proj_fisher"])
         lm_head_policy = str(getattr(rec, "lm_head_policy", pspec["lm_head_policy"]))
         allow_cold_mc = bool(rec.allow_cold_mode_c)
         cold_mc_n16 = int(rec.cold_mode_c_n16)
+        dense_mc_n16 = int(pspec.get("dense_mode_c_n16", cold_mc_n16))
         cold_moe_mode = str(pspec["cold_moe_mode"])
+        compact_nvfp4_k = int(pspec.get("compact_nvfp4_layers", 0))
         comp_rank = int(getattr(rec, "compensator_rank", 0))
         offload_vis = bool(getattr(rec, "offload_vision", False))
         f_frac = float(getattr(rec, "fisher_fp8_frac", 0.0)) if getattr(rec, "marlin_pure", True) else 0.0
         use_marlin_fp8_elev = f_frac > 0.0
+
+        tier_cold_experts: set[str] = set()
+        if mt_ranked_2d_experts and (allow_cold_mc or cold_moe_mode in ("nvfp4", "mxfp4")):
+            if cold_moe_mode != "mode_c" or (allow_cold_mc and max_batch_m < 32):
+                for _bp, exp_map in arch.moe_experts_by_block.items():
+                    ranked_eids = mt_ranked_2d_experts[_bp]
+                    n_hot = max(1, int(math.ceil(len(ranked_eids) * 0.5)))
+                    for eid in ranked_eids[n_hot:]:
+                        for lin_name in exp_map[eid]:
+                            if _is_shared_expert(lin_name):
+                                continue
+                            if protect_spine and _is_layer0_moe_gate_or_up(lin_name):
+                                continue
+                            tier_cold_experts.add(f"{lin_name}.weight")
 
         edge_set = set()
         if protect_edge and arch.num_layers >= 1:
@@ -5743,6 +6132,15 @@ def quantize_hf_model_multi_tier(
                 for _, wn in cands[:k_top]:
                     elev_down.add(wn)
 
+        compact_nvfp4_moe: set[int] = set()
+        if allow_cold_mc and cold_moe_mode == "mode_c" and compact_nvfp4_k > 0:
+            compact_nvfp4_moe = _select_compact_nvfp4_moe_layers(
+                arch.num_layers,
+                moe_3d_scores,
+                prom_moe,
+                k_nvfp4=compact_nvfp4_k,
+            )
+
         tier_states.append(
             {
                 "tier_label": str(ts["tier_label"]),
@@ -5755,6 +6153,9 @@ def quantize_hf_model_multi_tier(
                 "protect_spine": protect_spine,
                 "edge_set": edge_set,
                 "prom_moe": prom_moe,
+                "compact_nvfp4_moe": compact_nvfp4_moe,
+                "cold_expert_weights": tier_cold_experts,
+                "dense_mc_n16": dense_mc_n16,
                 "elev_down": elev_down,
                 "use_marlin_fp8_elev": use_marlin_fp8_elev,
                 "lm_head_policy": lm_head_policy,
@@ -6120,7 +6521,7 @@ def quantize_hf_model_multi_tier(
                     LayerQuantSpec(name=pname, mode=FrankMode.FP8_BLK128, fusion_group=0, s_global=1.0, max_batch_m=int(max_batch_m))
                 )
                 return rec_3d, []
-            if st["allow_cold_mc"] and st["cold_moe_mode"] == "mode_c":
+            if st["allow_cold_mc"] and st["cold_moe_mode"] == "mode_c" and (lidx_cur not in st["compact_nvfp4_moe"]):
                 n16_v = st["cold_mc_n16"]
                 dkey = (pname, "moe3d_mode_c", n16_v)
                 if dkey in dedup_cache:
@@ -6216,6 +6617,96 @@ def quantize_hf_model_multi_tier(
             )
             return rec_nv, []
 
+        # 2D cold MoE experts ranked by Fisher / activation RMS / weight RMS importance
+        if pname in st["cold_expert_weights"] and w.ndim == 2 and (w.shape[1] % 32 == 0):
+            cmode = st["cold_moe_mode"]
+            if cmode == "nvfp4":
+                dkey = (pname, "cold2d_nvfp4")
+                if dkey in dedup_cache:
+                    st["dedup_hits"] += 1
+                    qc_n = dedup_cache[dkey]
+                else:
+                    st["dedup_misses"] += 1
+                    qc_d = quantize_nvfp4(w.to(device=dev, dtype=torch.float32))
+                    qc_n = NVFP4Tensor(
+                        w_packed=qc_d.w_packed.cpu(),
+                        w_scales=qc_d.w_scales.cpu(),
+                        s_global=qc_d.s_global,
+                        shape=qc_d.shape,
+                        fusion_group=0,
+                        group_size=qc_d.group_size,
+                        superblock_size=qc_d.superblock_size,
+                    )
+                    del qc_d
+                    dedup_cache[dkey] = qc_n
+                st["layer_specs"].append(
+                    LayerQuantSpec(
+                        name=pname,
+                        mode=FrankMode.MODE_N_NVFP4,
+                        fusion_group=0,
+                        s_global=float(qc_n.s_global),
+                        is_cold_moe_expert=True,
+                        max_batch_m=int(max_batch_m),
+                    )
+                )
+                return qc_n, []
+            if cmode == "mxfp4":
+                dkey = (pname, "cold2d_mxfp4", int(rot_seed))
+                if dkey in dedup_cache:
+                    st["dedup_hits"] += 1
+                    qc_m = dedup_cache[dkey]
+                else:
+                    st["dedup_misses"] += 1
+                    qc_d = quantize_mxfp4(w.to(device=dev, dtype=torch.float32), rot_seed=int(rot_seed))
+                    qc_m = MXTensor(
+                        w_packed=qc_d.w_packed.cpu(),
+                        w_scales=qc_d.w_scales.cpu(),
+                        shape=qc_d.shape,
+                        rot_seed=qc_d.rot_seed,
+                        bits=qc_d.bits,
+                        group_size=qc_d.group_size,
+                        fusion_group=0,
+                        mode=qc_d.mode,
+                    )
+                    del qc_d
+                    dedup_cache[dkey] = qc_m
+                st["layer_specs"].append(
+                    LayerQuantSpec(
+                        name=pname,
+                        mode=FrankMode.MODE_M_MXFP4_H32,
+                        fusion_group=0,
+                        s_global=1.0,
+                        rotation_kind="block_local_h32" if qc_m.rot_seed != 0 else "none",
+                        rotation_block_size=32 if qc_m.rot_seed != 0 else 1,
+                        rot_seed=int(qc_m.rot_seed),
+                        is_cold_moe_expert=True,
+                        max_batch_m=int(max_batch_m),
+                    )
+                )
+                return qc_m, []
+            n16_c = st["cold_mc_n16"]
+            dkey = (pname, "cold2d_mode_c", n16_c)
+            if dkey in dedup_cache:
+                st["dedup_hits"] += 1
+                qc_c = dedup_cache[dkey]
+            else:
+                st["dedup_misses"] += 1
+                qc_c = quantize_mode_c(w.to(torch.float32), n16=n16_c)
+                dedup_cache[dkey] = qc_c
+            st["layer_specs"].append(
+                LayerQuantSpec(
+                    name=pname,
+                    mode=FrankMode.MODE_C_SLAB,
+                    fusion_group=0,
+                    s_global=1.0,
+                    is_cold_moe_expert=True,
+                    max_batch_m=int(max_batch_m),
+                    codec_family="mode_c",
+                    target_mma="register_unpack",
+                )
+            )
+            return qc_c, []
+
         # Standard 2D quantizable linears
         if pname in quant_linear_weight_names and w.ndim == 2 and (w.shape[1] % 32 == 0):
             mod_name = pname[: -len(".weight")]
@@ -6258,6 +6749,14 @@ def quantize_hf_model_multi_tier(
                     eff_mode = FrankMode.FP8_BLK128 if use_marlin_fp8_edge else FrankMode.MODE_M_MXFP6_H32
                 elif pname in st["elev_down"]:
                     eff_mode = FrankMode.FP8_BLK128 if st["use_marlin_fp8_elev"] else FrankMode.MODE_M_MXFP6_H32
+                elif (
+                    (not arch.is_moe)
+                    and (st["preset_name"] == "compact")
+                    and st["allow_cold_mc"]
+                    and (_extract_expert_index(mod_name) is None)
+                    and (int(max_batch_m) < 32)
+                ):
+                    eff_mode = FrankMode.MODE_C_SLAB
 
             if eff_mode == FrankMode.FP8_BLK128:
                 dkey = (pname, "fp8_row", gid)
@@ -6280,6 +6779,58 @@ def quantize_hf_model_multi_tier(
             x_cal = x_ref_layer.get(mod_name)
             has_x = x_cal is not None and x_cal.ndim == 2 and x_cal.shape[1] == w.shape[1]
             comp_list: List[Tuple[str, FRK1TensorRecord]] = []
+
+            if eff_mode == FrankMode.MODE_C_SLAB:
+                n16_d = st["dense_mc_n16"]
+                dkey = (pname, "dense_mode_c", n16_d)
+                if dkey in dedup_cache:
+                    st["dedup_hits"] += 1
+                    rec_mc = dedup_cache[dkey]
+                else:
+                    st["dedup_misses"] += 1
+                    mc_dense = quantize_mode_c(w.to(device=dev, dtype=torch.float32), n16=n16_d)
+                    rec_mc = to_frk1_record(pname, mc_dense)
+                    rec_mc.extra_meta["role"] = "dense_mlp_mode_c"
+                    dedup_cache[dkey] = rec_mc
+                if st["comp_rank"] > 0 and calib_mode_norm == "full" and has_x and not is_attn_proj and _extract_expert_index(mod_name) is None:
+                    is_down = _is_down_projection(mod_name)
+                    target_r = st["comp_rank"] if is_down else max(0, st["comp_rank"] // 2)
+                    target_r = min(target_r, min(int(w.shape[0]), int(w.shape[1])) // 64)
+                    if target_r > 0:
+                        ckey = (pname, "svd_comp_mc", target_r, dkey)
+                        if ckey in dedup_cache:
+                            st["dedup_hits"] += 1
+                            c_rec = dedup_cache[ckey]
+                        else:
+                            st["dedup_misses"] += 1
+                            from .compensator import fit_linear_svd_compensator
+
+                            w_f32_d = w.to(device=dev, dtype=torch.float32)
+                            mc_deq_d = quantize_mode_c(w_f32_d, n16=n16_d).dequantize(dtype=torch.float32).to(dev)
+                            comp_obj, _ = fit_linear_svd_compensator(
+                                w_f32_d, mc_deq_d, x_cal=x_cal.to(dev), rank=target_r, dtype=dtype  # type: ignore[union-attr]
+                            )
+                            c_rec = comp_obj.to_frk1_record(f"{mod_name}.frank_comp") if comp_obj is not None else None
+                            dedup_cache[ckey] = c_rec
+                            del w_f32_d, mc_deq_d
+                        if c_rec is not None:
+                            comp_list.append((f"{mod_name}.frank_comp", c_rec))
+                st["layer_specs"].append(
+                    LayerQuantSpec(
+                        name=pname,
+                        mode=FrankMode.MODE_C_SLAB,
+                        fusion_group=0,
+                        s_global=1.0,
+                        rotation_kind="none",
+                        rotation_block_size=1,
+                        rot_seed=0,
+                        is_local_b1_tier=True,
+                        max_batch_m=min(int(max_batch_m), 16),
+                        codec_family="mode_c",
+                        target_mma="register_unpack",
+                    )
+                )
+                return rec_mc, comp_list
 
             if eff_mode == FrankMode.MODE_N_NVFP4:
                 dkey = (pname, "nvfp4", gid, sg, has_x)
@@ -6640,6 +7191,8 @@ def quantize_hf_model_multi_tier(
                     },
                 },
             }
+            if st["compact_nvfp4_moe"]:
+                frk1_metadata["compact_nvfp4_moe_layers"] = sorted(st["compact_nvfp4_moe"])
             byte_report = st["writer"].finalize(metadata=frk1_metadata)
             t_out = st["out_dir"]
             quant_config_dict = {
