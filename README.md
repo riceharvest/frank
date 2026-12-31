@@ -19,7 +19,35 @@ Hardware-native FP4 formats (`NVFP4`, `MXFP4`) keep falling off cliffs on real 3
 
 ---
 
-## Verified Quality & Live Stock `vLLM` FULL-CG Serving
+## Real 30B Model Receipts (`meta-models/Muse-Glimmer-1.5-30B`, Colab L4 `sm_89`)
+
+Receipt JSON: [`results/colab_l4_muse30b_prelim.json`](results/colab_l4_muse30b_prelim.json). Full 52-layer dense 30B (`H=6656, I=19968, Hq=32, Hkv=2, D=128, V=202,048`, `56.86 GB` BF16 `no_emb`) evaluated on NVIDIA L4 (`sm_89`, `23.66 GB` VRAM, stock `vLLM 0.36.0`).
+
+### Exact `O(1 layer)` BF16-Teacher Quality (`1,536` tok, `ppl_ref=2.5334`) & Live `vLLM` Serving
+
+| Method (`Muse-Glimmer-1.5-30B`) | Size (`no_emb`) | Mean KL (↓) | Mean TV (↓) | CVaR 1% (↓) | Top-1 (↑) | ΔPPL (↓) | Live `vLLM` L4 (`B=1 / 4 / 8 / 16` tok/s) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `BF16` noise floor | `56.86 GB` | `0.17 mnat` | `0.0034` | `0.0336` | `99.35%` | `-0.040%` | OOM on 24 GB |
+| `FP8-row` | `~28 GB` | `1.35 mnat` | `0.0100` | `0.0923` | `98.57%` | `-0.284%` | OOM on 24 GB |
+| `RTN NVFP4` | `~15 GB` | `15.56 mnat` | `0.0350` | `0.2799` | `96.35%` | `+0.516%` | — |
+| `AWQ-W4A16` (KIndex `84.4`, Marlin) | `15.77 GB` (`17.59 GiB` live) | `19.80 mnat` | `0.0393` | `0.3256` | — | `+1.374%` | `15.51 / 58.78 / 114.03 / 206.59` (`75 ms` TTFT) |
+| `Frank max-compress` (`online`, 0-calib) | `13.37 GB` (`4.25 bpw`) | `46.53 mnat` | — | — | — | — | *(0-calib floor; shows Path-B need on dense 30B)* |
+| **`Frank Path-B`** (Woodbury Schur) | `~15–17 GB` | *running on L4* *(single-layer `4.02×` lower MSE vs RTN NVFP4 in `2.82 s`)* | *running* | *running* | *running* | *running* | *running head-to-head vs Marlin* |
+
+### 30B MLP Triton Kernels on NVIDIA L4 (`sm_89`, `BLOCK_K=128, BLOCK_N=64`)
+
+| 30B Projection Shape | Batch `M` | `cuBLAS BF16` | **`Frank NVFP4`** | **`Frank INT4-G128`** |
+| :--- | :---: | :---: | :---: | :---: |
+| `mlp_up [19968×6656]` | `M=1` | `1,022.5 µs` | **`398.4 µs` (`2.57×`)** | **`365.6 µs` (`2.80×`)** |
+| `mlp_up [19968×6656]` | `M=4` | `1,065.2 µs` | **`402.3 µs` (`2.65×`)** | **`357.0 µs` (`2.98×`)** |
+| `mlp_up [19968×6656]` | `M=8` | `1,069.1 µs` | **`538.2 µs` (`1.99×`)** | **`371.9 µs` (`2.87×`)** |
+| `mlp_up [19968×6656]` | `M=16` | `1,081.9 µs` | **`407.7 µs` (`2.65×`)** | **`361.9 µs` (`2.99×`)** |
+| `mlp_down [6656×19968]` | `M=1` | `1,027.3 µs` | **`453.7 µs` (`2.26×`)** | **`376.9 µs` (`2.73×`)** |
+| `mlp_down [6656×19968]` | `M=16` | `1,091.4 µs` | **`519.1 µs` (`2.10×`)** | — |
+
+---
+
+## Verified Local Serving (`Qwen3-0.6B`, RTX 3060 `sm_86`, FULL CUDA Graphs)
 
 Receipt JSONs: [`results/rtx3060_post_fix_vllm_and_kernels.json`](results/rtx3060_post_fix_vllm_and_kernels.json) · [`results/colab_qwen3_4b_e2e.json`](results/colab_qwen3_4b_e2e.json). Verified on RTX 3060 (`sm_86`, PyTorch `2.14.0+cu130`, Triton `3.8.0`, stock `vllm 0.34.0rc1`, `11/11 FULL CUDA graphs`, 100% coherent, `79/79` CUDA pytest green).
 
@@ -62,10 +90,7 @@ Receipt JSONs: [`results/rtx3060_post_fix_vllm_and_kernels.json`](results/rtx306
 | **L5** | Floors: `FP32` routers/norms, strict `BF16` QSA/PLE/`ssm_beta_alpha`, `>=FP8` spine/drafters | 80K indexer saturation, router flips, GDN & HC collapse |
 | **L6** | Bit-exact `0.0` diff across `M=1` decode and `M=2..16` verify (unified FP32 acc) | Silent speculative-decoding rejection spikes |
 
-> **30B Colab L4 (`meta-models/Muse-Glimmer-1.5-30B`) Preliminary Receipts ([`results/colab_l4_muse30b_prelim.json`](results/colab_l4_muse30b_prelim.json)):**
-> - **30B Triton MLP kernels (`BLOCK_K=128, BLOCK_N=64`, L4 `sm_89`, `[19968×6656]`):** `Frank NVFP4` hits **`398–408 µs`** (`2.57–2.65×` faster than `1,023–1,082 µs` BF16 at `M=1, 4, 16`) and `Frank INT4` hits **`357–372 µs`** (**`2.80–2.99×`** BF16 across `M=1..16`).
-> - **Exact `O(1 layer)` BF16-teacher baselines (`1,536` tok, `ppl_ref=2.5334`, floor `0.17 mnat`):** `FP8-row` `1.35 mnat` (`98.57%` top-1) · `RTN NVFP4` `15.56 mnat` (`96.35%`) · live KIndex competitor **`AWQ-W4A16`** (`stelterlab/Muse-Glimmer-1.5-30B-W4A16-AWQ`, KIndex `84.4`) **`19.80 mnat`** (`dPPL +1.374%`; live `vLLM 0.36.0` Marlin speed `15.51 / 58.78 / 114.03 / 206.59 tok/s` at `B=1/4/8/16`, `75.0 ms` TTFT, `17.59 GiB`).
-> - **Frank 30B streaming status:** Zero-calibration `online` `max-compress` (`13.37 GB`, `4.25 bpw`) measured `46.53 mnat` (showing why Path-B calibration is required on dense 30B). Our newly landed `64×`-faster lazy-batch 128-col Woodbury Schur solver (`2.82 s` per `[19968×6656]` MLP projection, **`4.02×` lower output MSE than `RTN NVFP4`**) + GPU-chunked `mode_c` (`500×` faster on `V=202K`) is currently completing the full 52-layer Path-B checkpoint and live `vLLM` head-to-head speed run vs Marlin `AWQ-W4A16`.
+> See [Real 30B Model Receipts](#real-30b-model-receipts-meta-modelsmuse-glimmer-15-30b-colab-l4-sm_89) above for live Colab L4 `Muse-Glimmer-1.5-30B` baselines, 30B kernel speeds, and active Path-B + vLLM head-to-head status.
 
 ---
 
