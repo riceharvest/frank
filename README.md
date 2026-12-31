@@ -21,6 +21,10 @@ Hardware-native FP4 formats (`NVFP4`, `MXFP4`) keep falling off cliffs on real 3
 
 ## Real 30B Model Receipts (`meta-models/Muse-Glimmer-1.5-30B`, Colab L4 `sm_89`)
 
+<p align="center">
+  <img src="figs/fig4_muse30b_l4_prelim.png" alt="Muse-Glimmer-1.5-30B Colab L4 30B MLP Triton Kernels, BF16-Teacher KL Baselines, and Live vLLM AWQ-W4A16 Marlin Target" width="100%">
+</p>
+
 Receipt JSON: [`results/colab_l4_muse30b_prelim.json`](results/colab_l4_muse30b_prelim.json). Full 52-layer dense 30B (`H=6656, I=19968, Hq=32, Hkv=2, D=128, V=202,048`, `56.86 GB` BF16 `no_emb`) evaluated on NVIDIA L4 (`sm_89`, `23.66 GB` VRAM, stock `vLLM 0.36.0`).
 
 ### Exact `O(1 layer)` BF16-Teacher Quality (`1,536` tok, `ppl_ref=2.5334`) & Live `vLLM` Serving
@@ -156,9 +160,9 @@ python scripts/make_figures.py                           # regenerates figs/fig1
 frank/
 ├── frank/         # laws.py, container.py, mode_{n,m,c}.py, compensator.py, zipf_mckp.py,
 │                  # calibrate.py, codesign.py, kernels.py, hf_{quantize,loader}.py, vllm_quant.py, eval_agentic.py, cli.py
-├── scripts/       # make_figures.py (reproduces figs/fig1..3 from verified receipts)
-├── results/       # rtx3060_post_fix_vllm_and_kernels.json, colab_qwen3_4b_e2e.json
-├── figs/          # fig1_hero_overview.png, fig2_kernels_and_stack.png, fig3_non_composition_and_kindex.png
+├── scripts/       # make_figures.py (reproduces figs/fig1..4 from verified receipts)
+├── results/       # colab_l4_muse30b_prelim.json, rtx3060_post_fix_vllm_and_kernels.json, colab_qwen3_4b_e2e.json
+├── figs/          # fig1_hero_overview.png, fig2_kernels_and_stack.png, fig3_non_composition_and_kindex.png, fig4_muse30b_l4_prelim.png
 └── tests/         # test_frank.py, test_frank_prod.py (79 unit, adversarial, streaming & CG tests)
 ```
 

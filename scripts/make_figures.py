@@ -4,11 +4,13 @@
 Reads:
   - results/rtx3060_post_fix_vllm_and_kernels.json
   - results/colab_qwen3_4b_e2e.json
+  - results/colab_l4_muse30b_prelim.json
 
 Writes:
   - figs/fig1_hero_overview.png
   - figs/fig2_kernels_and_stack.png
   - figs/fig3_non_composition_and_kindex.png
+  - figs/fig4_muse30b_l4_prelim.png
 """
 from __future__ import annotations
 
@@ -711,16 +713,156 @@ def make_fig3(post: dict) -> Path:
     return out
 
 
+def make_fig4_muse30b_l4(muse: dict) -> Path:
+    """3-panel Colab L4 (sm_89) Muse-Glimmer-1.5-30B preliminary receipts figure."""
+    fig = plt.figure(figsize=(16.0, 4.65))
+    gs = GridSpec(1, 3, figure=fig, width_ratios=[1.08, 1.15, 0.98], wspace=0.48)
+
+    # ── Panel (a): 30B MLP Triton Kernels on L4 (mlp_up [19968x6656]) ─────────
+    ax = fig.add_subplot(gs[0, 0])
+    _clean_spines(ax)
+    up = muse["l4_30b_triton_mlp_kernels_us"]["mlp_up_19968x6656"]
+    ms = ["M1", "M4", "M8", "M16"]
+    x = np.arange(len(ms))
+    w = 0.27
+
+    bf16_us = [up[m]["bf16_us"] for m in ms]
+    nv_us = [up[m]["frank_nvfp4_us"] for m in ms]
+    i4_us = [up[m]["frank_int4_us"] for m in ms]
+
+    ax.bar(x - w, bf16_us, width=w, color=C_GRAY, alpha=0.82, label="cuBLAS BF16")
+    ax.bar(x, nv_us, width=w, color=C_NAVY, alpha=0.95, label="Frank NVFP4")
+    ax.bar(x + w, i4_us, width=w, color=C_TEAL, alpha=0.95, label="Frank INT4-G128")
+
+    for i, m in enumerate(ms):
+        ax.text(x[i] - w, bf16_us[i] + 18, f"{bf16_us[i]:.0f}", ha="center", va="bottom", fontsize=7.2, color=C_SLATE)
+        ax.text(x[i], nv_us[i] + 18, f"{up[m]['frank_nvfp4_vs_bf16']:.2f}×", ha="center", va="bottom", fontsize=7.3, fontweight="bold", color=C_NAVY)
+        ax.text(x[i], nv_us[i] * 0.50, f"{nv_us[i]:.0f}", ha="center", va="center", fontsize=6.9, fontweight="bold", color="white")
+        ax.text(x[i] + w, i4_us[i] + 18, f"{up[m]['frank_int4_vs_bf16']:.2f}×", ha="center", va="bottom", fontsize=7.3, fontweight="bold", color=C_TEAL)
+        ax.text(x[i] + w, i4_us[i] * 0.50, f"{i4_us[i]:.0f}", ha="center", va="center", fontsize=6.9, fontweight="bold", color="white")
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(["M=1", "M=4", "M=8", "M=16"])
+    ax.set_ylabel("Latency (µs, lower is better)")
+    ax.set_ylim(0, 1280)
+    ax.grid(axis="x", visible=False)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, 1.05), ncol=3, frameon=False, fontsize=7.7, handletextpad=0.35, columnspacing=0.8)
+    ax.set_title("(a) 30B MLP Kernels on L4 (19968×6656)", pad=20)
+
+    # ── Panel (b): Exact O(1 layer) BF16-Teacher KL (1,536 tok) ──────────────
+    ax = fig.add_subplot(gs[0, 1])
+    _clean_spines(ax)
+    arms = {a["id"]: a for a in muse["exact_o1_layer_bf16_teacher_eval_1536tok"]["arms"]}
+    order = [
+        ("bf16_noise_floor", "BF16 floor", C_GRAY),
+        ("fp8_row", "FP8-row\n(~28 GB)", C_SLATE),
+        ("rtn_nvfp4", "RTN NVFP4\n(~15 GB)", C_NAVY),
+        ("awq_w4a16", "AWQ-W4A16\n(KIndex 84.4)", C_AMBER),
+        ("frank_max_compress_online", "Frank max-comp\n(0-calib, 13.4 GB)", C_CRIMSON),
+    ]
+    y = np.arange(len(order))
+    vals = [arms[k]["mean_kl_mnat"] for k, _, _ in order]
+    cols = [c for _, _, c in order]
+    labels = [lbl for _, lbl, _ in order]
+
+    bars = ax.barh(y, vals, height=0.56, color=cols, alpha=0.90)
+    for bar, v, (k, _, _) in zip(bars, vals, order):
+        extra = ""
+        if k == "fp8_row":
+            extra = " (98.6% top-1)"
+        elif k == "rtn_nvfp4":
+            extra = " (96.4% top-1)"
+        elif k == "awq_w4a16":
+            extra = " (+1.37% PPL)"
+        elif k == "frank_max_compress_online":
+            extra = " (needs Path-B)"
+        ax.text(
+            v + 1.0,
+            bar.get_y() + bar.get_height() / 2,
+            f"{v:.2f} mnat{extra}",
+            va="center",
+            ha="left",
+            fontsize=7.6,
+            fontweight="bold" if k in ("awq_w4a16", "frank_max_compress_online") else "normal",
+            color=C_INK if k != "frank_max_compress_online" else C_CRIMSON,
+        )
+
+    ax.set_yticks(y)
+    ax.set_yticklabels(labels, fontsize=8.0)
+    ax.invert_yaxis()
+    ax.set_xlim(0, 76)
+    ax.set_xlabel("Mean Forward KL vs BF16 Teacher (mnat, ↓)")
+    ax.grid(axis="y", visible=False)
+    ax.set_title("(b) Muse-Glimmer-1.5-30B Teacher KL (1,536 tok)", pad=20)
+
+    # Callout box cleanly placed in open top-right whitespace above short bars
+    probe = muse["path_b_woodbury_schur_projection_probe"]
+    ax.text(
+        0.98,
+        0.96,
+        f"Path-B Woodbury Schur probe:\n{probe['output_mse_reduction_vs_rtn_nvfp4_x']:.2f}× lower MSE vs RTN NVFP4\n({probe['lazy_batch_128col_wall_s']:.2f}s / [19968×6656] proj)\nFull 52-layer Path-B running",
+        transform=ax.transAxes,
+        ha="right",
+        va="top",
+        fontsize=7.2,
+        color=C_TEAL,
+        fontweight="bold",
+        bbox=dict(boxstyle="round,pad=0.38", facecolor="#ECFDF8", edgecolor=C_TEAL, linewidth=0.95),
+    )
+
+    # ── Panel (c): Live vLLM 0.36.0 L4 Competitor Target (AWQ-W4A16 Marlin) ──
+    ax = fig.add_subplot(gs[0, 2])
+    _clean_spines(ax)
+    awq = muse["competitor_vllm_marlin_baseline"]
+    bs = [1, 4, 8, 16]
+    tok_s = [awq["decode_tok_s"][f"B{b}"] for b in bs]
+    bx = np.arange(len(bs))
+
+    ax.plot(bx, tok_s, color=C_AMBER, marker="o", linewidth=2.3, markersize=6.8, label="AWQ-W4A16 Marlin (17.59 GiB)")
+    ax.fill_between(bx, tok_s, color=C_AMBER, alpha=0.10)
+    for i, v in enumerate(tok_s):
+        ax.text(bx[i], v + 8.5, f"{v:.1f}", ha="center", va="bottom", fontsize=8.0, fontweight="bold", color=C_AMBER)
+
+    ax.set_xticks(bx)
+    ax.set_xticklabels([f"B={b}" for b in bs])
+    ax.set_ylabel("Live vLLM Decode Throughput (tok/s, ↑)")
+    ax.set_ylim(0, 260)
+    ax.grid(axis="x", visible=False)
+    ax.legend(loc="upper left", frameon=False, fontsize=7.8)
+    ax.set_title("(c) Live vLLM L4 Target (24 GB VRAM)", pad=20)
+
+    # Callout cleanly placed in upper-left whitespace below legend (zero curve overlap)
+    ax.text(
+        0.04,
+        0.84,
+        f"stelterlab/Muse-Glimmer-1.5-30B-AWQ\nTTFT {awq['ttft_ms']:.1f} ms · {awq['vram_gib']:.2f} GiB VRAM\nFrank Path-B vLLM H2H in progress",
+        transform=ax.transAxes,
+        ha="left",
+        va="top",
+        fontsize=7.1,
+        style="italic",
+        color=C_SLATE,
+        bbox=dict(boxstyle="round,pad=0.35", facecolor="#F8FAFC", edgecolor="#CBD5E1", linewidth=0.85),
+    )
+
+    out = FIGS_DIR / "fig4_muse30b_l4_prelim.png"
+    fig.savefig(out, dpi=300, bbox_inches="tight", pad_inches=0.16)
+    plt.close(fig)
+    return out
+
+
 def main() -> None:
     FIGS_DIR.mkdir(parents=True, exist_ok=True)
     _set_style()
     post = json.loads((RESULTS_DIR / "rtx3060_post_fix_vllm_and_kernels.json").read_text())
     colab = json.loads((RESULTS_DIR / "colab_qwen3_4b_e2e.json").read_text())
+    muse = json.loads((RESULTS_DIR / "colab_l4_muse30b_prelim.json").read_text())
 
     for fn, args in [
         (make_fig1, (post, colab)),
         (make_fig2, (post, colab)),
         (make_fig3, (post,)),
+        (make_fig4_muse30b_l4, (muse,)),
     ]:
         p = fn(*args)
         print(f"Wrote {p.relative_to(ROOT)} ({p.stat().st_size:,} bytes)")
