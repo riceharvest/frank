@@ -1,6 +1,7 @@
 # Frank (`FRK1`): Multi-Regime Weight Quantization with a Six-Law Non-Composition Firewall, Marlin PTX Serving, and X-Weighted BF16 SVD Compensators
 
-[![HF Checkpoint](https://img.shields.io/badge/HuggingFace-Muse--30B--Frank--NL-FFB000.svg)](https://huggingface.co/darioooooo0o/Muse-Glimmer-1.5-30B-Frank-NL)
+[![HF Muse-30B](https://img.shields.io/badge/HuggingFace-Muse--30B--Frank--NL-FFB000.svg)](https://huggingface.co/darioooooo0o/Muse-Glimmer-1.5-30B-Frank-NL)
+[![HF Qwen4-35B](https://img.shields.io/badge/HuggingFace-Qwen4--35B--Frank--NL-FFB000.svg)](https://huggingface.co/darioooooo0o/Qwen4-35B-A3B-Frank-NL)
 [![Container](https://img.shields.io/badge/Container-FRK1%20SHA--256-0E8A72.svg)](frank/container.py)
 [![Firewall](https://img.shields.io/badge/Firewall-6%20Non--Composition%20Laws-C53030.svg)](frank/laws.py)
 [![vLLM Plugin](https://img.shields.io/badge/vLLM-Stock%20V1%20Marlin%20PTX%20%2B%20FULL%20CG-5A4FCF.svg)](frank/vllm_quant.py)
@@ -186,7 +187,7 @@ Receipts: [`results/colab_l4_muse_glimmer_30b_v2_marlin_svd.json`](results/colab
 
 ### 2. Hybrid 35B MoE: `Qwen/Qwen4-35B-A3B` (30 GDN + 10 QSA + 256E/8A MoE + 4× HC + 41 GB PLE)
 
-Receipt: [`results/colab_l4_qwen4_35b_a3b_e2e.json`](results/colab_l4_qwen4_35b_a3b_e2e.json). Verified on a single Colab **NVIDIA L4** (`4.34 GB` peak streaming VRAM, `761s` end-to-end) against the exact `O(1 layer)` BF16 teacher (`68.03 GB no_emb`, `40.96 GB` PLE/Engram table, `ppl_ref = 2.7858`).
+Receipt: [`results/colab_l4_qwen4_35b_a3b_e2e.json`](results/colab_l4_qwen4_35b_a3b_e2e.json) · Checkpoint: [`darioooooo0o/Qwen4-35B-A3B-Frank-NL`](https://huggingface.co/darioooooo0o/Qwen4-35B-A3B-Frank-NL) (`33.79 GB` `model.frk1` vs `113.65 GB` BF16 = `3.36×` savings, SHA-256 verified `1,466` records). Verified on a single Colab **NVIDIA L4** (`4.34 GB` peak streaming VRAM, `761s` end-to-end) against the exact `O(1 layer)` BF16 teacher (`68.03 GB no_emb`, `40.96 GB` PLE/Engram table, `ppl_ref = 2.7858`).
 
 <p align="center">
   <img src="figs/fig2_tail_risk_and_svd.png" alt="KL Tail Quantile Curves (Median to P99), Tail Risk vs 100-Turn Agentic Survival, and Per-Layer Closed-Form BF16 SVD Compensator Gain" width="100%">
