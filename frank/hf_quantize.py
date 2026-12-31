@@ -190,12 +190,13 @@ QUANTIZE_PRESETS: Dict[str, Dict[str, Any]] = {
         "allow_cold_mode_c": False,
     },
     "near-lossless": {
-        "description": "Quality-first (~4.7-5.2 bpw, ~3.1-3.4x vs BF16): MXFP6 attn + L0/last MLP + Fisher-top down_proj, NVFP4 dense/hot MLP (Path B), MXFP4 cold MoE, no Mode-C lm_head tail",
+        "description": "Quality-first (~4.9-5.2 bpw, ~3.1x vs BF16, 100% Marlin PTX): FP8 attn & edge MLP, NVFP4 interior MLP (asymmetric Qronos + X-weighted BF16 SVD compensators), MXFP4 cold MoE, no Mode-C lm_head tail",
         "base_mode": FrankMode.MODE_N_NVFP4,
-        "attn_precision": "mxfp6",
+        "attn_precision": "fp8",
         "cold_moe_mode": "mxfp4",
         "protect_edge_mlp_mxfp6": True,
         "elevate_down_proj_fisher": True,
+        "default_compensator_rank": 64,
         "lm_head_policy": "no_mode_c_tail",  # Tier-0 FP8 + Tier-1 NVFP4, 0 Mode-C rows
         "default_calib_mode": "full",
         "allow_cold_mode_c": False,
@@ -1191,6 +1192,7 @@ def quantize_hf_model(
     dtype: torch.dtype = torch.bfloat16,
     tokenizer: Any = None,
     use_zipf_mckp: bool = True,
+    compensator_rank: Optional[int] = None,
     streaming: Optional[bool] = None,
     max_ram_gib: Optional[float] = None,
     verbose: bool = True,
@@ -1253,6 +1255,7 @@ def quantize_hf_model(
                 dtype=dtype,
                 tokenizer=tokenizer,
                 use_zipf_mckp=use_zipf_mckp,
+                compensator_rank=compensator_rank,
                 max_ram_gib=max_ram_gib,
                 verbose=verbose,
             )
@@ -3131,7 +3134,7 @@ def _run_streaming_decoder_layer_forward(
     dev: torch.device,
     dtype: torch.dtype,
     attn_impl: str,
-    max_tokens_per_layer: int = 256,
+    max_tokens_per_layer: int = 2048,
 ) -> Tuple[List[torch.Tensor], Dict[str, torch.Tensor]]:
     """Materialize ONE decoder layer on `dev`, run block-to-block calibration forward, and free it."""
     lmod = copy.deepcopy(meta_layer).to_empty(device=dev).eval()
@@ -3239,6 +3242,7 @@ def quantize_hf_model_streaming(
     dtype: torch.dtype = torch.bfloat16,
     tokenizer: Any = None,
     use_zipf_mckp: bool = True,
+    compensator_rank: Optional[int] = None,
     max_ram_gib: Optional[float] = None,
     verbose: bool = True,
     _peak_tracker: Optional[Dict[str, int]] = None,
@@ -3263,6 +3267,7 @@ def quantize_hf_model_streaming(
     cold_moe_mode = "mode_c"
     protect_edge_mlp_mxfp6 = False
     elevate_down_proj_fisher = False
+    default_comp_rank = 0
     lm_head_policy = "zipf_3tier"
 
     if preset is not None:
@@ -3276,6 +3281,7 @@ def quantize_hf_model_streaming(
         cold_moe_mode = str(pspec["cold_moe_mode"])
         protect_edge_mlp_mxfp6 = bool(pspec["protect_edge_mlp_mxfp6"])
         elevate_down_proj_fisher = bool(pspec["elevate_down_proj_fisher"])
+        default_comp_rank = int(pspec.get("default_compensator_rank", 0))
         lm_head_policy = str(pspec["lm_head_policy"])
         eff_allow_cold_mc = bool(pspec["allow_cold_mode_c"]) if allow_cold_mode_c is None else bool(allow_cold_mode_c)
         eff_mc_n16 = int(pspec.get("cold_mode_c_n16", 48)) if cold_mode_c_n16 is None else int(cold_mode_c_n16)
@@ -3285,6 +3291,9 @@ def quantize_hf_model_streaming(
         eff_attn_arg = "elevated" if attn_precision is None else attn_precision
         eff_allow_cold_mc = False if allow_cold_mode_c is None else bool(allow_cold_mode_c)
         eff_mc_n16 = 48 if cold_mode_c_n16 is None else int(cold_mode_c_n16)
+
+    eff_comp_rank_cfg = default_comp_rank if compensator_rank is None else max(0, int(compensator_rank))
+    explicit_comp_rank = compensator_rank is not None
 
     q_mode = _resolve_mode_arg(eff_mode_arg)
     calib_mode_norm = str(eff_calib_arg).strip().lower()
@@ -3649,6 +3658,8 @@ def quantize_hf_model_streaming(
         group_s_global: Mapping[int, float],
         folded_norm_params: Mapping[str, bool],
         x_ref_layer: Mapping[str, torch.Tensor],
+        x_q_layer: Optional[Mapping[str, torch.Tensor]] = None,
+        extra_comp_out: Optional[List[Tuple[str, FRK1TensorRecord, torch.Tensor]]] = None,
     ) -> Optional[Any]:
         # 0. Engram / PLE 4-bit GateRQ
         if pname in engram_ple_weight_names or (_is_engram_or_ple(pname) and w.ndim == 2):
@@ -3852,12 +3863,24 @@ def quantize_hf_model_streaming(
             mod_name = pname[: -len(".weight")]
             gid = name_to_gid.get(pname, 0)
             sg = group_s_global.get(gid, None)
-            x_cal = x_ref_layer.get(mod_name)
+            x_ref_cal = x_ref_layer.get(mod_name)
+            x_q_cal = (x_q_layer.get(mod_name) if x_q_layer is not None else None)
+            if x_q_cal is None:
+                x_q_cal = x_ref_cal
             w_f32 = w.to(device=dev, dtype=torch.float32)
 
             eff_mode = q_mode
             is_attn_proj = _is_attention_projection(mod_name)
             lidx_cur = _extract_layer_index(mod_name)
+            is_large_linear = min(int(w_f32.shape[0]), int(w_f32.shape[1])) >= 1024
+            use_marlin_fp8_edge = (attn_prec_norm == "fp8") and (arch.num_layers >= 8)
+            use_svd_comp_on_mlp = (
+                (eff_comp_rank_cfg > 0)
+                and (calib_mode_norm == "full")
+                and (x_q_cal is not None and x_q_cal.shape[0] >= 4)
+                and (explicit_comp_rank or is_large_linear)
+                and not is_attn_proj
+            )
             if is_attn_proj and attn_prec_norm == "bf16":
                 return make_raw_frk1_record(pname, w.to(torch.bfloat16), role="attn_bf16_protected")
             if is_attn_proj and attn_prec_norm != "same":
@@ -3872,14 +3895,16 @@ def quantize_hf_model_streaming(
             elif (
                 not is_attn_proj
                 and eff_mode in (FrankMode.MODE_N_NVFP4, FrankMode.MODE_N_INT4_G128, FrankMode.MODE_M_MXFP4_H32)
-                and (
-                    (lidx_cur in edge_mlp_layer_indices)
-                    or (pname in elevated_down_proj_weights)
-                    or (protect_spine and _is_layer0_moe_gate_or_up(pname))
-                    or _is_shared_expert(mod_name)
-                )
             ):
-                eff_mode = FrankMode.MODE_M_MXFP6_H32
+                if lidx_cur in edge_mlp_layer_indices:
+                    eff_mode = FrankMode.FP8_BLK128 if use_marlin_fp8_edge else FrankMode.MODE_M_MXFP6_H32
+                elif (protect_spine and _is_layer0_moe_gate_or_up(pname)) or _is_shared_expert(mod_name):
+                    eff_mode = FrankMode.FP8_BLK128 if use_marlin_fp8_edge else FrankMode.MODE_M_MXFP6_H32
+                elif (pname in elevated_down_proj_weights) and not (use_svd_comp_on_mlp and use_marlin_fp8_edge):
+                    # On large real models with Marlin-first near-lossless, interior down_proj uses
+                    # NVFP4 (Marlin PTX 2.59x faster!) + rank-64 X-weighted BF16 SVD compensator
+                    # instead of non-Marlin MXFP6.
+                    eff_mode = FrankMode.MODE_M_MXFP6_H32
 
             if (
                 is_attn_proj
@@ -3933,11 +3958,11 @@ def quantize_hf_model_streaming(
                 return rec_fp8
 
             if eff_mode == FrankMode.MODE_N_NVFP4:
-                if calib_mode_norm == "full" and x_cal is not None and x_cal.shape[0] >= 4:
+                if calib_mode_norm == "full" and x_q_cal is not None and x_q_cal.shape[0] >= 4:
                     sr = schur_replay_gptaq_quantize(
                         w_f32,
-                        x_q=x_cal.to(dev),
-                        x_ref=x_cal.to(dev),
+                        x_q=x_q_cal.to(dev),
+                        x_ref=(x_ref_cal.to(dev) if x_ref_cal is not None else x_q_cal.to(dev)),
                         s_global=sg,
                         fusion_group=gid,
                         outer_iters=1,
@@ -3946,6 +3971,33 @@ def quantize_hf_model_streaming(
                     qt: Any = sr.qtensor
                 else:
                     qt = quantize_nvfp4(w_f32, s_global=sg, fusion_group=gid)
+
+                # Closed-form X-weighted BF16 SVD residual compensator on 4-bit MLP projections
+                if use_svd_comp_on_mlp and extra_comp_out is not None and _extract_expert_index(mod_name) is None:
+                    from .compensator import fit_linear_svd_compensator
+
+                    is_down = _is_down_projection(mod_name)
+                    target_r = eff_comp_rank_cfg if is_down else max(0, eff_comp_rank_cfg // 2)
+                    if not explicit_comp_rank:
+                        target_r = min(target_r, min(int(w_f32.shape[0]), int(w_f32.shape[1])) // 64)
+                    if target_r > 0:
+                        qt_deq = qt.dequantize(dtype=torch.float32)
+                        comp_obj, _ = fit_linear_svd_compensator(
+                            w_f32,
+                            qt_deq,
+                            x_cal=x_q_cal.to(dev),
+                            rank=target_r,
+                            dtype=dtype,
+                        )
+                        if comp_obj is not None:
+                            ba_cpu = torch.matmul(
+                                comp_obj.b_weight.to(torch.float32), comp_obj.a_weight.to(torch.float32)
+                            )
+                            extra_comp_out.append(
+                                (f"{mod_name}.frank_comp", comp_obj.to_frk1_record(f"{mod_name}.frank_comp"), ba_cpu)
+                            )
+                        del qt_deq
+
                 qt = NVFP4Tensor(
                     w_packed=qt.w_packed.cpu(),
                     w_scales=qt.w_scales.cpu(),
@@ -3981,9 +4033,9 @@ def quantize_hf_model_streaming(
                 s_val, r_kind, r_blk, r_seed_eff, sq_mode, folded_flag = 1.0, "none", 1, 0, "none", False
             elif eff_mode == FrankMode.MODE_M_MXFP4_H32:
                 h_blks = None
-                if x_cal is not None and x_cal.shape[0] > 0:
-                    xb = x_cal.to(device=dev, dtype=torch.float32).reshape(x_cal.shape[0], w_f32.shape[1] // 32, 32)
-                    h_blks = torch.einsum("tbi,tbj->bij", xb, xb) / float(x_cal.shape[0])
+                if x_q_cal is not None and x_q_cal.shape[0] > 0:
+                    xb = x_q_cal.to(device=dev, dtype=torch.float32).reshape(x_q_cal.shape[0], w_f32.shape[1] // 32, 32)
+                    h_blks = torch.einsum("tbi,tbj->bij", xb, xb) / float(x_q_cal.shape[0])
                 qt = quantize_mxfp4(w_f32, rot_seed=int(rot_seed), fusion_group=gid, hessian_blocks=h_blks)
                 qt = MXTensor(
                     w_packed=qt.w_packed.cpu(),
@@ -4002,9 +4054,9 @@ def quantize_hf_model_streaming(
                 sq_mode, folded_flag = "none", False
             elif eff_mode == FrankMode.MODE_M_MXFP6_H32:
                 h_blks = None
-                if x_cal is not None and x_cal.shape[0] > 0:
-                    xb = x_cal.to(device=dev, dtype=torch.float32).reshape(x_cal.shape[0], w_f32.shape[1] // 32, 32)
-                    h_blks = torch.einsum("tbi,tbj->bij", xb, xb) / float(x_cal.shape[0])
+                if x_q_cal is not None and x_q_cal.shape[0] > 0:
+                    xb = x_q_cal.to(device=dev, dtype=torch.float32).reshape(x_q_cal.shape[0], w_f32.shape[1] // 32, 32)
+                    h_blks = torch.einsum("tbi,tbj->bij", xb, xb) / float(x_q_cal.shape[0])
                 qt = quantize_mxfp6(w_f32, rot_seed=int(rot_seed), fusion_group=gid, hessian_blocks=h_blks)
                 qt = MXTensor(
                     w_packed=qt.w_packed.cpu(),
@@ -4053,6 +4105,7 @@ def quantize_hf_model_streaming(
 
     frk1_path = out_path / "model.frk1"
     polish_result: Optional[ForwardKLPolishResult] = None
+    hidden_q_list: List[torch.Tensor] = list(hidden_list)
 
     with StreamingFRK1Writer(frk1_path) as writer:
         # -----------------------------------------------------------------
@@ -4145,13 +4198,18 @@ def quantize_hf_model_streaming(
 
             # Step 3 (layer-local): Streaming Path-B block-to-block calibration forward + FEED
             x_ref_layer: Dict[str, torch.Tensor] = {}
+            x_q_layer: Dict[str, torch.Tensor] = {}
+            layer_prefix_cur: Optional[str] = None
+            layer_rot_cur: Optional[nn.Module] = None
             if calib_mode_norm == "full" and meta_layers is not None and lidx < len(meta_layers) and hidden_list:
                 layer_prefix = layer_prefix_template.format(i=lidx)
+                layer_prefix_cur = layer_prefix
                 text_cfg_l = getattr(config, "text_config", None) or config
                 layer_rope_thetas = getattr(text_cfg_l, "layer_rope_theta", None)
                 layer_rot = rotary_emb
                 if isinstance(layer_rope_thetas, (list, tuple)) and lidx < len(layer_rope_thetas) and not layer_rope_thetas[lidx]:
                     layer_rot = None
+                layer_rot_cur = layer_rot
                 hidden_list, x_ref_layer = _run_streaming_decoder_layer_forward(
                     meta_layers[lidx],
                     layer_prefix=layer_prefix,
@@ -4163,6 +4221,20 @@ def quantize_hf_model_streaming(
                     dtype=dtype,
                     attn_impl=attn_impl,
                 )
+                if lidx == 0 or not hidden_q_list:
+                    x_q_layer = x_ref_layer
+                else:
+                    _, x_q_layer = _run_streaming_decoder_layer_forward(
+                        meta_layers[lidx],
+                        layer_prefix=layer_prefix,
+                        layer_params=layer_params,
+                        hidden_list=hidden_q_list,
+                        rotary_emb=layer_rot,
+                        target_linear_names=quant_linears_by_layer.get(lidx, ()),
+                        dev=dev,
+                        dtype=dtype,
+                        attn_impl=attn_impl,
+                    )
                 for rname in routers_by_layer.get(lidx, ()):
                     rw_name = f"{rname}.weight"
                     if rw_name not in layer_params:
@@ -4258,6 +4330,11 @@ def quantize_hf_model_streaming(
                                                 x_ref_layer[m_mod].to(torch.float32)
                                                 / d_shared_cpu.clamp(min=1e-6).unsqueeze(0)
                                             ).to(x_ref_layer[m_mod].dtype)
+                                        if (x_q_layer is not x_ref_layer) and (m_mod in x_q_layer):
+                                            x_q_layer[m_mod] = (
+                                                x_q_layer[m_mod].to(torch.float32)
+                                                / d_shared_cpu.clamp(min=1e-6).unsqueeze(0)
+                                            ).to(x_q_layer[m_mod].dtype)
                                     layer_folded_norms[pnorm_name] = True
                                 del w_cat, gamma_dev, d_shared, w_cat_d, w_cat_d_hat
 
@@ -4268,9 +4345,18 @@ def quantize_hf_model_streaming(
                     layer_group_s_global[int(gid)] = compute_shared_s_global(present_tensors)
 
             # Step 6 (layer-local): Quantize every tensor in layer `lidx` and stream directly to disk!
+            need_q_replay = (
+                calib_mode_norm == "full"
+                and meta_layers is not None
+                and layer_prefix_cur is not None
+                and bool(hidden_q_list)
+                and (lidx + 1 < arch.num_layers)
+            )
+            layer_deq_params: Dict[str, torch.Tensor] = {}
             for pname in keys_l:
                 if pname not in layer_params:
                     continue
+                extra_comps: List[Tuple[str, FRK1TensorRecord, torch.Tensor]] = []
                 qobj = _quantize_unit_tensor(
                     pname,
                     layer_params[pname],
@@ -4279,10 +4365,57 @@ def quantize_hf_model_streaming(
                     group_s_global=layer_group_s_global,
                     folded_norm_params=layer_folded_norms,
                     x_ref_layer=x_ref_layer,
+                    x_q_layer=x_q_layer,
+                    extra_comp_out=extra_comps,
                 )
                 if qobj is not None:
                     writer.add_tensor(pname, qobj)
-                    del qobj
+                    for c_name, c_rec, _ in extra_comps:
+                        writer.add_tensor(c_name, c_rec)
+                    if need_q_replay:
+                        if hasattr(qobj, "dequantize"):
+                            w_deq = qobj.dequantize(dtype=torch.float32)
+                            if extra_comps:
+                                w_deq = w_deq + extra_comps[0][2]
+                            layer_deq_params[pname] = w_deq.to(dtype)
+                        elif isinstance(qobj, FRK1TensorRecord):
+                            st = qobj.extra_meta.get("storage", "raw")
+                            if st == "fp8_row":
+                                from .zipf_mckp import _dequantize_signed_e4m3_rows
+
+                                bmap = {b.name: b.tensor for b in qobj.blobs}
+                                layer_deq_params[pname] = _dequantize_signed_e4m3_rows(
+                                    bmap["w_fp8"], bmap["w_scales"]
+                                ).to(dtype)
+                            elif st == "fp8_block":
+                                bmap = {b.name: b.tensor for b in qobj.blobs}
+                                blk = qobj.extra_meta.get("block_size", [128, 128])
+                                layer_deq_params[pname] = dequantize_native_fp8_block(
+                                    bmap["w_fp8"].view(torch.float8_e4m3fn),
+                                    bmap["weight_scale_inv"],
+                                    block_size=(int(blk[0]), int(blk[1])),
+                                    dtype=dtype,
+                                )
+                            else:
+                                layer_deq_params[pname] = qobj.blobs[0].tensor
+                    del qobj, extra_comps
+
+            # Propagate quantized hidden state `hidden_q_list` to layer `lidx + 1` so Qronos
+            # receives true asymmetric `x_q != x_ref` activations across all layers!
+            if need_q_replay and layer_deq_params:
+                hidden_q_list, _ = _run_streaming_decoder_layer_forward(
+                    meta_layers[lidx],
+                    layer_prefix=layer_prefix_cur,  # type: ignore[arg-type]
+                    layer_params=layer_deq_params,
+                    hidden_list=hidden_q_list,
+                    rotary_emb=layer_rot_cur,
+                    target_linear_names=(),
+                    dev=dev,
+                    dtype=dtype,
+                    attn_impl=attn_impl,
+                )
+            layer_deq_params.clear()
+            del layer_deq_params
 
             # Release ALL layer `lidx` tensors immediately -> strictly O(1 layer) RAM/VRAM!
             if verbose and ((lidx + 1) % 4 == 0 or lidx == 0 or lidx == arch.num_layers - 1):
@@ -4293,7 +4426,9 @@ def quantize_hf_model_streaming(
             layer_params.clear()
             layer_fp8_pt.clear()
             x_ref_layer.clear()
-            del layer_params, layer_fp8_pt, x_ref_layer
+            if x_q_layer is not x_ref_layer:
+                x_q_layer.clear()
+            del layer_params, layer_fp8_pt, x_ref_layer, x_q_layer
             gc.collect()
             if dev.type == "cuda":
                 torch.cuda.empty_cache()

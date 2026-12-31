@@ -1107,7 +1107,10 @@ def load_frank_model(
             except ValueError:
                 model = AutoModel.from_config(hf_config, torch_dtype=dtype)
 
+    from .compensator import FrankLinearCompensator, FrankNonlinearCompensator
+
     pending_biases: Dict[str, torch.Tensor] = {}
+    pending_compensators: Dict[str, nn.Module] = {}
     k_proj_biases_live: Dict[str, Dict[str, Any]] = {}
     k_bias_meta = dict(metadata.get("k_proj_biases", {}))
     arch_meta = dict(metadata.get("architecture", {}))
@@ -1140,13 +1143,28 @@ def load_frank_model(
         reconstruct_typed=True,
         skip_names=engram_mmap_entries.keys(),
     ):
+        # Low-rank residual compensator (`{mod_name}.frank_comp`) -> attach onto FrankLinear
+        if isinstance(obj, (FrankLinearCompensator, FrankNonlinearCompensator)):
+            mod_name = tname[: -len(".frank_comp")] if tname.endswith(".frank_comp") else tname
+            comp_dev = obj.to(device=target_device, dtype=dtype)
+            try:
+                existing = _get_module_by_name(model, mod_name)
+            except AttributeError:
+                existing = None
+            if isinstance(existing, FrankLinear):
+                existing.compensator = comp_dev
+            else:
+                pending_compensators[mod_name] = comp_dev
+            continue
+
         # Quantized linear weights -> replace nn.Linear with FrankLinear on target_device
         if isinstance(obj, (NVFP4Tensor, INT4Uint4b8Tensor, MXTensor, ModeCSlabTensor)):
             if not tname.endswith(".weight"):
                 continue
             mod_name = tname[: -len(".weight")]
             bias_t = pending_biases.pop(mod_name, None)
-            q_mod = FrankLinear(obj, bias=bias_t, use_triton=use_triton).to(target_device)
+            comp_m = pending_compensators.pop(mod_name, None)
+            q_mod = FrankLinear(obj, bias=bias_t, use_triton=use_triton, compensator=comp_m).to(target_device)
             _set_module_by_name(model, mod_name, q_mod)
             continue
 
@@ -1166,7 +1184,8 @@ def load_frank_model(
             if storage in ("fp8_row", "fp8_block") and tname.endswith(".weight"):
                 mod_name = tname[: -len(".weight")]
                 bias_t = pending_biases.pop(mod_name, None)
-                q_mod = FrankLinear(obj, bias=bias_t, use_triton=use_triton).to(target_device)
+                comp_m = pending_compensators.pop(mod_name, None)
+                q_mod = FrankLinear(obj, bias=bias_t, use_triton=use_triton, compensator=comp_m).to(target_device)
                 _set_module_by_name(model, mod_name, q_mod)
                 continue
 

@@ -891,7 +891,7 @@ class TestQualityPresets:
         assert lm_max.lm_head.n_tier0 == 256 and lm_max.lm_head.n_tier1 == 0 and lm_max.lm_head.n_tier2 == 0
 
         nl = stats["near-lossless"]["loaded"]
-        assert nl.model.layers[0].self_attn.q_proj.mode == FrankMode.MODE_M_MXFP6_H32
+        assert nl.model.layers[0].self_attn.q_proj.mode == FrankMode.FP8_BLK128
         # L0 & last layer (L3) MLP elevated to MXFP6; interior L1/L2 gate_proj stay Mode-N NVFP4
         assert nl.model.layers[0].mlp.gate_proj.mode == FrankMode.MODE_M_MXFP6_H32
         assert nl.model.layers[3].mlp.gate_proj.mode == FrankMode.MODE_M_MXFP6_H32
@@ -1905,6 +1905,105 @@ def test_triton_splitk_and_m1_to_m64_fp16_bf16_cudagraph():
                     assert (y_g - expected).abs().max().item() == 0.0, (
                         f"CUDAGraph mismatch for {name} {dt} at M=32"
                     )
+
+
+class TestMarlinPTXAndLinearSVDCompensator:
+    """Adversarial & parity tests for Frank vLLM Marlin PTX dispatch and X-weighted BF16 SVD compensators."""
+
+    def test_linear_svd_compensator_heldout_and_adversarial_dead_channels(self, tmp_path: Path):
+        import math
+        from frank.compensator import FrankLinearCompensator, fit_linear_svd_compensator
+        from frank.container import load_frk1, save_frk1
+        from frank.mode_n import quantize_nvfp4
+
+        torch.manual_seed(7)
+        n, k = 128, 256
+        w = torch.randn(n, k) * 0.04
+        # Heavy-tailed weight + activation outliers + 10% completely DEAD (0.0) calibration channels!
+        w_out = torch.ones(k)
+        w_out[:8] = 6.0
+        w = w * w_out.unsqueeze(0)
+        x_cal = torch.randn(128, k)
+        x_cal[:, :8] *= 8.0
+        x_cal[:, -24:] = 0.0  # Adversarial dead calibration channels (must NOT explode 1/s_k on held-out!)
+
+        qt = quantize_nvfp4(w)
+        w_q = qt.dequantize(dtype=torch.float32)
+        comp, stats = fit_linear_svd_compensator(w, w_q, x_cal=x_cal, rank=16, dtype=torch.bfloat16)
+        assert comp is not None and stats["accepted"] == 1.0
+        assert stats["final_mse"] < stats["initial_mse"] * 0.85
+
+        # Held-out activations where previously-dead channels fire at full amplitude!
+        x_test = torch.randn(64, k)
+        x_test[:, :8] *= 8.0
+        x_test[:, -24:] = torch.randn(64, 24) * 5.0
+        y_ref = x_test @ w.T
+        err_base = (y_ref - x_test @ w_q.T).pow(2).mean().item()
+        err_comp = (y_ref - (x_test @ w_q.T + comp(x_test))).pow(2).mean().item()
+        assert math.isfinite(err_comp) and err_comp < err_base
+
+        # FRK1 container roundtrip
+        p = tmp_path / "comp.frk1"
+        save_frk1(p, {"layer.down_proj.frank_comp": comp.to_frk1_record("layer.down_proj.frank_comp")})
+        loaded, _, _ = load_frk1(p, reconstruct_typed=True)
+        c2 = loaded["layer.down_proj.frank_comp"]
+        assert isinstance(c2, FrankLinearCompensator)
+        assert torch.equal(c2.a_weight, comp.a_weight)
+        assert torch.equal(c2.b_weight, comp.b_weight)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for vLLM Marlin PTX test")
+    def test_vllm_marlin_ptx_all_modes_law6_and_compensator(self):
+        from frank.vllm_quant import FrankLinearMethod, FrankQuantizationConfig, _marlin_enabled_for_device
+
+        dev = torch.device("cuda")
+        if not _marlin_enabled_for_device(dev):
+            pytest.skip("vLLM CUDA Marlin PTX helpers unavailable in this venv")
+
+        torch.manual_seed(11)
+        n, k = 256, 256
+        w_bf16 = (torch.randn(n, k, device=dev, dtype=torch.float32) * 0.04).to(torch.bfloat16)
+        bias = torch.randn(n, device=dev, dtype=torch.bfloat16) * 0.01
+        x16 = torch.randn(16, k, device=dev, dtype=torch.bfloat16)
+
+        for mode in (
+            FrankMode.MODE_N_NVFP4,
+            FrankMode.MODE_N_INT4_G128,
+            FrankMode.MODE_M_MXFP4_H32,
+            FrankMode.FP8_BLK128,
+        ):
+            cfg = FrankQuantizationConfig(mode=mode, rot_seed=1337)
+            meth = FrankLinearMethod(cfg, prefix="test.proj", layer_mode=mode)
+            layer = nn.Module()
+            meth.create_weights(layer, k, [n], k, n, torch.bfloat16)
+            layer.weight.data = w_bf16.clone()
+            # Attach a small BF16 linear compensator before process_weights_after_loading
+            comp_a = torch.randn(8, k, device=dev, dtype=torch.bfloat16) * 0.02
+            comp_b = torch.randn(n, 8, device=dev, dtype=torch.bfloat16) * 0.02
+            layer.register_buffer("frank_comp_a", comp_a)
+            layer.register_buffer("frank_comp_b", comp_b)
+            meth.process_weights_after_loading(layer)
+            assert getattr(layer, "_frank_use_marlin", False) is True, f"Marlin not active for {mode}"
+            assert "frank_w_packed" not in layer._buffers, "Raw frank_w_packed must be freed after Marlin repack"
+
+            y1 = meth.apply(layer, x16[:1], bias=bias)
+            y16 = meth.apply(layer, x16, bias=bias)
+            assert y1.dtype == torch.bfloat16 and y16.shape == (16, n)
+            # Law 6 bit-consistency M=1 vs M=16 on Marlin PTX
+            assert (y1[0] - y16[0]).abs().max().item() == 0.0, f"Law 6 M1!=M16 mismatch on Marlin for {mode}"
+
+            # Verify CUDA Graph capture + replay safety
+            x_g = x16[:4].clone()
+            _ = meth.apply(layer, x_g, bias=bias)
+            torch.cuda.synchronize()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                y_g = meth.apply(layer, x_g, bias=bias)
+            x_g.copy_(torch.randn(4, k, device=dev, dtype=torch.bfloat16))
+            g.replay()
+            torch.cuda.synchronize()
+            ref_g = meth.apply(layer, x_g, bias=bias)
+            assert (y_g - ref_g).abs().max().item() == 0.0, f"Marlin CUDAGraph mismatch for {mode}"
+
 
 
 

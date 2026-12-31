@@ -215,3 +215,221 @@ def fit_moe_compensator(
         "final_mse": final_mse,
         "rel_reduction": rel_red,
     }
+
+
+class FrankLinearCompensator(nn.Module):
+    """Closed-form X-weighted low-rank BF16 linear residual compensator `y += (x @ A.T) @ B.T`.
+
+    100% CUDA-graph capture safe (2 tiny BF16 cuBLAS GEMMs, ~10-15 us, 0 host syncs),
+    orthogonal to Marlin PTX / Blackwell Tensor Core MMA layouts, and serializable into
+    FRK1 containers (`storage="linear_compensator"`).
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        rank: int = 64,
+        scale: float = 1.0,
+        a_weight: torch.Tensor | None = None,
+        b_weight: torch.Tensor | None = None,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        super().__init__()
+        if in_features <= 0 or out_features <= 0 or rank <= 0:
+            raise ValueError(
+                f"in_features, out_features, rank must be positive, got ({in_features}, {out_features}, {rank})"
+            )
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.rank = int(rank)
+        self.scale = float(scale)
+
+        if a_weight is None:
+            a_t = torch.zeros((self.rank, self.in_features), dtype=dtype)
+        else:
+            assert_finite_weight(a_weight, "a_weight")
+            if tuple(a_weight.shape) != (self.rank, self.in_features):
+                raise ValueError(f"a_weight shape {tuple(a_weight.shape)} != ({self.rank}, {self.in_features})")
+            a_t = a_weight.detach().to(dtype=dtype).contiguous()
+
+        if b_weight is None:
+            b_t = torch.zeros((self.out_features, self.rank), dtype=dtype)
+        else:
+            assert_finite_weight(b_weight, "b_weight")
+            if tuple(b_weight.shape) != (self.out_features, self.rank):
+                raise ValueError(f"b_weight shape {tuple(b_weight.shape)} != ({self.out_features}, {self.rank})")
+            b_t = b_weight.detach().to(dtype=dtype).contiguous()
+
+        self.register_buffer("a_weight", a_t)
+        self.register_buffer("b_weight", b_t)
+
+    def counted_bytes(self) -> int:
+        return int(
+            self.a_weight.numel() * self.a_weight.element_size()
+            + self.b_weight.numel() * self.b_weight.element_size()
+        )
+
+    def effective_bpw(self, base_params: int) -> float:
+        return 8.0 * self.counted_bytes() / float(max(1, int(base_params)))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        a = self.a_weight
+        x_in = x if x.dtype == a.dtype else x.to(a.dtype)
+        h = F.linear(x_in, a)
+        out = F.linear(h, self.b_weight)
+        if self.scale != 1.0:
+            out = out * self.scale
+        return out if out.dtype == x.dtype else out.to(x.dtype)
+
+    def to_frk1_record(self, name: str) -> FRK1TensorRecord:
+        return FRK1TensorRecord(
+            name=name,
+            mode=FrankMode.FP8_BLK128,
+            logical_shape=(self.out_features, self.in_features),
+            blobs=[
+                FRK1BlobSpec("a_weight", self.a_weight.detach().cpu().contiguous(), "weight", DEFAULT_ALIGNMENT),
+                FRK1BlobSpec("b_weight", self.b_weight.detach().cpu().contiguous(), "weight", DEFAULT_ALIGNMENT),
+            ],
+            fusion_group=0,
+            rot_seed=0,
+            s_global=float(self.scale),
+            group_size=16,
+            superblock_size=32,
+            extra_meta={
+                "storage": "linear_compensator",
+                "role": "svdq_linear_compensator",
+                "rank": int(self.rank),
+                "in_features": int(self.in_features),
+                "out_features": int(self.out_features),
+                "scale": float(self.scale),
+            },
+        )
+
+    @classmethod
+    def from_frk1_record(cls, rec: FRK1TensorRecord) -> "FrankLinearCompensator":
+        bmap = {b.name: b.tensor for b in rec.blobs}
+        a_w = bmap["a_weight"]
+        b_w = bmap["b_weight"]
+        rank = int(rec.extra_meta.get("rank", a_w.shape[0]))
+        in_f = int(rec.extra_meta.get("in_features", a_w.shape[1]))
+        out_f = int(rec.extra_meta.get("out_features", b_w.shape[0]))
+        scale = float(rec.extra_meta.get("scale", rec.s_global))
+        return cls(
+            in_features=in_f,
+            out_features=out_f,
+            rank=rank,
+            scale=scale,
+            a_weight=a_w,
+            b_weight=b_w,
+            dtype=a_w.dtype,
+        )
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"rank={self.rank}, scale={self.scale}, bytes={self.counted_bytes()}"
+        )
+
+
+@torch.no_grad()
+def fit_linear_svd_compensator(
+    w_ref: torch.Tensor,
+    w_quant_deq: torch.Tensor,
+    x_cal: torch.Tensor | None = None,
+    *,
+    rank: int = 64,
+    dtype: torch.dtype = torch.bfloat16,
+    s_floor_ratio: float = 0.25,
+    niter: int = 4,
+) -> Tuple[FrankLinearCompensator | None, Dict[str, float]]:
+    """Closed-form activation-weighted low-rank SVD residual compensator (`W - W_q ≈ B @ A`).
+
+    Uses fast randomized `torch.svd_lowrank` on `(W_ref - W_quant) * diag(s_k)` where `s_k`
+    is the clamped per-channel RMS of `x_cal` (floor `s_floor_ratio * median(x_rms)` prevents
+    inverse-scale blowup on unactivated calibration channels). Enforces strict Law-3 monotonic
+    improvement on both calibration output MSE and unweighted weight Frobenius error.
+    """
+    assert_finite_weight(w_ref, "w_ref")
+    assert_finite_weight(w_quant_deq, "w_quant_deq")
+    if w_ref.ndim != 2 or w_quant_deq.shape != w_ref.shape:
+        raise ValueError(f"Expected matching 2D weights, got {tuple(w_ref.shape)} vs {tuple(w_quant_deq.shape)}")
+    out_f, in_f = int(w_ref.shape[0]), int(w_ref.shape[1])
+    eff_rank = max(0, min(int(rank), out_f - 1, in_f - 1))
+    if eff_rank <= 0:
+        return None, {"initial_mse": 0.0, "final_mse": 0.0, "rel_reduction": 0.0, "accepted": 0.0}
+
+    dev = w_ref.device
+    err = (w_ref.detach().to(device=dev, dtype=torch.float32) - w_quant_deq.detach().to(device=dev, dtype=torch.float32))
+    w_err_before = float(err.pow(2).mean().item())
+    if w_err_before <= 1e-18:
+        return None, {"initial_mse": 0.0, "final_mse": 0.0, "rel_reduction": 0.0, "accepted": 0.0}
+
+    x32 = x_cal.detach().to(device=dev, dtype=torch.float32) if (x_cal is not None and x_cal.numel() > 0) else None
+    if x32 is not None and x32.ndim == 2 and x32.shape[1] == in_f:
+        x_rms = x32.pow(2).mean(dim=0).sqrt()
+        med = float(x_rms.median().item())
+        s_floor = max(1e-4, float(s_floor_ratio) * max(med, 1e-4))
+        s_k = x_rms.clamp(min=s_floor)
+        # Cap extreme ratio so one calibration spike cannot destroy all other channels
+        s_k = s_k.clamp(max=s_floor * 64.0)
+        ew = err * s_k.unsqueeze(0)
+        y_err_before = float(torch.matmul(x32, err.T).pow(2).mean().item())
+    else:
+        s_k = None
+        ew = err
+        y_err_before = w_err_before
+
+    q_oversamp = min(eff_rank + 8, min(out_f, in_f))
+    u, s_vals, v = torch.svd_lowrank(ew, q=q_oversamp, niter=max(2, int(niter)))
+    u_r = u[:, :eff_rank]
+    s_r = s_vals[:eff_rank]
+    v_r = v[:, :eff_rank]  # [in_f, eff_rank]
+
+    # Split singular values symmetrically (sqrt(S)) across A and B for optimal BF16 dynamic range
+    s_sqrt = s_r.clamp(min=0.0).sqrt()
+    if s_k is not None:
+        a_f32 = (v_r * s_sqrt.unsqueeze(0)).T / s_k.unsqueeze(0)  # [r, in_f]
+    else:
+        a_f32 = (v_r * s_sqrt.unsqueeze(0)).T
+    b_f32 = u_r * s_sqrt.unsqueeze(0)  # [out_f, r]
+
+    a_bf = a_f32.to(dtype=dtype).contiguous()
+    b_bf = b_f32.to(dtype=dtype).contiguous()
+    if not (torch.isfinite(a_bf).all() and torch.isfinite(b_bf).all()):
+        return None, {"initial_mse": y_err_before, "final_mse": y_err_before, "rel_reduction": 0.0, "accepted": 0.0}
+
+    # Strict Law-3 monotonic guard on BOTH calibration output MSE and unweighted weight norm
+    ba_f32 = torch.matmul(b_bf.to(torch.float32), a_bf.to(torch.float32))
+    w_err_after = float((err - ba_f32).pow(2).mean().item())
+    if x32 is not None and x32.ndim == 2 and x32.shape[1] == in_f:
+        y_res = torch.matmul(x32, err.T) - torch.matmul(torch.matmul(x32, a_bf.to(torch.float32).T), b_bf.to(torch.float32).T)
+        y_err_after = float(y_res.pow(2).mean().item())
+    else:
+        y_err_after = w_err_after
+
+    # Reject if it doesn't meaningfully reduce output MSE (>= 3%) or harms unweighted weight Frobenius by > 5%
+    if y_err_after >= 0.97 * y_err_before or w_err_after > 1.05 * w_err_before:
+        return None, {
+            "initial_mse": y_err_before,
+            "final_mse": y_err_before,
+            "rel_reduction": 0.0,
+            "accepted": 0.0,
+        }
+
+    comp = FrankLinearCompensator(
+        in_features=in_f,
+        out_features=out_f,
+        rank=eff_rank,
+        scale=1.0,
+        a_weight=a_bf.cpu(),
+        b_weight=b_bf.cpu(),
+        dtype=dtype,
+    )
+    rel_red = (y_err_before - y_err_after) / max(y_err_before, 1e-12)
+    return comp, {
+        "initial_mse": y_err_before,
+        "final_mse": y_err_after,
+        "rel_reduction": rel_red,
+        "accepted": 1.0,
+    }

@@ -250,6 +250,14 @@ def from_frk1_record(rec: FRK1TensorRecord) -> Any:
             group_size=int(rec.group_size),
             superblock_size=int(rec.superblock_size),
         )
+    if rec.extra_meta.get("storage") == "linear_compensator":
+        from .compensator import FrankLinearCompensator
+
+        return FrankLinearCompensator.from_frk1_record(rec)
+    if rec.extra_meta.get("storage") == "nonlinear_compensator":
+        from .compensator import FrankNonlinearCompensator
+
+        return FrankNonlinearCompensator.from_frk1_record(rec)
     if rec.mode == FrankMode.MODE_N_INT4_G128:
         return INT4Uint4b8Tensor(
             w_packed=blob_map["w_packed"],
