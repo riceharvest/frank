@@ -333,6 +333,51 @@ class FrankLinearCompensator(nn.Module):
 
 
 @torch.no_grad()
+def _fast_lowrank_svd(
+    mat: torch.Tensor,
+    q: int,
+    niter: int = 2,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact-QR randomized low-rank SVD (`U [M, q], S [q], V [N, q]`) with zero Gram squaring.
+
+    - On CPU and CUDA: delegates directly to `torch.svd_lowrank` (100% GPU-native QR & SVD on CUDA).
+    - On Intel XPU: keeps heavy GEMMs (`A @ Omega`, `A^T @ Q`, `Q^T @ A`) on XPU while running
+      exact reduced QR on the tiny `[rows, q]` factor and exact `linalg.svd` on the tiny `[q, cols]`
+      projection on CPU (avoiding XPU Aten fallback warnings AND preserving full 1e-7 accuracy even
+      on 500x+ spiked/heavy-tailed activation-weighted spectra — zero Gram squaring!).
+    """
+    m, n = int(mat.shape[0]), int(mat.shape[1])
+    eff_q = min(int(q), m, n)
+    if eff_q <= 0 or min(m, n) <= eff_q or mat.device.type != "xpu":
+        return torch.svd_lowrank(mat, q=eff_q, niter=max(2, int(niter)))
+
+    dev = mat.device
+    transposed = m > n
+    a = mat.T if transposed else mat  # [rows, cols] with rows <= cols
+    rows, cols = int(a.shape[0]), int(a.shape[1])
+
+    def _qr_exact(y: torch.Tensor) -> torch.Tensor:
+        return torch.linalg.qr(y.to("cpu", dtype=torch.float32), mode="reduced").Q.to(device=dev)
+
+    omega = torch.randn((cols, eff_q), device=dev, dtype=torch.float32)
+    q_mat = _qr_exact(a @ omega)
+    for _ in range(max(1, int(niter))):
+        z_mat = _qr_exact(a.T @ q_mat)
+        q_mat = _qr_exact(a @ z_mat)
+
+    # Exact SVD on small [eff_q, cols] projection (zero condition-number squaring!)
+    b_cpu = (q_mat.T @ a).to("cpu", dtype=torch.float32)
+    u_b, s_b, vh_b = torch.linalg.svd(b_cpu, full_matrices=False)
+    u_full = q_mat @ u_b.to(device=dev)
+    s_vals = s_b.to(device=dev)
+    v_full = vh_b.T.contiguous().to(device=dev)
+
+    if transposed:
+        return v_full, s_vals, u_full
+    return u_full, s_vals, v_full
+
+
+@torch.no_grad()
 def fit_linear_svd_compensator(
     w_ref: torch.Tensor,
     w_quant_deq: torch.Tensor,
@@ -345,10 +390,11 @@ def fit_linear_svd_compensator(
 ) -> Tuple[FrankLinearCompensator | None, Dict[str, float]]:
     """Closed-form activation-weighted low-rank SVD residual compensator (`W - W_q ≈ B @ A`).
 
-    Uses fast randomized `torch.svd_lowrank` on `(W_ref - W_quant) * diag(s_k)` where `s_k`
-    is the clamped per-channel RMS of `x_cal` (floor `s_floor_ratio * median(x_rms)` prevents
-    inverse-scale blowup on unactivated calibration channels). Enforces strict Law-3 monotonic
-    improvement on both calibration output MSE and unweighted weight Frobenius error.
+    Uses fast randomized SVD on `(W_ref - W_quant) * diag(s_k)` where `s_k` is the clamped
+    per-channel RMS of `x_cal` (floor `s_floor_ratio * median(x_rms)` prevents inverse-scale
+    blowup on unactivated calibration channels). Enforces strict Law-3 monotonic improvement
+    on both calibration output MSE and unweighted weight Frobenius error using O(rank*(N+K))
+    exact trace identities (zero full [N, K] `B @ A` materialization).
     """
     assert_finite_weight(w_ref, "w_ref")
     assert_finite_weight(w_quant_deq, "w_quant_deq")
@@ -360,28 +406,30 @@ def fit_linear_svd_compensator(
         return None, {"initial_mse": 0.0, "final_mse": 0.0, "rel_reduction": 0.0, "accepted": 0.0}
 
     dev = w_ref.device
-    err = (w_ref.detach().to(device=dev, dtype=torch.float32) - w_quant_deq.detach().to(device=dev, dtype=torch.float32))
-    w_err_before = float(err.pow(2).mean().item())
+    err = w_ref.detach().to(device=dev, dtype=torch.float32) - w_quant_deq.detach().to(device=dev, dtype=torch.float32)
+    err_frob_sq = float(err.pow(2).sum().item())
+    num_w = float(out_f * in_f)
+    w_err_before = err_frob_sq / num_w
     if w_err_before <= 1e-18:
         return None, {"initial_mse": 0.0, "final_mse": 0.0, "rel_reduction": 0.0, "accepted": 0.0}
 
     x32 = x_cal.detach().to(device=dev, dtype=torch.float32) if (x_cal is not None and x_cal.numel() > 0) else None
+    y_err_mat: torch.Tensor | None = None
     if x32 is not None and x32.ndim == 2 and x32.shape[1] == in_f:
         x_rms = x32.pow(2).mean(dim=0).sqrt()
         med = float(x_rms.median().item())
         s_floor = max(1e-4, float(s_floor_ratio) * max(med, 1e-4))
-        s_k = x_rms.clamp(min=s_floor)
-        # Cap extreme ratio so one calibration spike cannot destroy all other channels
-        s_k = s_k.clamp(max=s_floor * 64.0)
+        s_k = x_rms.clamp(min=s_floor, max=s_floor * 64.0)
         ew = err * s_k.unsqueeze(0)
-        y_err_before = float(torch.matmul(x32, err.T).pow(2).mean().item())
+        y_err_mat = torch.matmul(x32, err.T)
+        y_err_before = float(y_err_mat.pow(2).mean().item())
     else:
         s_k = None
         ew = err
         y_err_before = w_err_before
 
     q_oversamp = min(eff_rank + 8, min(out_f, in_f))
-    u, s_vals, v = torch.svd_lowrank(ew, q=q_oversamp, niter=max(2, int(niter)))
+    u, s_vals, v = _fast_lowrank_svd(ew, q=q_oversamp, niter=max(2, int(niter)))
     u_r = u[:, :eff_rank]
     s_r = s_vals[:eff_rank]
     v_r = v[:, :eff_rank]  # [in_f, eff_rank]
@@ -399,11 +447,19 @@ def fit_linear_svd_compensator(
     if not (torch.isfinite(a_bf).all() and torch.isfinite(b_bf).all()):
         return None, {"initial_mse": y_err_before, "final_mse": y_err_before, "rel_reduction": 0.0, "accepted": 0.0}
 
-    # Strict Law-3 monotonic guard on BOTH calibration output MSE and unweighted weight norm
-    ba_f32 = torch.matmul(b_bf.to(torch.float32), a_bf.to(torch.float32))
-    w_err_after = float((err - ba_f32).pow(2).mean().item())
-    if x32 is not None and x32.ndim == 2 and x32.shape[1] == in_f:
-        y_res = torch.matmul(x32, err.T) - torch.matmul(torch.matmul(x32, a_bf.to(torch.float32).T), b_bf.to(torch.float32).T)
+    # Exact Law-3 monotonic guard in O(rank*(N+K)) without materializing [N, K] `B @ A`:
+    #   ||err - B @ A||_F^2 = ||err||_F^2 - 2*tr(A @ (err^T @ B)) + tr((B^T @ B) @ (A @ A^T))
+    a_q32 = a_bf.to(torch.float32)
+    b_q32 = b_bf.to(torch.float32)
+    err_t_b = torch.matmul(err.T, b_q32)  # [in_f, r]
+    cross_term = float((a_q32 * err_t_b.T).sum().item())
+    btb = torch.matmul(b_q32.T, b_q32)    # [r, r]
+    aat = torch.matmul(a_q32, a_q32.T)    # [r, r]
+    ba_frob_sq = float((btb * aat).sum().item())
+    w_err_after = max(0.0, err_frob_sq - 2.0 * cross_term + ba_frob_sq) / num_w
+
+    if y_err_mat is not None and x32 is not None:
+        y_res = y_err_mat - torch.matmul(torch.matmul(x32, a_q32.T), b_q32.T)
         y_err_after = float(y_res.pow(2).mean().item())
     else:
         y_err_after = w_err_after
@@ -543,42 +599,75 @@ def fit_moe_outer_svd_compensator(
     tot_after = 0.0
     accepted = 0
 
-    for e in range(e_cnt):
-        w13_r = w13_ref[e].to(device=dev, dtype=torch.float32)
-        w2_r = w2_ref[e].to(device=dev, dtype=torch.float32)
-        w13_q = w13_quant_deq[e].to(device=dev, dtype=torch.float32)
-        w2_q = w2_quant_deq[e].to(device=dev, dtype=torch.float32)
+    # Pre-solve (X^T X + lam I)^{-1} X^T ONCE -> [H, T] so every expert's ridge solution is ONE GEMM!
+    proj_ridge = torch.cholesky_solve(x32.T, chol)  # [H, T]
+    chunk_e = min(e_cnt, 16)
+    x_exp = x32.unsqueeze(0)  # [1, T, H]
 
-        g_r, u_r = F.linear(x32, w13_r).chunk(2, dim=-1)
-        y_r = F.linear(F.silu(g_r) * u_r, w2_r)
-        g_q, u_q = F.linear(x32, w13_q).chunk(2, dim=-1)
-        y_q = F.linear(F.silu(g_q) * u_q, w2_q)
+    for e0 in range(0, e_cnt, chunk_e):
+        e1 = min(e_cnt, e0 + chunk_e)
+        ce = e1 - e0
+        w13_r = w13_ref[e0:e1].to(device=dev, dtype=torch.float32)  # [ce, 2I, H]
+        w2_r = w2_ref[e0:e1].to(device=dev, dtype=torch.float32)    # [ce, H, I]
+        w13_q = w13_quant_deq[e0:e1].to(device=dev, dtype=torch.float32)
+        w2_q = w2_quant_deq[e0:e1].to(device=dev, dtype=torch.float32)
 
-        dy = y_r - y_q
-        mse_b = float(dy.pow(2).mean().item())
-        tot_before += mse_b
-        if mse_b <= 1e-16:
-            tot_after += mse_b
-            continue
+        x_b = x_exp.expand(ce, -1, -1)  # [ce, T, H]
+        g_r, u_r = torch.bmm(x_b, w13_r.transpose(1, 2)).chunk(2, dim=-1)
+        y_r = torch.bmm(F.silu(g_r) * u_r, w2_r.transpose(1, 2))
+        g_q, u_q = torch.bmm(x_b, w13_q.transpose(1, 2)).chunk(2, dim=-1)
+        y_q = torch.bmm(F.silu(g_q) * u_q, w2_q.transpose(1, 2))
 
-        rhs = x32.T @ dy
-        r_t = torch.cholesky_solve(rhs, chol)
-        u, s, v = torch.svd_lowrank(r_t.T, q=min(eff_r + 4, h_dim), niter=2)
-        s_sq = s[:eff_r].clamp(min=0.0).sqrt()
-        a_e = (v[:, :eff_r] * s_sq.unsqueeze(0)).T.to(dtype)
-        b_e = (u[:, :eff_r] * s_sq.unsqueeze(0)).to(dtype)
-        if not (torch.isfinite(a_e).all() and torch.isfinite(b_e).all()):
-            tot_after += mse_b
-            continue
-        pred = (x32 @ a_e.float().T) @ b_e.float().T
-        mse_a = float((dy - pred).pow(2).mean().item())
-        if mse_a < 0.97 * mse_b:
-            a_all[e] = a_e
-            b_all[e] = b_e
-            tot_after += mse_a
-            accepted += 1
+        dy = y_r - y_q  # [ce, T, H]
+        mse_b_vec = dy.pow(2).mean(dim=(1, 2))  # [ce]
+        # Batched ridge solution: R_t = proj_ridge @ dy -> [ce, H, H]
+        r_t_batch = torch.matmul(proj_ridge.unsqueeze(0), dy)  # [ce, H, H]
+        r_batch = r_t_batch.transpose(1, 2)  # [ce, H, H]
+
+        # Batched exact-QR randomized low-rank SVD across the chunk (zero Gram squaring!)
+        q_os = min(eff_r + 4, h_dim)
+        omega = torch.randn((ce, h_dim, q_os), device=dev, dtype=torch.float32)
+
+        def _batched_qr(t_b: torch.Tensor) -> torch.Tensor:
+            if dev.type == "xpu":
+                return torch.linalg.qr(t_b.to("cpu", dtype=torch.float32), mode="reduced").Q.to(device=dev)
+            return torch.linalg.qr(t_b, mode="reduced").Q
+
+        q_b = _batched_qr(torch.bmm(r_batch, omega))  # [ce, H, q_os]
+        for _ in range(2):
+            z_b = _batched_qr(torch.bmm(r_batch.transpose(1, 2), q_b))
+            q_b = _batched_qr(torch.bmm(r_batch, z_b))
+
+        b_proj = torch.bmm(q_b.transpose(1, 2), r_batch)  # [ce, q_os, H]
+        if dev.type == "xpu":
+            u_sm, s_all, vh_all = torch.linalg.svd(b_proj.to("cpu", dtype=torch.float32), full_matrices=False)
+            u_sm = u_sm.to(device=dev)
+            s_all = s_all.to(device=dev)
+            vh_all = vh_all.to(device=dev)
         else:
-            tot_after += mse_b
+            u_sm, s_all, vh_all = torch.linalg.svd(b_proj, full_matrices=False)
+
+        s_vals = s_all[:, :eff_r]                                  # [ce, eff_r]
+        u_r_b = torch.bmm(q_b, u_sm[:, :, :eff_r])                 # [ce, H, eff_r]
+        v_r_b = vh_all[:, :eff_r, :].transpose(1, 2).contiguous()  # [ce, H, eff_r]
+
+        s_sq = s_vals.clamp(min=0.0).sqrt().unsqueeze(1)  # [ce, 1, eff_r]
+        a_c = (v_r_b * s_sq).transpose(1, 2).to(dtype)  # [ce, eff_r, H]
+        b_c = (u_r_b * s_sq).to(dtype)                  # [ce, H, eff_r]
+
+        pred_c = torch.bmm(torch.bmm(x_b, a_c.float().transpose(1, 2)), b_c.float().transpose(1, 2))
+        mse_a_vec = (dy - pred_c).pow(2).mean(dim=(1, 2))
+        fin_mask = torch.isfinite(a_c).all(dim=(1, 2)) & torch.isfinite(b_c).all(dim=(1, 2))
+        acc_mask = fin_mask & (mse_b_vec > 1e-16) & (mse_a_vec < 0.97 * mse_b_vec)
+
+        acc_idx = torch.nonzero(acc_mask, as_tuple=False).squeeze(-1)
+        if acc_idx.numel() > 0:
+            a_all[e0 + acc_idx] = a_c[acc_idx]
+            b_all[e0 + acc_idx] = b_c[acc_idx]
+            accepted += int(acc_idx.numel())
+
+        tot_before += float(mse_b_vec.sum().item())
+        tot_after += float(torch.where(acc_mask, mse_a_vec, mse_b_vec).sum().item())
 
     if accepted == 0:
         return None, {"accepted_experts": 0.0, "total_experts": float(e_cnt), "rel_reduction": 0.0}

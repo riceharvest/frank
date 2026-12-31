@@ -1,0 +1,186 @@
+{
+  "device": "cuda",
+  "device_name": "NVIDIA GeForce RTX 3060",
+  "torch_version": "2.14.0+cu130",
+  "iters": 3,
+  "warmup": 1,
+  "total_median_ms": 8065.22,
+  "stages": [
+    {
+      "stage": "dense_30b_mlp_19968x6656_nvfp4_fixed_sg",
+      "num_params": 132907008,
+      "median_ms": 18.15,
+      "min_ms": 17.12,
+      "mparams_per_sec": 7322.04,
+      "peak_dev_mb": 959.6,
+      "peak_rss_mb": 1970.7,
+      "quality": {
+        "mse": 4.413938313518884e-06,
+        "cosine": 0.9967336654663086,
+        "s_global": 7.992699032738095e-05
+      }
+    },
+    {
+      "stage": "dense_30b_mlp_19968x6656_nvfp4_hdiag_snap",
+      "num_params": 132907008,
+      "median_ms": 58.16,
+      "min_ms": 55.02,
+      "mparams_per_sec": 2285.34,
+      "peak_dev_mb": 959.6,
+      "peak_rss_mb": 1970.7,
+      "quality": {
+        "mse": 4.672736849897774e-06,
+        "cosine": 0.9963451623916626,
+        "s_global": 0.00011189778645833333
+      }
+    },
+    {
+      "stage": "dense_30b_mlp_19968x6656_mxfp4_h32",
+      "num_params": 132907008,
+      "median_ms": 24.56,
+      "min_ms": 23.1,
+      "mparams_per_sec": 5411.33,
+      "peak_dev_mb": 963.8,
+      "peak_rss_mb": 1970.7
+    },
+    {
+      "stage": "dense_30b_mlp_19968x6656_mxfp6_h32",
+      "num_params": 132907008,
+      "median_ms": 25.15,
+      "min_ms": 24.76,
+      "mparams_per_sec": 5285.15,
+      "peak_dev_mb": 995.5,
+      "peak_rss_mb": 1970.7
+    },
+    {
+      "stage": "dense_30b_mlp_19968x6656_int4_g128",
+      "num_params": 132907008,
+      "median_ms": 10.77,
+      "min_ms": 10.35,
+      "mparams_per_sec": 12336.31,
+      "peak_dev_mb": 961.8,
+      "peak_rss_mb": 1970.7
+    },
+    {
+      "stage": "dense_30b_mlp_19968x6656_fp8_row",
+      "num_params": 132907008,
+      "median_ms": 100.32,
+      "min_ms": 97.99,
+      "mparams_per_sec": 1324.89,
+      "peak_dev_mb": 516.2,
+      "peak_rss_mb": 1970.7
+    },
+    {
+      "stage": "dense_30b_down_6656x19968_nvfp4_hdiag",
+      "num_params": 132907008,
+      "median_ms": 55.45,
+      "min_ms": 55.41,
+      "mparams_per_sec": 2396.92,
+      "peak_dev_mb": 967.8,
+      "peak_rss_mb": 2564.2
+    },
+    {
+      "stage": "svd_comp_rank64_6656x19968",
+      "num_params": 132907008,
+      "median_ms": 87.1,
+      "min_ms": 81.55,
+      "mparams_per_sec": 1525.98,
+      "peak_dev_mb": 1926.1,
+      "peak_rss_mb": 2564.2,
+      "quality": {
+        "initial_mse": 0.09373189508914948,
+        "final_mse": 0.09373189508914948,
+        "rel_reduction": 0.0,
+        "accepted": 0.0
+      }
+    },
+    {
+      "stage": "svd_comp_rank32_19968x6656",
+      "num_params": 132907008,
+      "median_ms": 68.74,
+      "min_ms": 65.97,
+      "mparams_per_sec": 1933.46,
+      "peak_dev_mb": 1936.2,
+      "peak_rss_mb": 2564.2,
+      "quality": {
+        "initial_mse": 0.029371319338679314,
+        "final_mse": 0.029371319338679314,
+        "rel_reduction": 0.0,
+        "accepted": 0.0
+      }
+    },
+    {
+      "stage": "dense_30b_attn_8192x6656_fp8_row",
+      "num_params": 54525952,
+      "median_ms": 44.66,
+      "min_ms": 43.8,
+      "mparams_per_sec": 1221.0,
+      "peak_dev_mb": 216.2,
+      "peak_rss_mb": 2564.2
+    },
+    {
+      "stage": "moe_256x1024x2048_gate_up_nvfp4_e2e",
+      "num_params": 536870912,
+      "median_ms": 2100.8,
+      "min_ms": 1242.09,
+      "mparams_per_sec": 255.56,
+      "peak_dev_mb": 3592.2,
+      "peak_rss_mb": 5668.4
+    },
+    {
+      "stage": "moe_256x1024x2048_gate_up_mxfp4_h32_e2e",
+      "num_params": 536870912,
+      "median_ms": 1242.56,
+      "min_ms": 1222.11,
+      "mparams_per_sec": 432.07,
+      "peak_dev_mb": 3592.2,
+      "peak_rss_mb": 5668.4
+    },
+    {
+      "stage": "moe_256x1024x2048_gate_up_fp8_row_e2e",
+      "num_params": 536870912,
+      "median_ms": 1436.59,
+      "min_ms": 1436.53,
+      "mparams_per_sec": 373.71,
+      "peak_dev_mb": 1032.4,
+      "peak_rss_mb": 5668.4
+    },
+    {
+      "stage": "moe_256x2048x512_down_nvfp4_e2e",
+      "num_params": 268435456,
+      "median_ms": 611.25,
+      "min_ms": 610.51,
+      "mparams_per_sec": 439.16,
+      "peak_dev_mb": 1800.2,
+      "peak_rss_mb": 5668.4
+    },
+    {
+      "stage": "moe_256x2048x512_down_fp8_row_e2e",
+      "num_params": 268435456,
+      "median_ms": 664.21,
+      "min_ms": 652.14,
+      "mparams_per_sec": 404.14,
+      "peak_dev_mb": 1033.2,
+      "peak_rss_mb": 5668.4
+    },
+    {
+      "stage": "gaterq_4bit_ple_1250028x128_e2e",
+      "num_params": 160003584,
+      "median_ms": 354.21,
+      "min_ms": 352.54,
+      "mparams_per_sec": 451.71,
+      "peak_dev_mb": 904.2,
+      "peak_rss_mb": 5668.4
+    },
+    {
+      "stage": "streaming_frk1_writer_544mib",
+      "num_params": 570425344,
+      "median_ms": 1162.54,
+      "min_ms": 558.99,
+      "mparams_per_sec": 490.67,
+      "peak_dev_mb": 0.0,
+      "peak_rss_mb": 5668.4,
+      "throughput_mb_s": 467.9
+    }
+  ]
+}

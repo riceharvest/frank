@@ -1,0 +1,186 @@
+{
+  "device": "xpu",
+  "device_name": "Intel(R) Arc(TM) Pro B70 Graphics",
+  "torch_version": "2.13.0+xpu",
+  "iters": 2,
+  "warmup": 1,
+  "total_median_ms": 15266.64,
+  "stages": [
+    {
+      "stage": "dense_30b_mlp_19968x6656_nvfp4_fixed_sg",
+      "num_params": 132907008,
+      "median_ms": 490.9,
+      "min_ms": 465.67,
+      "mparams_per_sec": 270.74,
+      "peak_dev_mb": 4582.9,
+      "peak_rss_mb": 3004.7,
+      "quality": {
+        "mse": 4.413938313518884e-06,
+        "cosine": 0.9967336058616638,
+        "s_global": 7.992699032738095e-05
+      }
+    },
+    {
+      "stage": "dense_30b_mlp_19968x6656_nvfp4_hdiag_snap",
+      "num_params": 132907008,
+      "median_ms": 1456.38,
+      "min_ms": 1431.14,
+      "mparams_per_sec": 91.26,
+      "peak_dev_mb": 4750.3,
+      "peak_rss_mb": 3037.0,
+      "quality": {
+        "mse": 4.672736849897774e-06,
+        "cosine": 0.9963452816009521,
+        "s_global": 0.00011189778645833333
+      }
+    },
+    {
+      "stage": "dense_30b_mlp_19968x6656_mxfp4_h32",
+      "num_params": 132907008,
+      "median_ms": 204.82,
+      "min_ms": 190.2,
+      "mparams_per_sec": 648.88,
+      "peak_dev_mb": 4509.6,
+      "peak_rss_mb": 3256.6
+    },
+    {
+      "stage": "dense_30b_mlp_19968x6656_mxfp6_h32",
+      "num_params": 132907008,
+      "median_ms": 191.22,
+      "min_ms": 175.52,
+      "mparams_per_sec": 695.06,
+      "peak_dev_mb": 4541.8,
+      "peak_rss_mb": 3256.6
+    },
+    {
+      "stage": "dense_30b_mlp_19968x6656_int4_g128",
+      "num_params": 132907008,
+      "median_ms": 170.04,
+      "min_ms": 158.64,
+      "mparams_per_sec": 781.61,
+      "peak_dev_mb": 3524.3,
+      "peak_rss_mb": 3256.9
+    },
+    {
+      "stage": "dense_30b_mlp_19968x6656_fp8_row",
+      "num_params": 132907008,
+      "median_ms": 97.11,
+      "min_ms": 89.88,
+      "mparams_per_sec": 1368.56,
+      "peak_dev_mb": 3085.0,
+      "peak_rss_mb": 3510.4
+    },
+    {
+      "stage": "dense_30b_down_6656x19968_nvfp4_hdiag",
+      "num_params": 132907008,
+      "median_ms": 1449.49,
+      "min_ms": 1426.2,
+      "mparams_per_sec": 91.69,
+      "peak_dev_mb": 4750.4,
+      "peak_rss_mb": 4271.1
+    },
+    {
+      "stage": "svd_comp_rank64_6656x19968",
+      "num_params": 132907008,
+      "median_ms": 105.75,
+      "min_ms": 88.98,
+      "mparams_per_sec": 1256.8,
+      "peak_dev_mb": 3410.1,
+      "peak_rss_mb": 4271.1,
+      "quality": {
+        "initial_mse": 0.0937173143029213,
+        "final_mse": 0.0937173143029213,
+        "rel_reduction": 0.0,
+        "accepted": 0.0
+      }
+    },
+    {
+      "stage": "svd_comp_rank32_19968x6656",
+      "num_params": 132907008,
+      "median_ms": 84.31,
+      "min_ms": 68.49,
+      "mparams_per_sec": 1576.36,
+      "peak_dev_mb": 3389.4,
+      "peak_rss_mb": 4271.1,
+      "quality": {
+        "initial_mse": 0.029371852055191994,
+        "final_mse": 0.029371852055191994,
+        "rel_reduction": 0.0,
+        "accepted": 0.0
+      }
+    },
+    {
+      "stage": "dense_30b_attn_8192x6656_fp8_row",
+      "num_params": 54525952,
+      "median_ms": 37.3,
+      "min_ms": 35.83,
+      "mparams_per_sec": 1461.78,
+      "peak_dev_mb": 1456.1,
+      "peak_rss_mb": 4271.1
+    },
+    {
+      "stage": "moe_256x1024x2048_gate_up_nvfp4_e2e",
+      "num_params": 536870912,
+      "median_ms": 3564.64,
+      "min_ms": 3435.38,
+      "mparams_per_sec": 150.61,
+      "peak_dev_mb": 2148.0,
+      "peak_rss_mb": 7665.6
+    },
+    {
+      "stage": "moe_256x1024x2048_gate_up_mxfp4_h32_e2e",
+      "num_params": 536870912,
+      "median_ms": 1595.45,
+      "min_ms": 1591.26,
+      "mparams_per_sec": 336.5,
+      "peak_dev_mb": 2368.0,
+      "peak_rss_mb": 7665.6
+    },
+    {
+      "stage": "moe_256x1024x2048_gate_up_fp8_row_e2e",
+      "num_params": 536870912,
+      "median_ms": 1313.76,
+      "min_ms": 1264.79,
+      "mparams_per_sec": 408.65,
+      "peak_dev_mb": 3297.2,
+      "peak_rss_mb": 7665.6
+    },
+    {
+      "stage": "moe_256x2048x512_down_nvfp4_e2e",
+      "num_params": 268435456,
+      "median_ms": 1787.57,
+      "min_ms": 1709.37,
+      "mparams_per_sec": 150.17,
+      "peak_dev_mb": 1074.0,
+      "peak_rss_mb": 7665.6
+    },
+    {
+      "stage": "moe_256x2048x512_down_fp8_row_e2e",
+      "num_params": 268435456,
+      "median_ms": 1008.44,
+      "min_ms": 866.27,
+      "mparams_per_sec": 266.19,
+      "peak_dev_mb": 1466.2,
+      "peak_rss_mb": 7665.6
+    },
+    {
+      "stage": "gaterq_4bit_ple_1250028x128_e2e",
+      "num_params": 160003584,
+      "median_ms": 278.79,
+      "min_ms": 266.84,
+      "mparams_per_sec": 573.92,
+      "peak_dev_mb": 4163.1,
+      "peak_rss_mb": 7665.6
+    },
+    {
+      "stage": "streaming_frk1_writer_544mib",
+      "num_params": 570425344,
+      "median_ms": 1430.67,
+      "min_ms": 1046.49,
+      "mparams_per_sec": 398.71,
+      "peak_dev_mb": 0.0,
+      "peak_rss_mb": 7665.6,
+      "throughput_mb_s": 380.2
+    }
+  ]
+}

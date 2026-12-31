@@ -58,6 +58,9 @@ def _build_e3m2_tables() -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
 
 E3M2_POS_VALUES, E3M2_ALL_VALUES, E3M2_THRESHOLDS = _build_e3m2_tables()
 _DEVICE_E3M2_TABLES: dict[torch.device, torch.Tensor] = {}
+_DEVICE_E3M2_THRESHOLDS: dict[torch.device, torch.Tensor] = {}
+_DEVICE_H32_MATS: dict[Tuple[torch.device, torch.dtype], torch.Tensor] = {}
+_BLOCK_SIGNS_CACHE: dict[Tuple[int, int, str, torch.dtype], torch.Tensor] = {}
 
 
 def _get_e3m2_table(device: torch.device) -> torch.Tensor:
@@ -70,9 +73,19 @@ def _get_e3m2_table(device: torch.device) -> torch.Tensor:
     return tbl
 
 
+def _get_e3m2_thresholds(device: torch.device) -> torch.Tensor:
+    if device.type == "cpu":
+        return E3M2_THRESHOLDS
+    tbl = _DEVICE_E3M2_THRESHOLDS.get(device)
+    if tbl is None:
+        tbl = E3M2_THRESHOLDS.to(device=device)
+        _DEVICE_E3M2_THRESHOLDS[device] = tbl
+    return tbl
+
+
 def quantize_e3m2_codes(x: torch.Tensor) -> torch.Tensor:
     """Quantize float tensor to 6-bit E3M2 codes (uint8 in [0, 63])."""
-    thr = E3M2_THRESHOLDS.to(device=x.device, dtype=torch.float32)
+    thr = _get_e3m2_thresholds(x.device)
     xf = x.to(torch.float32)
     sign = (xf < 0).to(torch.uint8) << 5
     ax = xf.abs()
@@ -156,9 +169,16 @@ def hadamard32_butterfly(x: torch.Tensor) -> torch.Tensor:
 
 
 def build_h32_matrix(device: Optional[torch.device] = None, dtype: torch.dtype = torch.float32) -> torch.Tensor:
-    """Explicit 32x32 orthonormal H_32 matrix (symmetric & involutory: H_32^2 = I_32)."""
-    eye = torch.eye(32, device=device, dtype=torch.float32)
-    return hadamard32_butterfly(eye).to(dtype)
+    """Explicit 32x32 orthonormal H_32 matrix (symmetric & involutory: H_32^2 = I_32), cached per device."""
+    dev = torch.device("cpu") if device is None else torch.device(device)
+    key = (dev, dtype)
+    cached = _DEVICE_H32_MATS.get(key)
+    if cached is not None:
+        return cached
+    eye = torch.eye(32, device=torch.device("cpu"), dtype=torch.float32)
+    h32 = hadamard32_butterfly(eye).to(device=dev, dtype=dtype).contiguous()
+    _DEVICE_H32_MATS[key] = h32
+    return h32
 
 
 def generate_block_signs(
@@ -170,19 +190,28 @@ def generate_block_signs(
     """Deterministic +/-1 sign vectors s_g of shape [num_blocks, 32] (0 B storage).
 
     Uses a SplitMix64-style deterministic PRNG keyed only by `rot_seed` so CPU and
-    CUDA produce bit-identical sign vectors independent of PyTorch RNG backend.
+    CUDA/XPU produce bit-identical sign vectors independent of PyTorch RNG backend.
     """
+    dev = torch.device("cpu") if device is None else torch.device(device)
+    key = (int(num_blocks), int(rot_seed), str(dev), dtype)
+    cached = _BLOCK_SIGNS_CACHE.get(key)
+    if cached is not None:
+        return cached
     if rot_seed == 0:
-        return torch.ones((num_blocks, 32), device=device, dtype=dtype)
-    idx = torch.arange(num_blocks * 32, dtype=torch.int64)
-    # Deterministic bit-mixing (bijective splitmix-like hash in uint64 arithmetic via int64)
-    z = (idx + int(rot_seed) * 0x9E3779B9) & 0x7FFFFFFFFFFFFFFF
-    z = ((z ^ (z >> 16)) * 0x45D9F3B) & 0x7FFFFFFFFFFFFFFF
-    z = ((z ^ (z >> 16)) * 0x45D9F3B) & 0x7FFFFFFFFFFFFFFF
-    z = z ^ (z >> 16)
-    bits = (z & 1).to(dtype)
-    signs = (bits * 2.0 - 1.0).reshape(num_blocks, 32)
-    return signs.to(device=device)
+        signs = torch.ones((num_blocks, 32), device=dev, dtype=dtype)
+    else:
+        idx = torch.arange(num_blocks * 32, dtype=torch.int64)
+        # Deterministic bit-mixing (bijective splitmix-like hash in uint64 arithmetic via int64)
+        z = (idx + int(rot_seed) * 0x9E3779B9) & 0x7FFFFFFFFFFFFFFF
+        z = ((z ^ (z >> 16)) * 0x45D9F3B) & 0x7FFFFFFFFFFFFFFF
+        z = ((z ^ (z >> 16)) * 0x45D9F3B) & 0x7FFFFFFFFFFFFFFF
+        z = z ^ (z >> 16)
+        bits = (z & 1).to(dtype)
+        signs = (bits * 2.0 - 1.0).reshape(num_blocks, 32).to(device=dev).contiguous()
+    if len(_BLOCK_SIGNS_CACHE) > 64:
+        _BLOCK_SIGNS_CACHE.clear()
+    _BLOCK_SIGNS_CACHE[key] = signs
+    return signs
 
 
 def apply_block_u32(x: torch.Tensor, rot_seed: int) -> torch.Tensor:
@@ -199,6 +228,9 @@ def apply_block_u32(x: torch.Tensor, rot_seed: int) -> torch.Tensor:
     num_blocks = k // 32
     signs = generate_block_signs(num_blocks, rot_seed, device=x.device, dtype=torch.float32)
     xb = x.to(torch.float32).reshape(*x.shape[:-1], num_blocks, 32)
+    if x.device.type in ("cuda", "xpu"):
+        h32 = build_h32_matrix(device=x.device, dtype=torch.float32)
+        return torch.matmul(xb * signs, h32).reshape(*x.shape)
     return hadamard32_butterfly(xb * signs).reshape(*x.shape)
 
 
@@ -215,6 +247,9 @@ def apply_block_u32_inverse(x_rot: torch.Tensor, rot_seed: int) -> torch.Tensor:
     num_blocks = k // 32
     signs = generate_block_signs(num_blocks, rot_seed, device=x_rot.device, dtype=torch.float32)
     xb = x_rot.to(torch.float32).reshape(*x_rot.shape[:-1], num_blocks, 32)
+    if x_rot.device.type in ("cuda", "xpu"):
+        h32 = build_h32_matrix(device=x_rot.device, dtype=torch.float32)
+        return (torch.matmul(xb, h32) * signs).reshape(*x_rot.shape)
     return (hadamard32_butterfly(xb) * signs).reshape(*x_rot.shape)
 
 
@@ -307,16 +342,65 @@ def _quantize_mx_core(
     q_fn = quantize_e2m1_codes if bits == 4 else quantize_e3m2_codes
     d_fn = decode_e2m1_codes if bits == 4 else decode_e3m2_codes
     cmid_val = (MXFP4_CMID if bits == 4 else MXFP6_CMID) if c_mid is None else float(c_mid)
+    mode = FrankMode.MODE_M_MXFP4_H32 if bits == 4 else FrankMode.MODE_M_MXFP6_H32
 
-    def _run_seed(seed_val: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # Block-local 5-shuffle H_32 transform aligned 1:1 with G=32 UE8M0 blocks
-        w_rot = apply_block_u32(weight.to(torch.float32), rot_seed=seed_val)
-        blocks = w_rot.reshape(n, num_blocks, 32)
-        amax = blocks.abs().amax(dim=-1)
-        nonzero_blk = amax > 0.0
-        safe_amax = torch.where(nonzero_blk, amax, torch.ones_like(amax))
-        e0 = torch.ceil(torch.log2(safe_amax / cmid_val)).to(torch.int32)
+    use_triton = hessian_blocks is None and weight.device.type in ("cuda", "xpu")
+    if use_triton:
+        from .quant_triton import quant_triton_available, triton_quantize_mx
 
+        use_triton = quant_triton_available(weight.device)
+
+    if use_triton:
+        # Row-chunked GPU H_32 rotation + register-fused Triton Midmax & packing (peak VRAM < 450 MB!)
+        chunk_rows = max(1, min(n, max(1, 33_554_432 // max(1, k))))
+        packed_cols = (k // 2) if bits == 4 else ((3 * k) // 4)
+
+        def _run_seed_triton(seed_val: int, write_out: bool = True, write_err: bool = False):
+            out_p = torch.empty((n, packed_cols), device=weight.device, dtype=torch.uint8) if write_out else None
+            out_s = torch.empty((n, num_blocks), device=weight.device, dtype=torch.uint8) if write_out else None
+            out_e = torch.empty((n, num_blocks), device=weight.device, dtype=torch.float32) if write_err else None
+            for r0 in range(0, n, chunk_rows):
+                r1 = min(n, r0 + chunk_rows)
+                w_rot_c = apply_block_u32(weight[r0:r1], rot_seed=seed_val)
+                cp, cs, ce = triton_quantize_mx(
+                    w_rot_c, bits=bits, cmid_val=cmid_val, write_out=write_out, write_err=write_err
+                )
+                if write_out and out_p is not None and out_s is not None and cp is not None and cs is not None:
+                    out_p[r0:r1] = cp
+                    out_s[r0:r1] = cs
+                if write_err and out_e is not None and ce is not None:
+                    out_e[r0:r1] = ce
+                del w_rot_c, cp, cs, ce
+            return out_e, out_s, out_p
+
+        if rf is not None and rot_seed != 0 and fisher_seed_candidates > 1 and int(fusion_group) == 0:
+            best_obj = float("inf")
+            chosen_seed = rot_seed
+            for offset in range(int(fisher_seed_candidates)):
+                cand_seed = int(rot_seed) + offset
+                err_mat, _, _ = _run_seed_triton(cand_seed, write_out=False, write_err=True)
+                assert err_mat is not None
+                obj = float((err_mat.sum(dim=-1) * rf).sum().item())
+                if obj < best_obj:
+                    best_obj = obj
+                    chosen_seed = cand_seed
+            rot_seed = chosen_seed
+        _, best_scale_codes, packed = _run_seed_triton(rot_seed, write_out=True, write_err=False)
+        assert best_scale_codes is not None and packed is not None
+        return MXTensor(
+            w_packed=packed.contiguous(),
+            w_scales=best_scale_codes.contiguous(),
+            shape=(n, k),
+            rot_seed=rot_seed,
+            bits=bits,
+            fusion_group=fusion_group,
+            mode=mode,
+        )
+
+    chunk_rows = max(1, min(n, max(1, 16_777_216 // max(1, k))))
+    packed_cols = (k // 2) if bits == 4 else ((3 * k) // 4)
+
+    def _run_seed(seed_val: int, need_codes: bool = True) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         h_rot_blk: Optional[torch.Tensor] = None
         if hessian_blocks is not None:
             assert_finite_weight(hessian_blocks, "hessian_blocks")
@@ -325,77 +409,151 @@ def _quantize_mx_core(
                     f"hessian_blocks must have shape ({num_blocks}, 32, 32), got {tuple(hessian_blocks.shape)}"
                 )
             if seed_val != 0:
-                h32 = build_h32_matrix(device=w_rot.device, dtype=torch.float32)
-                signs = generate_block_signs(num_blocks, seed_val, device=w_rot.device, dtype=torch.float32)
+                h32 = build_h32_matrix(device=weight.device, dtype=torch.float32)
+                signs = generate_block_signs(num_blocks, seed_val, device=weight.device, dtype=torch.float32)
                 u_g = signs.unsqueeze(-1) * h32.unsqueeze(0)
-                hb = hessian_blocks.to(device=w_rot.device, dtype=torch.float32)
+                hb = hessian_blocks.to(device=weight.device, dtype=torch.float32)
                 h_rot_blk = torch.einsum("bji,bjk,bkl->bil", u_g, hb, u_g)
             else:
-                h_rot_blk = hessian_blocks.to(device=w_rot.device, dtype=torch.float32)
+                h_rot_blk = hessian_blocks.to(device=weight.device, dtype=torch.float32)
 
-        best_err = torch.full((n, num_blocks), float("inf"), device=w_rot.device, dtype=torch.float32)
-        best_scale_codes = torch.zeros((n, num_blocks), device=w_rot.device, dtype=torch.uint8)
-        best_q_codes = torch.zeros((n, num_blocks, 32), device=w_rot.device, dtype=torch.uint8)
+        out_err = torch.empty((n, num_blocks), device=weight.device, dtype=torch.float32)
+        out_sc = torch.empty((n, num_blocks), device=weight.device, dtype=torch.uint8)
+        out_packed = torch.empty((n, packed_cols), device=weight.device, dtype=torch.uint8) if need_codes else None
 
-        # Midmax refinement over {e0 - 1, e0, e0 + 1}
-        for delta in (-1, 0, 1):
-            cand_codes = encode_ue8m0(e0 + delta)
-            cand_codes = torch.where(nonzero_blk, cand_codes, torch.zeros_like(cand_codes))
-            cand_scales = decode_ue8m0(cand_codes)
-            safe_s = torch.where(nonzero_blk, cand_scales, torch.ones_like(cand_scales)).unsqueeze(-1)
+        for r0 in range(0, n, chunk_rows):
+            r1 = min(n, r0 + chunk_rows)
+            w_rot_c = apply_block_u32(weight[r0:r1].to(torch.float32), rot_seed=seed_val)
+            blk_c = w_rot_c.reshape(r1 - r0, num_blocks, 32)
+            amax_c = blk_c.abs().amax(dim=-1)
+            nz_c = amax_c > 0.0
+            safe_amax = torch.where(nz_c, amax_c, torch.ones_like(amax_c))
+            e0 = torch.ceil(torch.log2(safe_amax / cmid_val)).to(torch.int32)
 
-            q_codes = q_fn(blocks / safe_s)
-            q_codes = torch.where(nonzero_blk.unsqueeze(-1), q_codes, torch.zeros_like(q_codes))
-            w_hat = d_fn(q_codes) * cand_scales.unsqueeze(-1)
-            diff = blocks - w_hat
+            best_err = torch.full((r1 - r0, num_blocks), float("inf"), device=weight.device, dtype=torch.float32)
+            best_sc = torch.zeros((r1 - r0, num_blocks), device=weight.device, dtype=torch.uint8)
+            has_best = torch.zeros((r1 - r0, num_blocks), device=weight.device, dtype=torch.bool)
 
-            if h_rot_blk is not None:
-                hd = torch.einsum("nbi,bij->nbj", diff, h_rot_blk)
-                err = (diff * hd).sum(dim=-1)
-            else:
-                err = (diff * diff).sum(dim=-1)
+            for delta in (-1, 0, 1):
+                cand_codes = encode_ue8m0(e0 + delta)
+                cand_codes = torch.where(nz_c, cand_codes, torch.zeros_like(cand_codes))
+                cand_scales = decode_ue8m0(cand_codes, validate=False)
+                safe_s = torch.where(nz_c, cand_scales, torch.ones_like(cand_scales)).unsqueeze(-1)
 
-            improved = err < best_err
-            best_err = torch.where(improved, err, best_err)
-            best_scale_codes = torch.where(improved, cand_codes, best_scale_codes)
-            best_q_codes = torch.where(improved.unsqueeze(-1), q_codes, best_q_codes)
+                q_codes = q_fn(blk_c / safe_s)
+                q_codes = torch.where(nz_c.unsqueeze(-1), q_codes, torch.zeros_like(q_codes))
+                w_hat = d_fn(q_codes) * cand_scales.unsqueeze(-1)
+                diff = blk_c - w_hat
 
-        return best_err, best_scale_codes, best_q_codes
+                if h_rot_blk is not None:
+                    hd = torch.einsum("nbi,bij->nbj", diff, h_rot_blk)
+                    err = (diff * hd).sum(dim=-1)
+                else:
+                    err = (diff * diff).sum(dim=-1)
 
-    # When row_fisher is supplied with a nonzero rot_seed and NOT part of a fused projection group
-    # (fusion_group == 0), pick the best block-local H_32 sign seed minimizing Fisher-weighted error
-    # D_G[i] * err[i] (+0 B runtime cost!). Fused groups (qkv_proj / gate_up_proj) MUST share one
-    # identical rot_seed across all members so vLLM attaches pre-quantized payloads with zero requant.
+                improved = (err < best_err) | (~has_best)
+                best_err = torch.where(improved, err, best_err)
+                best_sc = torch.where(improved, cand_codes, best_sc)
+                has_best = has_best | improved
+
+            out_err[r0:r1] = best_err
+            out_sc[r0:r1] = best_sc
+            if need_codes and out_packed is not None:
+                bs = decode_ue8m0(best_sc, validate=False)
+                safe_bs = torch.where(nz_c, bs, torch.ones_like(bs)).unsqueeze(-1)
+                qc_final = q_fn(blk_c / safe_bs)
+                qc_final = torch.where(nz_c.unsqueeze(-1), qc_final, torch.zeros_like(qc_final))
+                flat_q = qc_final.reshape(r1 - r0, k)
+                out_packed[r0:r1] = pack_nibbles(flat_q) if bits == 4 else pack_fp6(flat_q)
+
+        return out_err, out_sc, out_packed
+
     if rf is not None and rot_seed != 0 and fisher_seed_candidates > 1 and int(fusion_group) == 0:
         best_obj = float("inf")
         chosen_seed = rot_seed
-        best_scale_codes = None
-        best_q_codes = None
         for offset in range(int(fisher_seed_candidates)):
             cand_seed = int(rot_seed) + offset
-            err_mat, sc, qc = _run_seed(cand_seed)
+            err_mat, _, _ = _run_seed(cand_seed, need_codes=False)
             obj = float((err_mat.sum(dim=-1) * rf).sum().item())
             if obj < best_obj:
                 best_obj = obj
                 chosen_seed = cand_seed
-                best_scale_codes = sc
-                best_q_codes = qc
-        assert best_scale_codes is not None and best_q_codes is not None
         rot_seed = chosen_seed
-    else:
-        _, best_scale_codes, best_q_codes = _run_seed(rot_seed)
-
-    flat_q = best_q_codes.reshape(n, k)
-    packed = pack_nibbles(flat_q) if bits == 4 else pack_fp6(flat_q)
-    mode = FrankMode.MODE_M_MXFP4_H32 if bits == 4 else FrankMode.MODE_M_MXFP6_H32
+    _, best_scale_codes, packed = _run_seed(rot_seed, need_codes=True)
+    assert packed is not None
     return MXTensor(
-        w_packed=packed,
+        w_packed=packed.contiguous(),
         w_scales=best_scale_codes.contiguous(),
         shape=(n, k),
         rot_seed=rot_seed,
         bits=bits,
         fusion_group=fusion_group,
         mode=mode,
+    )
+
+
+def quantize_mxfp4_3d_moe(
+    weight_3d: torch.Tensor,
+    *,
+    rot_seed: int = 1337,
+    device: Optional[torch.device] = None,
+    chunk_experts: Optional[int] = None,
+) -> MXTensor:
+    """Fast GPU-batched 3D packed MoE `[E, N, K]` MXFP4+H_32 quantizer (GPU isfinite + zero torch.cat)."""
+    from .mode_n import _gpu_chunk_experts
+
+    if not isinstance(weight_3d, torch.Tensor):
+        raise TypeError(f"weight_3d must be a torch.Tensor, got {type(weight_3d).__name__}")
+    if weight_3d.numel() == 0:
+        raise ValueError(f"weight_3d must be non-empty, got shape {tuple(weight_3d.shape)}")
+    if weight_3d.ndim != 3:
+        raise ValueError(f"Expected 3D MoE tensor [E, N, K], got {tuple(weight_3d.shape)}")
+    e_cnt, n_out, k_in = int(weight_3d.shape[0]), int(weight_3d.shape[1]), int(weight_3d.shape[2])
+    assert_nested_group_geometry(k_in, group_size=16, superblock_size=32)
+
+    dev = weight_3d.device if device is None else device
+    total_rows = e_cnt * n_out
+    w2d_src = weight_3d.detach().reshape(total_rows, k_in)
+    if chunk_experts is None:
+        chunk_e = _gpu_chunk_experts(dev, e_cnt, n_out, k_in, w2d_src.element_size())
+    else:
+        chunk_e = max(1, min(e_cnt, int(chunk_experts)))
+
+    if chunk_e == e_cnt and dev.type in ("cuda", "xpu"):
+        w_dev = w2d_src.to(device=dev)
+        qt = quantize_mxfp4(w_dev, rot_seed=int(rot_seed), fusion_group=0)
+        out = MXTensor(
+            w_packed=qt.w_packed.to("cpu").contiguous(),
+            w_scales=qt.w_scales.to("cpu").contiguous(),
+            shape=(total_rows, k_in),
+            rot_seed=qt.rot_seed,
+            bits=4,
+            fusion_group=0,
+            mode=FrankMode.MODE_M_MXFP4_H32,
+        )
+        del w_dev, qt
+        return out
+
+    w_p_all = torch.empty((total_rows, k_in // 2), dtype=torch.uint8)
+    w_s_all = torch.empty((total_rows, k_in // 32), dtype=torch.uint8)
+    for e0 in range(0, e_cnt, chunk_e):
+        e1 = min(e_cnt, e0 + chunk_e)
+        r0 = e0 * n_out
+        r1 = e1 * n_out
+        wc = w2d_src[r0:r1].to(device=dev)
+        qc = quantize_mxfp4(wc, rot_seed=int(rot_seed), fusion_group=0)
+        w_p_all[r0:r1].copy_(qc.w_packed.to("cpu"))
+        w_s_all[r0:r1].copy_(qc.w_scales.to("cpu"))
+        del wc, qc
+
+    return MXTensor(
+        w_packed=w_p_all,
+        w_scales=w_s_all,
+        shape=(total_rows, k_in),
+        rot_seed=int(rot_seed),
+        bits=4,
+        fusion_group=0,
+        mode=FrankMode.MODE_M_MXFP4_H32,
     )
 
 

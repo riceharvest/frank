@@ -21,12 +21,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+import queue
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 import hashlib
 import json
 import math
 import shutil
 import struct
+import threading
 import torch
 
 from .laws import (
@@ -64,12 +66,23 @@ _DTYPE_TO_STR: Dict[torch.dtype, str] = {
 _STR_TO_DTYPE: Dict[str, torch.dtype] = {v: k for k, v in _DTYPE_TO_STR.items()}
 
 
-def _tensor_to_bytes(t: torch.Tensor) -> bytes:
-    """Serialize any contiguous tensor to raw little-endian bytes safely (including bfloat16)."""
+def _tensor_to_memoryview(t: torch.Tensor) -> Tuple[memoryview, torch.Tensor]:
+    """Zero-copy contiguous little-endian byte memoryview of a CPU tensor (including bfloat16).
+
+    Returns `(mv, owner_tensor)` so the underlying tensor storage stays alive while `mv` is used.
+    """
     tc = t.detach().to("cpu").contiguous()
     if tc.dtype == torch.bfloat16:
-        return tc.view(torch.uint16).numpy().tobytes()
-    return tc.numpy().tobytes()
+        arr = tc.view(torch.uint16).numpy()
+    else:
+        arr = tc.numpy()
+    return memoryview(arr).cast("B"), tc
+
+
+def _tensor_to_bytes(t: torch.Tensor) -> bytes:
+    """Serialize any contiguous tensor to raw little-endian bytes safely (including bfloat16)."""
+    mv, _owner = _tensor_to_memoryview(t)
+    return mv.tobytes()
 
 
 def _bytes_to_tensor(raw: memoryview, dtype_str: str, shape: Sequence[int]) -> torch.Tensor:
@@ -829,8 +842,9 @@ def save_frk1(
                 t_pad += pad
                 total_blob_pad += pad
 
-            raw = _tensor_to_bytes(b.tensor)
-            payload_hasher.update(raw)
+            mv, _owner = _tensor_to_memoryview(b.tensor)
+            nbytes = len(mv)
+            payload_hasher.update(mv)
             blob_descs.append({
                 "name": b.name,
                 "kind": b.kind,
@@ -838,18 +852,18 @@ def save_frk1(
                 "shape": [int(d) for d in b.tensor.shape],
                 "alignment": int(b.alignment),
                 "rel_offset": int(rel_cursor),
-                "nbytes": int(len(raw)),
+                "nbytes": int(nbytes),
             })
-            rel_cursor += len(raw)
+            rel_cursor += nbytes
             if b.kind == "weight":
-                t_w += len(raw)
-                total_w_bytes += len(raw)
+                t_w += nbytes
+                total_w_bytes += nbytes
             elif b.kind == "scale":
-                t_s += len(raw)
-                total_s_bytes += len(raw)
+                t_s += nbytes
+                total_s_bytes += nbytes
             else:
-                t_m += len(raw)
-                total_m_bytes += len(raw)
+                t_m += nbytes
+                total_m_bytes += nbytes
 
         l_params = 1
         for d in rec.logical_shape:
@@ -913,9 +927,9 @@ def save_frk1(
                 if pad > 0:
                     fh.write(b"\x00" * pad)
                     cur = aligned
-                raw = _tensor_to_bytes(b.tensor)
-                fh.write(raw)
-                cur += len(raw)
+                mv, _owner = _tensor_to_memoryview(b.tensor)
+                fh.write(mv)
+                cur += len(mv)
         assert cur == payload_len
 
     per_tensor_reports = tuple(
@@ -964,26 +978,35 @@ def save_frk1(
 
 
 class StreamingFRK1Writer:
-    """True O(1 tensor) RAM streaming FRK1 container writer.
+    """True O(1 tensor) RAM streaming FRK1 container writer with zero-copy I/O & optional async overlap.
 
-    Streams aligned tensor payloads directly into a temporary staging file while
-    computing SHA-256 on the fly, then assembles the final FRK1 file (preamble +
-    canonical JSON header + padding + copied payload) without ever holding more
-    than a single tensor or an 8 MiB copy buffer in RAM.
+    Streams aligned tensor payloads directly into `path` (when `reserve_header_bytes > 0`)
+    or a staging file while computing SHA-256 on the fly using zero-copy memoryviews.
+    When `async_write=True` (default), a single bounded-queue background thread overlaps
+    SHA-256 hashing and disk writes with GPU quantization while strictly capping in-flight
+    RAM to at most `max_queue_items` tensors (default 4).
     """
 
-    def __init__(self, path: Union[str, Path], *, reserve_header_bytes: int = 0) -> None:
+    def __init__(
+        self,
+        path: Union[str, Path],
+        *,
+        reserve_header_bytes: int = 0,
+        async_write: bool = True,
+        max_queue_items: int = 4,
+    ) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._reserve_header = _align_up(int(reserve_header_bytes), 4096) if int(reserve_header_bytes) > 0 else 0
         self._tmp_path = self.path.with_name(self.path.name + ".payload.tmp")
+        buf_sz = 4 * 1024 * 1024
         if self._reserve_header > 0:
             # Zero-copy streaming: reserve aligned header slot at offset 0 and write payload directly
             # into `self.path` (0 B duplicate temp disk usage, ~2 ms finalize on 30-70B models!).
-            self._fh = self.path.open("w+b")
+            self._fh = self.path.open("w+b", buffering=buf_sz)
             self._fh.seek(self._reserve_header)
         else:
-            self._fh = self._tmp_path.open("wb")
+            self._fh = self._tmp_path.open("wb", buffering=buf_sz)
         self._payload_hasher = hashlib.sha256()
         self._rel_cursor = 0
         self._max_align = DEFAULT_ALIGNMENT
@@ -998,6 +1021,129 @@ class StreamingFRK1Writer:
         self._closed = False
         self._finalized = False
 
+        self._async_write = bool(async_write)
+        self._write_q: Optional["queue.Queue[Optional[Tuple[int, torch.Tensor]]]"] = None
+        self._hash_q: Optional["queue.Queue[Optional[Tuple[int, torch.Tensor]]]"] = None
+        self._worker: Optional[threading.Thread] = None
+        self._hash_worker: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
+        self._worker_exc: Optional[BaseException] = None
+        if self._async_write:
+            q_depth = max(1, int(max_queue_items))
+            self._write_q = queue.Queue(maxsize=q_depth)
+            self._hash_q = queue.Queue(maxsize=q_depth)
+            self._worker = threading.Thread(
+                target=self._writer_loop,
+                name=f"frk1-writer-{self.path.name}",
+                daemon=True,
+            )
+            self._hash_worker = threading.Thread(
+                target=self._hasher_loop,
+                name=f"frk1-hasher-{self.path.name}",
+                daemon=True,
+            )
+            self._worker.start()
+            self._hash_worker.start()
+
+    @staticmethod
+    def _drain_queue(q: Optional["queue.Queue[Any]"]) -> None:
+        if q is None:
+            return
+        while True:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                break
+
+    def _safe_put(
+        self,
+        q: "queue.Queue[Optional[Tuple[int, torch.Tensor]]]",
+        worker: Optional[threading.Thread],
+        item: Optional[Tuple[int, torch.Tensor]],
+        *,
+        raise_on_err: bool = True,
+    ) -> bool:
+        """Bounded-timeout put that never deadlocks if a worker crashes or stops early."""
+        while True:
+            if self._worker_exc is not None or self._stop_event.is_set():
+                if raise_on_err:
+                    self._join_worker(raise_exc=True)
+                return False
+            if worker is None or not worker.is_alive():
+                if raise_on_err and self._worker_exc is not None:
+                    self._join_worker(raise_exc=True)
+                return False
+            try:
+                q.put(item, timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+
+    def _writer_loop(self) -> None:
+        assert self._write_q is not None
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    item = self._write_q.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
+                pad, tensor_cpu = item
+                if pad > 0:
+                    self._fh.write(b"\x00" * pad)
+                mv, _owner = _tensor_to_memoryview(tensor_cpu)
+                self._fh.write(mv)
+                del mv, _owner, tensor_cpu, item
+        except BaseException as exc:
+            if self._worker_exc is None:
+                self._worker_exc = exc
+            self._stop_event.set()
+            self._drain_queue(self._write_q)
+
+    def _hasher_loop(self) -> None:
+        assert self._hash_q is not None
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    item = self._hash_q.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
+                pad, tensor_cpu = item
+                if pad > 0:
+                    self._payload_hasher.update(b"\x00" * pad)
+                mv, _owner = _tensor_to_memoryview(tensor_cpu)
+                self._payload_hasher.update(mv)
+                del mv, _owner, tensor_cpu, item
+        except BaseException as exc:
+            if self._worker_exc is None:
+                self._worker_exc = exc
+            self._stop_event.set()
+            self._drain_queue(self._hash_q)
+
+    def _join_worker(self, *, raise_exc: bool = True) -> None:
+        if not raise_exc or self._worker_exc is not None:
+            self._stop_event.set()
+            self._drain_queue(self._write_q)
+            self._drain_queue(self._hash_q)
+        else:
+            if self._write_q is not None:
+                self._safe_put(self._write_q, self._worker, None, raise_on_err=False)
+            if self._hash_q is not None:
+                self._safe_put(self._hash_q, self._hash_worker, None, raise_on_err=False)
+        if self._worker is not None:
+            self._worker.join()
+            self._worker = None
+        if self._hash_worker is not None:
+            self._hash_worker.join()
+            self._hash_worker = None
+        if raise_exc and self._worker_exc is not None:
+            exc = self._worker_exc
+            self._worker_exc = None
+            raise exc
+
     def __enter__(self) -> "StreamingFRK1Writer":
         return self
 
@@ -1007,6 +1153,7 @@ class StreamingFRK1Writer:
     def close(self) -> None:
         if not self._closed:
             try:
+                self._join_worker(raise_exc=False)
                 self._fh.close()
             finally:
                 self._closed = True
@@ -1020,6 +1167,8 @@ class StreamingFRK1Writer:
         """Append one tensor/quantized object directly to the staged payload file."""
         if self._closed or self._finalized:
             raise RuntimeError("StreamingFRK1Writer is already closed or finalized")
+        if self._worker_exc is not None:
+            self._join_worker(raise_exc=True)
         rec = to_frk1_record(name, obj)
         blob_descs = []
         t_w = t_s = t_m = t_pad = 0
@@ -1032,35 +1181,43 @@ class StreamingFRK1Writer:
             aligned = _align_up(self._rel_cursor, b.alignment)
             pad = aligned - self._rel_cursor
             if pad > 0:
-                zeros = b"\x00" * pad
-                self._fh.write(zeros)
-                self._payload_hasher.update(zeros)
                 self._rel_cursor = aligned
                 t_pad += pad
                 self._total_blob_pad += pad
 
-            raw = _tensor_to_bytes(b.tensor)
-            self._fh.write(raw)
-            self._payload_hasher.update(raw)
+            t_cpu = b.tensor.detach().to("cpu").contiguous()
+            nbytes = int(t_cpu.numel()) * int(t_cpu.element_size())
+            if self._async_write and self._write_q is not None and self._hash_q is not None:
+                self._safe_put(self._write_q, self._worker, (pad, t_cpu), raise_on_err=True)
+                self._safe_put(self._hash_q, self._hash_worker, (pad, t_cpu), raise_on_err=True)
+            else:
+                if pad > 0:
+                    zeros = b"\x00" * pad
+                    self._fh.write(zeros)
+                    self._payload_hasher.update(zeros)
+                mv, _owner = _tensor_to_memoryview(t_cpu)
+                self._fh.write(mv)
+                self._payload_hasher.update(mv)
+
             blob_descs.append({
                 "name": b.name,
                 "kind": b.kind,
-                "dtype": _DTYPE_TO_STR[b.tensor.dtype],
-                "shape": [int(d) for d in b.tensor.shape],
+                "dtype": _DTYPE_TO_STR[t_cpu.dtype],
+                "shape": [int(d) for d in t_cpu.shape],
                 "alignment": int(b.alignment),
                 "rel_offset": int(self._rel_cursor),
-                "nbytes": int(len(raw)),
+                "nbytes": int(nbytes),
             })
-            self._rel_cursor += len(raw)
+            self._rel_cursor += nbytes
             if b.kind == "weight":
-                t_w += len(raw)
-                self._total_w_bytes += len(raw)
+                t_w += nbytes
+                self._total_w_bytes += nbytes
             elif b.kind == "scale":
-                t_s += len(raw)
-                self._total_s_bytes += len(raw)
+                t_s += nbytes
+                self._total_s_bytes += nbytes
             else:
-                t_m += len(raw)
-                self._total_m_bytes += len(raw)
+                t_m += nbytes
+                self._total_m_bytes += nbytes
 
         l_params = 1
         for d in rec.logical_shape:
@@ -1097,10 +1254,11 @@ class StreamingFRK1Writer:
         self._per_tensor_stats.append((rec.name, rec.mode.name, l_params, t_w, t_s, t_m, t_pad))
 
     def finalize(self, metadata: Optional[Mapping[str, Any]] = None) -> ByteAccountingReport:
-        """Validate laws, write preamble + header + staged payload to `self.path`, and clean up."""
+        """Validate laws, join async writer, write preamble + header to `self.path`, and clean up."""
         if self._finalized:
             raise RuntimeError("StreamingFRK1Writer.finalize() already called")
         try:
+            self._join_worker(raise_exc=True)
             self._fh.flush()
             self._fh.close()
             self._closed = True
@@ -1276,15 +1434,44 @@ def make_fp8_row_frk1_record(
     weight: torch.Tensor,
     role: str = "fp8_protected",
     extra_meta: Optional[Mapping[str, Any]] = None,
+    device: Optional[torch.device] = None,
 ) -> FRK1TensorRecord:
-    """Store a 2D weight in portable signed E4M3FN FP8 + FP32 row scales (Law 5 >=FP8)."""
+    """Store a 2D weight in portable signed E4M3FN FP8 + FP32 row scales (Law 5 >=FP8).
+
+    Supports chunked BF16/FP16-direct GPU quantization when `device` is supplied so giant
+    3D-reshaped MoE tensors (e.g. [256*1024, 2048]) transfer BF16 directly without a 2+ GiB FP32 cast.
+    """
     from .zipf_mckp import _quantize_signed_e4m3_rows
 
     if weight.ndim != 2:
         return make_raw_frk1_record(name, weight, role=role, extra_meta=extra_meta)
-    w_fp8, row_scales = _quantize_signed_e4m3_rows(weight.detach())
-    w_fp8 = w_fp8.to("cpu").contiguous()
-    row_scales = row_scales.to("cpu").contiguous()
+    n, k = int(weight.shape[0]), int(weight.shape[1])
+    w_src = weight.detach()
+    if device is not None and device.type in ("cuda", "xpu") and w_src.device.type == "cpu":
+        # Chunked BF16/FP16 transfer -> fused Triton FP8 -> pre-allocated CPU output (zero FP32 bloat!)
+        elem_b = w_src.element_size()
+        target_b = 512 * 1024 * 1024
+        chunk_rows = max(1, min(n, target_b // max(1, k * elem_b)))
+        if chunk_rows >= n:
+            w_dev = w_src.to(device=device)
+            p_d, s_d = _quantize_signed_e4m3_rows(w_dev)
+            w_fp8 = p_d.to("cpu").contiguous()
+            row_scales = s_d.to("cpu").contiguous()
+            del w_dev, p_d, s_d
+        else:
+            w_fp8 = torch.empty((n, k), dtype=torch.uint8)
+            row_scales = torch.empty((n,), dtype=torch.float32)
+            for r0 in range(0, n, chunk_rows):
+                r1 = min(n, r0 + chunk_rows)
+                wc = w_src[r0:r1].to(device=device)
+                p_c, s_c = _quantize_signed_e4m3_rows(wc)
+                w_fp8[r0:r1].copy_(p_c.to("cpu"))
+                row_scales[r0:r1].copy_(s_c.to("cpu"))
+                del wc, p_c, s_c
+    else:
+        w_fp8, row_scales = _quantize_signed_e4m3_rows(w_src)
+        w_fp8 = w_fp8.to("cpu").contiguous()
+        row_scales = row_scales.to("cpu").contiguous()
     meta = {
         "storage": "fp8_row",
         "role": str(role),
@@ -1294,7 +1481,7 @@ def make_fp8_row_frk1_record(
     return FRK1TensorRecord(
         name=name,
         mode=FrankMode.FP8_BLK128,
-        logical_shape=(int(weight.shape[0]), int(weight.shape[1])),
+        logical_shape=(n, k),
         blobs=[
             FRK1BlobSpec("w_fp8", w_fp8, "weight", DEFAULT_ALIGNMENT),
             FRK1BlobSpec("w_scales", row_scales, "scale", DEFAULT_ALIGNMENT),

@@ -284,6 +284,7 @@ def _cmd_quantize(ns: argparse.Namespace) -> int:
         max_batch_m=int(ns.max_batch_m),
         rot_seed=int(ns.rot_seed),
         calib_data=ns.calib_data,
+        calib_cache=ns.calib_cache,
         calib_max_samples=int(ns.calib_samples),
         calib_seq_len=int(ns.calib_seq_len),
         polish_steps=int(ns.polish_steps),
@@ -334,6 +335,7 @@ def _cmd_ladder_build(ns: argparse.Namespace) -> int:
         target_ctx=target_ctx,
         calib_mode=ns.calib_mode,
         calib_data=ns.calib_data,
+        calib_cache=ns.calib_cache,
         push_hf_prefix=ns.push_hf_prefix,
         push_hf_repo=ns.push_hf_repo,
         cleanup_after_upload=bool(ns.cleanup_after_upload),
@@ -461,6 +463,11 @@ def build_frank_parser() -> argparse.ArgumentParser:
         default=None,
         help="Path to domain-specific agentic/reasoning traces (.jsonl or .txt) for Path B calibration/imatrix",
     )
+    p_q.add_argument(
+        "--calib-cache",
+        default=None,
+        help="Reusable cache directory for sensitivity scores & Path-B calibration stats (avoids re-scanning BF16 models)",
+    )
     p_q.add_argument("--calib-samples", type=int, default=8, help="Max calibration samples for --calib-mode full")
     p_q.add_argument("--calib-seq-len", type=int, default=128, help="Calibration sequence length")
     p_q.add_argument("--polish-steps", type=int, default=40, help="+0 B Forward-KL polish steps")
@@ -527,6 +534,7 @@ def build_frank_parser() -> argparse.ArgumentParser:
     p_lb.add_argument("--ctx", default="max", help="Target context length (integer or 'max')")
     p_lb.add_argument("--calib-mode", choices=("online", "full"), default="online")
     p_lb.add_argument("--calib-data", default=None)
+    p_lb.add_argument("--calib-cache", default=None, help="Reusable calibration + sensitivity cache directory")
     p_lb.add_argument("--push-hf-prefix", default=None, help="Optional per-tier HF repo prefix (e.g. user/Model-Frank)")
     p_lb.add_argument("--push-hf-repo", default=None, help="Single HF repo ID hosting all tiers as branches (48gb/32gb/24gb/16gb)")
     p_lb.add_argument("--cleanup-after-upload", action="store_true", help="Delete each local tier directory right after HF upload")

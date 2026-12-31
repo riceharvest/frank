@@ -551,7 +551,8 @@ def _compute_gpu_weight_bytes(
 
     gpu_int_frac = 1.0 - max(0.0, min(0.85, float(cold_moe_cpu_offload_frac))) if profile.is_moe else 1.0
 
-    attn_b = int(round(profile.attn_params * BYTES_PER_PARAM[regime.attn_precision]))
+    attn_bpp = BYTES_PER_PARAM.get(regime.attn_precision, BYTES_PER_PARAM[regime.base_mode])
+    attn_b = int(round(profile.attn_params * attn_bpp))
     spine_b = int(round(profile.spine_fp8_params * BYTES_PER_PARAM[regime.spine_codec])) + int(
         round(profile.spine_bf16_params * BYTES_PER_PARAM["bf16"])
     )
@@ -1147,22 +1148,27 @@ def build_hf_ladder_release(
     target_ctx: Optional[int] = None,
     calib_mode: str = "online",
     calib_data: Optional[str | Path] = None,
+    calib_cache: Optional[str | Path] = None,
     push_hf_prefix: Optional[str] = None,
     push_hf_repo: Optional[str] = None,
     cleanup_after_upload: bool = False,
+    single_pass: Optional[bool] = None,
     device: str = "auto",
     dtype: Any = None,
     verbose: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Quantize every feasible VRAM tier one at a time, generate HF cards, and optionally upload & cleanup.
+    """Quantize every feasible VRAM tier, generate HF cards, and optionally upload & cleanup.
 
-    Pass `push_hf_repo="user/Model-Frank"` to publish ALL tiers cleanly as branches (`48gb`, `32gb`,
-    `24gb`, `16gb`) inside a single HuggingFace repo (install/serve via `--revision <tier>`), or
-    `push_hf_prefix` for separate per-tier repos.
+    When `single_pass=True` (default whenever `len(feasible) > 1` and `not cleanup_after_upload`),
+    runs calibration & layer sensitivity ranking ONCE and streams the BF16 checkpoint ONCE while
+    deduplicating shared quantized tensors (PLE shards, spine, attention, matching MoE/MLP codecs)
+    across all tiers simultaneously! When `cleanup_after_upload=True`, still reuses a shared
+    `calib_cache` so sensitivity ranking + calibration run only ONCE across all tiers.
     """
     import shutil
+    import tempfile
     import torch
-    from .hf_quantize import quantize_hf_model
+    from .hf_quantize import quantize_hf_model, quantize_hf_model_multi_tier
 
     eff_dtype = torch.bfloat16 if dtype is None else dtype
     root = Path(out_root)
@@ -1179,66 +1185,106 @@ def build_hf_ladder_release(
         if push_hf_repo:
             api.create_repo(repo_id=push_hf_repo, repo_type="model", exist_ok=True)
 
-    for rec in recipes:
-        if not rec.feasible:
-            results.append({"tier": rec.tier_label, "feasible": False, "notes": rec.notes})
-            continue
-        branch_name = rec.tier_label.lower()
-        tier_dir = root / f"{slug}-Frank-{rec.tier_label}"
-        rep = quantize_hf_model(
-            model_or_path,
-            tier_dir,
-            target_vram_gb=rec.vram_gb,
-            target_ctx=rec.achieved_ctx,
-            calib_mode=calib_mode,
-            calib_data=calib_data,
-            device=device,
-            dtype=eff_dtype,
-            streaming=True,
-            verbose=verbose,
-        )
-        repo_id = push_hf_repo or (
-            f"{push_hf_prefix}-{rec.tier_label}" if push_hf_prefix else f"{slug}-Frank-{rec.tier_label}"
-        )
-        rev = branch_name if push_hf_repo else "main"
-        card = render_hf_ladder_card(
-            rec,
-            repo_id=repo_id,
-            base_model_id=str(model_or_path),
-            all_tiers=recipes,
-            revision=(branch_name if push_hf_repo else None),
-        )
-        (tier_dir / "README.md").write_text(card, encoding="utf-8")
-        uploaded_url = None
-        if api is not None:
-            if push_hf_repo:
-                # Upload each tier into a visible self-contained `<tier>/` subfolder on `main`
-                # so every tier is immediately visible in the HF Files tab and individually downloadable!
-                api.upload_folder(
-                    folder_path=str(tier_dir),
-                    path_in_repo=branch_name,
-                    repo_id=repo_id,
-                    repo_type="model",
-                    revision="main",
-                    commit_message=f"Add Frank {rec.tier_label} VRAM tier ({rec.regime_name}, {rep.byte_report.effective_bpw:.2f} bpw)",
-                )
-                uploaded_url = f"https://huggingface.co/{repo_id}/tree/main/{branch_name}"
+    feasible_recs = [r for r in recipes if r.feasible]
+    use_single_pass = (
+        bool(single_pass)
+        if single_pass is not None
+        else (len(feasible_recs) > 1 and not cleanup_after_upload)
+    )
+
+    tmp_cache_ctx = None
+    eff_calib_cache = Path(calib_cache) if calib_cache is not None else None
+    if eff_calib_cache is None and len(feasible_recs) > 1 and not use_single_pass:
+        tmp_cache_ctx = tempfile.TemporaryDirectory(prefix="frank_calib_cache_")
+        eff_calib_cache = Path(tmp_cache_ctx.name)
+
+    try:
+        reports_by_tier: Dict[str, Any] = {}
+        if use_single_pass and feasible_recs:
+            tier_specs = [
+                {
+                    "tier_label": rec.tier_label,
+                    "out_dir": root / f"{slug}-Frank-{rec.tier_label}",
+                    "recipe": rec,
+                }
+                for rec in feasible_recs
+            ]
+            reports_by_tier = quantize_hf_model_multi_tier(
+                model_or_path,
+                tier_specs,
+                calib_mode=calib_mode,
+                calib_data=calib_data,
+                calib_cache=eff_calib_cache,
+                device=device,
+                dtype=eff_dtype,
+                verbose=verbose,
+            )
+
+        for rec in recipes:
+            if not rec.feasible:
+                results.append({"tier": rec.tier_label, "feasible": False, "notes": rec.notes})
+                continue
+            branch_name = rec.tier_label.lower()
+            tier_dir = root / f"{slug}-Frank-{rec.tier_label}"
+            if rec.tier_label in reports_by_tier:
+                rep = reports_by_tier[rec.tier_label]
             else:
-                api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
-                api.upload_folder(folder_path=str(tier_dir), repo_id=repo_id, repo_type="model")
-                uploaded_url = f"https://huggingface.co/{repo_id}"
-            if cleanup_after_upload:
-                shutil.rmtree(tier_dir, ignore_errors=True)
-        results.append(
-            {
-                "tier": rec.tier_label,
-                "branch": rev,
-                "feasible": True,
-                "out_dir": str(tier_dir),
-                "effective_bpw": round(rep.byte_report.effective_bpw, 4),
-                "total_counted_bytes": rep.byte_report.total_counted_bytes,
-                "repo_id": repo_id,
-                "uploaded_url": uploaded_url,
-            }
-        )
+                rep = quantize_hf_model(
+                    model_or_path,
+                    tier_dir,
+                    target_vram_gb=rec.vram_gb,
+                    target_ctx=rec.achieved_ctx,
+                    calib_mode=calib_mode,
+                    calib_data=calib_data,
+                    calib_cache=eff_calib_cache,
+                    device=device,
+                    dtype=eff_dtype,
+                    streaming=True,
+                    verbose=verbose,
+                )
+            repo_id = push_hf_repo or (
+                f"{push_hf_prefix}-{rec.tier_label}" if push_hf_prefix else f"{slug}-Frank-{rec.tier_label}"
+            )
+            rev = branch_name if push_hf_repo else "main"
+            card = render_hf_ladder_card(
+                rec,
+                repo_id=repo_id,
+                base_model_id=str(model_or_path),
+                all_tiers=recipes,
+                revision=(branch_name if push_hf_repo else None),
+            )
+            (tier_dir / "README.md").write_text(card, encoding="utf-8")
+            uploaded_url = None
+            if api is not None:
+                if push_hf_repo:
+                    api.upload_folder(
+                        folder_path=str(tier_dir),
+                        path_in_repo=branch_name,
+                        repo_id=repo_id,
+                        repo_type="model",
+                        revision="main",
+                        commit_message=f"Add Frank {rec.tier_label} VRAM tier ({rec.regime_name}, {rep.byte_report.effective_bpw:.2f} bpw)",
+                    )
+                    uploaded_url = f"https://huggingface.co/{repo_id}/tree/main/{branch_name}"
+                else:
+                    api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
+                    api.upload_folder(folder_path=str(tier_dir), repo_id=repo_id, repo_type="model")
+                    uploaded_url = f"https://huggingface.co/{repo_id}"
+                if cleanup_after_upload:
+                    shutil.rmtree(tier_dir, ignore_errors=True)
+            results.append(
+                {
+                    "tier": rec.tier_label,
+                    "branch": rev,
+                    "feasible": True,
+                    "out_dir": str(tier_dir),
+                    "effective_bpw": round(rep.byte_report.effective_bpw, 4),
+                    "total_counted_bytes": rep.byte_report.total_counted_bytes,
+                    "repo_id": repo_id,
+                    "uploaded_url": uploaded_url,
+                }
+            )
+    finally:
+        if tmp_cache_ctx is not None:
+            tmp_cache_ctx.cleanup()
     return results

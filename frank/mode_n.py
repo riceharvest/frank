@@ -67,7 +67,10 @@ UE4M3_TABLE = _build_ue4m3_table()  # shape [127], strictly monotonic, UE4M3_TAB
 UE4M3_MIDPOINTS = 0.5 * (UE4M3_TABLE[:-1] + UE4M3_TABLE[1:])
 
 _DEVICE_UE4M3_TABLES: Dict[torch.device, torch.Tensor] = {}
+_DEVICE_UE4M3_MIDPOINTS: Dict[torch.device, torch.Tensor] = {}
 _DEVICE_E2M1_TABLES: Dict[torch.device, torch.Tensor] = {}
+_DEVICE_E2M1_THRESHOLDS: Dict[torch.device, torch.Tensor] = {}
+_HAS_NATIVE_FP8_E4M3FN = hasattr(torch, "float8_e4m3fn")
 
 
 def _get_ue4m3_table(device: torch.device) -> torch.Tensor:
@@ -77,6 +80,16 @@ def _get_ue4m3_table(device: torch.device) -> torch.Tensor:
     if tbl is None:
         tbl = UE4M3_TABLE.to(device=device)
         _DEVICE_UE4M3_TABLES[device] = tbl
+    return tbl
+
+
+def _get_ue4m3_midpoints(device: torch.device) -> torch.Tensor:
+    if device.type == "cpu":
+        return UE4M3_MIDPOINTS
+    tbl = _DEVICE_UE4M3_MIDPOINTS.get(device)
+    if tbl is None:
+        tbl = UE4M3_MIDPOINTS.to(device=device)
+        _DEVICE_UE4M3_MIDPOINTS[device] = tbl
     return tbl
 
 
@@ -90,10 +103,23 @@ def _get_e2m1_table(device: torch.device) -> torch.Tensor:
     return tbl
 
 
+def _get_e2m1_thresholds(device: torch.device) -> torch.Tensor:
+    if device.type == "cpu":
+        return E2M1_THRESHOLDS
+    tbl = _DEVICE_E2M1_THRESHOLDS.get(device)
+    if tbl is None:
+        tbl = E2M1_THRESHOLDS.to(device=device)
+        _DEVICE_E2M1_THRESHOLDS[device] = tbl
+    return tbl
+
+
 def encode_ue4m3(x: torch.Tensor) -> torch.Tensor:
     """Encode non-negative float tensor into UE4M3 uint8 codes in [0, 126]."""
-    mid = UE4M3_MIDPOINTS.to(device=x.device, dtype=torch.float32)
     x_clamped = x.to(torch.float32).clamp(min=0.0, max=UE4M3_MAX_VAL)
+    if _HAS_NATIVE_FP8_E4M3FN:
+        # Bit-exact hardware/native IEEE E4M3FN round-to-nearest-even (zero int64 bucketize!)
+        return x_clamped.to(torch.float8_e4m3fn).view(torch.uint8)
+    mid = _get_ue4m3_midpoints(x.device)
     codes = torch.bucketize(x_clamped, mid, right=False)
     return codes.to(torch.uint8)
 
@@ -118,22 +144,24 @@ def nextafter_ue4m3(codes: torch.Tensor, delta: int) -> torch.Tensor:
     return torch.maximum(shifted, min_code).clamp(max=126).to(torch.uint8)
 
 
+def _quantize_e2m1_pos_values(ax: torch.Tensor) -> torch.Tensor:
+    """Bit-exact positive E2M1 round-to-nearest-even values without bucketize/int64."""
+    v_lo = torch.round(ax * 2.0) * 0.5
+    v_mid = torch.round(ax)
+    v_hi = torch.where(ax <= 5.0, 4.0, 6.0)
+    return torch.where(ax <= 2.0, v_lo, torch.where(ax <= 4.0, v_mid, v_hi))
+
+
 def quantize_e2m1_codes(x: torch.Tensor) -> torch.Tensor:
-    """Quantize float tensor to 4-bit E2M1 codes (uint8 in [0, 15])."""
-    thr = E2M1_THRESHOLDS.to(device=x.device, dtype=torch.float32)
+    """Quantize float tensor to 4-bit E2M1 codes (uint8 in [0, 15]) with exact tie-to-even."""
     xf = x.to(torch.float32)
-    sign = (xf < 0).to(torch.uint8) << 3
     ax = xf.abs()
-    # Tie-breaking on exact midpoints: round to even index for standard IEEE-like RTN
-    mag = torch.bucketize(ax, thr, right=False).to(torch.uint8)
-    # If ax equals exact threshold, bucketize(right=False) picks lower index;
-    # for tie-to-even, bump odd lower index when exact tie occurs
-    for idx in (1, 3, 5):  # odd indices whose tie should round up to even (2, 4, 6)
-        exact_tie = ax == thr[idx]
-        mag = torch.where(exact_tie, torch.tensor(idx + 1, dtype=torch.uint8, device=x.device), mag)
-    # Canonicalize -0.0 to +0.0 (code 0)
-    code = torch.where(mag == 0, torch.zeros_like(mag), sign | mag)
-    return code
+    m_lo = torch.round(ax * 2.0).to(torch.uint8)
+    m_mid = (torch.round(ax).to(torch.uint8) + 2)
+    m_hi = torch.where(ax <= 5.0, 6, 7).to(torch.uint8)
+    mag = torch.where(ax <= 2.0, m_lo, torch.where(ax <= 4.0, m_mid, m_hi))
+    sign = (xf < 0).to(torch.uint8) << 3
+    return torch.where(mag == 0, torch.zeros_like(mag), sign | mag)
 
 
 def decode_e2m1_codes(codes: torch.Tensor) -> torch.Tensor:
@@ -271,6 +299,7 @@ def quantize_nvfp4(
     taus: Sequence[float] = (4.0, 6.0),
     ulp_deltas: Sequence[int] = (-2, -1, 0, 1, 2),
     ct_divisor_snap: bool = True,
+    _skip_finite_check: bool = False,
 ) -> NVFP4Tensor:
     """Mode-N NVFP4 with offline Four-Over-Six (4/6) + +/-2 ULP ScaleSearch.
 
@@ -282,13 +311,12 @@ def quantize_nvfp4(
     priority UE4M3 precision at +0 B runtime cost.
     Emits 100% stock Blackwell MMA NVFP4 layout (4.50 bpw).
     """
-    assert_finite_weight(weight, "weight")
+    if not _skip_finite_check:
+        assert_finite_weight(weight, "weight")
     if weight.ndim != 2:
         raise ValueError(f"NVFP4 weight must be 2D [N, K], got shape {tuple(weight.shape)}")
     n, k = weight.shape
     assert_nested_group_geometry(k, group_size=16, superblock_size=32)
-
-    wf = weight.to(torch.float32)
 
     rf: Optional[torch.Tensor] = None
     if row_fisher is not None:
@@ -297,7 +325,112 @@ def quantize_nvfp4(
             raise ValueError(f"row_fisher must have shape ({n},), got {tuple(row_fisher.shape)}")
         if (row_fisher < 0).any():
             raise ValueError("row_fisher must be non-negative")
-        rf = row_fisher.to(device=wf.device, dtype=torch.float32)
+        rf = row_fisher.to(device=weight.device, dtype=torch.float32)
+
+    if hessian_diag is not None:
+        assert_finite_weight(hessian_diag, "hessian_diag")
+        if hessian_diag.shape != (k,):
+            raise ValueError(f"hessian_diag must have shape ({k},), got {tuple(hessian_diag.shape)}")
+
+    if hessian_blocks is not None:
+        assert_finite_weight(hessian_blocks, "hessian_blocks")
+        if hessian_blocks.shape != (k // 16, 16, 16):
+            raise ValueError(
+                f"hessian_blocks must have shape ({k // 16}, 16, 16), got {tuple(hessian_blocks.shape)}"
+            )
+
+    # Check fused Triton register-resident fast path (CUDA + Intel XPU)
+    use_triton = (
+        hessian_blocks is None
+        and tuple(float(t) for t in taus) == (4.0, 6.0)
+        and tuple(int(d) for d in ulp_deltas) == (-2, -1, 0, 1, 2)
+        and weight.device.type in ("cuda", "xpu")
+    )
+    if use_triton:
+        from .quant_triton import quant_triton_available, triton_quantize_nvfp4
+
+        use_triton = quant_triton_available(weight.device)
+
+    if use_triton:
+        w_in = weight.detach().contiguous()
+        max_w = float(w_in.abs().amax().item())
+        if s_global is None:
+            if max_w == 0.0:
+                base_sg = 1.0
+            else:
+                raw_sg = float(max_w / (NVFP4_MAX_VAL * UE4M3_MAX_VAL))
+                base_sg = snap_nvfp4_divisor(max_w, raw_sg) if ct_divisor_snap else raw_sg
+        else:
+            base_sg = float(s_global)
+        if base_sg <= 0.0 or not math.isfinite(base_sg):
+            raise ValueError(f"s_global must be positive finite, got {base_sg}")
+
+        h_dev = hessian_diag.to(device=w_in.device, dtype=torch.float32).clamp(min=0.0) if hessian_diag is not None else None
+
+        if rf is None and s_global is None and ct_divisor_snap and max_w > 0.0:
+            snap_cands = [base_sg]
+            for ue_lvl in (448.0, 384.0, 320.0):
+                cand = max_w / (NVFP4_MAX_VAL * ue_lvl)
+                if cand > 0.0 and math.isfinite(cand) and cand not in snap_cands:
+                    snap_cands.append(cand)
+            best_total = float("inf")
+            sg = base_sg
+            for sg_cand in snap_cands:
+                _, _, err_mat = triton_quantize_nvfp4(
+                    w_in, sg_cand, hessian_diag=h_dev, write_out=False, write_err=True
+                )
+                assert err_mat is not None
+                tot = float(err_mat.sum().item())
+                if tot < best_total:
+                    best_total = tot
+                    sg = sg_cand
+            w_packed, best_scale_codes, _ = triton_quantize_nvfp4(
+                w_in, sg, hessian_diag=h_dev, write_out=True, write_err=False
+            )
+        elif rf is not None and s_global is None and max_w > 0.0:
+            row_max = w_in.abs().amax(dim=-1)
+            rf_sum = float(rf.sum().item())
+            cand_sgs = [base_sg]
+            if rf_sum > 0.0:
+                hot_mask = rf >= rf.mean()
+                if hot_mask.any():
+                    hot_max = float(row_max[hot_mask].max().item())
+                    if hot_max > 0.0:
+                        cand_sgs.append(hot_max / (NVFP4_MAX_VAL * UE4M3_MAX_VAL))
+                        cand_sgs.append(hot_max / (NVFP4_MAX_VAL * 256.0))
+                for mult in (0.5, 0.25, 0.1, 0.02):
+                    cand_sgs.append(base_sg * mult)
+            best_total = float("inf")
+            sg = base_sg
+            for sg_cand in cand_sgs:
+                if sg_cand <= 0.0 or not math.isfinite(sg_cand):
+                    continue
+                _, _, err_mat = triton_quantize_nvfp4(
+                    w_in, sg_cand, hessian_diag=h_dev, write_out=False, write_err=True
+                )
+                assert err_mat is not None
+                total_obj = float((err_mat.sum(dim=-1) * rf).sum().item())
+                if total_obj < best_total:
+                    best_total = total_obj
+                    sg = sg_cand
+            w_packed, best_scale_codes, _ = triton_quantize_nvfp4(
+                w_in, sg, hessian_diag=h_dev, write_out=True, write_err=False
+            )
+        else:
+            sg = base_sg
+            w_packed, best_scale_codes, _ = triton_quantize_nvfp4(
+                w_in, sg, hessian_diag=h_dev, write_out=True, write_err=False
+            )
+        assert w_packed is not None and best_scale_codes is not None
+        return NVFP4Tensor(
+            w_packed=w_packed.contiguous(),
+            w_scales=best_scale_codes.contiguous(),
+            s_global=sg,
+            shape=(n, k),
+            fusion_group=fusion_group,
+        )
+
+    wf = weight.to(torch.float32)
 
     base_sg = (
         compute_shared_s_global([wf], ct_divisor_snap=ct_divisor_snap)
@@ -314,76 +447,89 @@ def quantize_nvfp4(
 
     h_diag_blk: Optional[torch.Tensor] = None
     if hessian_diag is not None:
-        assert_finite_weight(hessian_diag, "hessian_diag")
-        if hessian_diag.shape != (k,):
-            raise ValueError(f"hessian_diag must have shape ({k},), got {tuple(hessian_diag.shape)}")
         h_diag_blk = hessian_diag.to(device=wf.device, dtype=torch.float32).clamp(min=0.0).reshape(1, num_blocks, 16)
 
     h_full_blk: Optional[torch.Tensor] = None
     if hessian_blocks is not None:
-        assert_finite_weight(hessian_blocks, "hessian_blocks")
-        if hessian_blocks.shape != (num_blocks, 16, 16):
-            raise ValueError(
-                f"hessian_blocks must have shape ({num_blocks}, 16, 16), got {tuple(hessian_blocks.shape)}"
-            )
         h_full_blk = hessian_blocks.to(device=wf.device, dtype=torch.float32)
 
-    def _solve_for_sg(sg_val: float) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        best_err = torch.full((n, num_blocks), float("inf"), device=wf.device, dtype=torch.float32)
-        best_scale_codes = torch.zeros((n, num_blocks), device=wf.device, dtype=torch.uint8)
-        best_q_codes = torch.zeros((n, num_blocks, 16), device=wf.device, dtype=torch.uint8)
+    # Row-chunked PyTorch fallback: keeps peak memory O(chunk) and computes q_codes ONCE at end
+    chunk_rows = max(1, min(n, max(1, 16_777_216 // max(1, k))))
 
-        for tau in taus:
-            base_codes = encode_ue4m3(amax / (float(tau) * sg_val))
-            base_codes = torch.where(nonzero_blk & (base_codes == 0), torch.ones_like(base_codes), base_codes)
-            for delta in ulp_deltas:
-                cand_codes = nextafter_ue4m3(base_codes, int(delta))
-                cand_codes = torch.where(nonzero_blk, cand_codes, torch.zeros_like(cand_codes))
-                cand_scales = decode_ue4m3(cand_codes) * sg_val  # [N, B]
-                safe_s = torch.where(cand_scales > 0.0, cand_scales, torch.ones_like(cand_scales)).unsqueeze(-1)
-                q_codes = quantize_e2m1_codes(blocks / safe_s)
-                q_codes = torch.where(nonzero_blk.unsqueeze(-1), q_codes, torch.zeros_like(q_codes))
-                w_hat = decode_e2m1_codes(q_codes) * cand_scales.unsqueeze(-1)
-                diff = blocks - w_hat  # [N, B, 16]
+    def _solve_for_sg(sg_val: float, need_codes: bool = True) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        out_err = torch.empty((n, num_blocks), device=wf.device, dtype=torch.float32)
+        out_sc = torch.empty((n, num_blocks), device=wf.device, dtype=torch.uint8)
+        out_packed = torch.empty((n, k // 2), device=wf.device, dtype=torch.uint8) if need_codes else None
 
-                if h_full_blk is not None:
-                    hd = torch.einsum("nbi,bij->nbj", diff, h_full_blk)
-                    err = (diff * hd).sum(dim=-1)
-                elif h_diag_blk is not None:
-                    err = (diff * diff * h_diag_blk).sum(dim=-1)
-                else:
-                    err = (diff * diff).sum(dim=-1)
+        for r0 in range(0, n, chunk_rows):
+            r1 = min(n, r0 + chunk_rows)
+            blk_c = blocks[r0:r1]
+            am_c = amax[r0:r1]
+            nz_c = nonzero_blk[r0:r1]
+            abs_c = blk_c.abs() if h_full_blk is None else None
 
-                improved = err < best_err
-                best_err = torch.where(improved, err, best_err)
-                best_scale_codes = torch.where(improved, cand_codes, best_scale_codes)
-                best_q_codes = torch.where(improved.unsqueeze(-1), q_codes, best_q_codes)
-        return best_err, best_scale_codes, best_q_codes
+            best_err = torch.full((r1 - r0, num_blocks), float("inf"), device=wf.device, dtype=torch.float32)
+            best_sc = torch.zeros((r1 - r0, num_blocks), device=wf.device, dtype=torch.uint8)
+            has_best = torch.zeros((r1 - r0, num_blocks), device=wf.device, dtype=torch.bool)
 
-    # When s_global is free and ct_divisor_snap=True (and no row_fisher sweep), check exact
-    # snapped UE4M3 x E2M1 grid divisors (448, 384, 320) and pick the lowest-error grid!
-    if rf is None and s_global is None and ct_divisor_snap and float(amax.max().item()) > 0.0:
-        max_w = float(amax.max().item())
+            for tau in taus:
+                base_codes = encode_ue4m3(am_c / (float(tau) * sg_val))
+                base_codes = torch.where(nz_c & (base_codes == 0), torch.ones_like(base_codes), base_codes)
+                for delta in ulp_deltas:
+                    cand_codes = nextafter_ue4m3(base_codes, int(delta))
+                    cand_codes = torch.where(nz_c, cand_codes, torch.zeros_like(cand_codes))
+                    cand_scales = decode_ue4m3(cand_codes, validate=False) * sg_val
+                    safe_s = torch.where(cand_scales > 0.0, cand_scales, torch.ones_like(cand_scales)).unsqueeze(-1)
+                    if h_full_blk is not None:
+                        q_codes = quantize_e2m1_codes(blk_c / safe_s)
+                        q_codes = torch.where(nz_c.unsqueeze(-1), q_codes, torch.zeros_like(q_codes))
+                        w_hat = decode_e2m1_codes(q_codes) * cand_scales.unsqueeze(-1)
+                        diff = blk_c - w_hat
+                        hd = torch.einsum("nbi,bij->nbj", diff, h_full_blk)
+                        err = (diff * hd).sum(dim=-1)
+                    else:
+                        assert abs_c is not None
+                        q_mag = _quantize_e2m1_pos_values(abs_c / safe_s) * cand_scales.unsqueeze(-1)
+                        diff = abs_c - q_mag
+                        if h_diag_blk is not None:
+                            err = (diff * diff * h_diag_blk).sum(dim=-1)
+                        else:
+                            err = (diff * diff).sum(dim=-1)
+
+                    improved = (err < best_err) | (~has_best)
+                    best_err = torch.where(improved, err, best_err)
+                    best_sc = torch.where(improved, cand_codes, best_sc)
+                    has_best = has_best | improved
+
+            out_err[r0:r1] = best_err
+            out_sc[r0:r1] = best_sc
+            if need_codes and out_packed is not None:
+                best_scales = decode_ue4m3(best_sc, validate=False) * sg_val
+                safe_bs = torch.where(best_scales > 0.0, best_scales, torch.ones_like(best_scales)).unsqueeze(-1)
+                qc_final = quantize_e2m1_codes(blk_c / safe_bs)
+                qc_final = torch.where(nz_c.unsqueeze(-1), qc_final, torch.zeros_like(qc_final))
+                out_packed[r0:r1] = pack_nibbles(qc_final.reshape(r1 - r0, k))
+
+        return out_err, out_sc, out_packed
+
+    max_w_val = float(amax.max().item())
+    if rf is None and s_global is None and ct_divisor_snap and max_w_val > 0.0:
         snap_cands = [base_sg]
         for ue_lvl in (448.0, 384.0, 320.0):
-            cand = max_w / (NVFP4_MAX_VAL * ue_lvl)
+            cand = max_w_val / (NVFP4_MAX_VAL * ue_lvl)
             if cand > 0.0 and math.isfinite(cand) and cand not in snap_cands:
                 snap_cands.append(cand)
         best_total = float("inf")
         sg = base_sg
-        best_scale_codes = None
-        best_q_codes = None
         for sg_cand in snap_cands:
-            err_mat, sc, qc = _solve_for_sg(sg_cand)
+            err_mat, _, _ = _solve_for_sg(sg_cand, need_codes=False)
             tot = float(err_mat.sum().item())
             if tot < best_total:
                 best_total = tot
                 sg = sg_cand
-                best_scale_codes = sc
-                best_q_codes = qc
-        assert best_scale_codes is not None and best_q_codes is not None
-    elif rf is not None and s_global is None and float(amax.max().item()) > 0.0:
-        row_max = amax.amax(dim=-1)  # [N]
+        _, best_scale_codes, w_packed = _solve_for_sg(sg, need_codes=True)
+    elif rf is not None and s_global is None and max_w_val > 0.0:
+        row_max = amax.amax(dim=-1)
         rf_sum = float(rf.sum().item())
         cand_sgs = [base_sg]
         if rf_sum > 0.0:
@@ -396,34 +542,144 @@ def quantize_nvfp4(
             for mult in (0.5, 0.25, 0.1, 0.02):
                 cand_sgs.append(base_sg * mult)
         best_total = float("inf")
-        best_sg = base_sg
-        best_sc = None
-        best_qc = None
+        sg = base_sg
         for sg_cand in cand_sgs:
-            if sg_cand <= 0.0 or not torch.isfinite(torch.tensor(sg_cand)):
+            if sg_cand <= 0.0 or not math.isfinite(sg_cand):
                 continue
-            err_mat, sc, qc = _solve_for_sg(sg_cand)
+            err_mat, _, _ = _solve_for_sg(sg_cand, need_codes=False)
             total_obj = float((err_mat.sum(dim=-1) * rf).sum().item())
             if total_obj < best_total:
                 best_total = total_obj
-                best_sg = sg_cand
-                best_sc = sc
-                best_qc = qc
-        assert best_sc is not None and best_qc is not None
-        sg = best_sg
-        best_scale_codes = best_sc
-        best_q_codes = best_qc
+                sg = sg_cand
+        _, best_scale_codes, w_packed = _solve_for_sg(sg, need_codes=True)
     else:
         sg = base_sg
-        _, best_scale_codes, best_q_codes = _solve_for_sg(sg)
+        _, best_scale_codes, w_packed = _solve_for_sg(sg, need_codes=True)
 
-    w_packed = pack_nibbles(best_q_codes.reshape(n, k))
+    assert w_packed is not None
     return NVFP4Tensor(
-        w_packed=w_packed,
+        w_packed=w_packed.contiguous(),
         w_scales=best_scale_codes.contiguous(),
         s_global=sg,
         shape=(n, k),
         fusion_group=fusion_group,
+    )
+
+
+def _gpu_chunk_experts(dev: torch.device, e_cnt: int, n_out: int, k_in: int, elem_bytes: int) -> int:
+    """Choose expert chunk size so single-transfer fits safely in free VRAM without OOM."""
+    expert_bytes = max(1, n_out * k_in * elem_bytes)
+    total_bytes = e_cnt * expert_bytes
+    if dev.type == "cuda":
+        try:
+            free_b, _ = torch.cuda.mem_get_info(dev)
+            if free_b >= int(2.2 * total_bytes) + 256 * 1024 * 1024:
+                return e_cnt
+            budget = max(256 * 1024 * 1024, int(free_b * 0.35))
+            return max(1, min(e_cnt, budget // expert_bytes))
+        except Exception:
+            pass
+    if dev.type == "xpu":
+        # Intel Arc Pro B70 / XPU: allow up to 1.5 GiB single transfer (covers 256x1024x2048 BF16 in 1 H2D!)
+        target_b = 1536 * 1024 * 1024
+        return max(1, min(e_cnt, target_b // expert_bytes))
+    return min(e_cnt, 32)
+
+
+def quantize_nvfp4_3d_moe(
+    weight_3d: torch.Tensor,
+    *,
+    device: Optional[torch.device] = None,
+    s_global: Optional[float] = None,
+    chunk_experts: Optional[int] = None,
+) -> NVFP4Tensor:
+    """Fast GPU-batched 3D packed MoE `[E, N, K]` NVFP4 quantizer (single shared s_global).
+
+    Transfers BF16/FP16 directly to `device` (half PCIe traffic vs FP32), validates finiteness
+    and computes shared `s_global` on GPU (no slow CPU scan over 500M+ elems), runs register-fused
+    Triton ScaleSearch in VRAM-safe chunks, and writes directly into pre-allocated CPU output buffers.
+    """
+    if not isinstance(weight_3d, torch.Tensor):
+        raise TypeError(f"weight_3d must be a torch.Tensor, got {type(weight_3d).__name__}")
+    if weight_3d.numel() == 0:
+        raise ValueError(f"weight_3d must be non-empty, got shape {tuple(weight_3d.shape)}")
+    if weight_3d.ndim != 3:
+        raise ValueError(f"Expected 3D MoE tensor [E, N, K], got {tuple(weight_3d.shape)}")
+    e_cnt, n_out, k_in = int(weight_3d.shape[0]), int(weight_3d.shape[1]), int(weight_3d.shape[2])
+    assert_nested_group_geometry(k_in, group_size=16, superblock_size=32)
+
+    dev = weight_3d.device if device is None else device
+    total_rows = e_cnt * n_out
+    w2d_src = weight_3d.detach().reshape(total_rows, k_in)
+
+    if chunk_experts is None:
+        chunk_e = _gpu_chunk_experts(dev, e_cnt, n_out, k_in, w2d_src.element_size())
+    else:
+        chunk_e = max(1, min(e_cnt, int(chunk_experts)))
+
+    # Fast single-transfer path when entire 3D weight fits safely in VRAM (1 H2D, 0 CPU scan!)
+    if chunk_e == e_cnt and dev.type in ("cuda", "xpu"):
+        w_dev = w2d_src.to(device=dev)
+        assert_finite_weight(w_dev, "weight_3d")
+        if s_global is None:
+            max_abs = float(w_dev.abs().amax().item())
+            sg = 1.0 if max_abs == 0.0 else float(max_abs / (NVFP4_MAX_VAL * UE4M3_MAX_VAL))
+        else:
+            sg = float(s_global)
+        qt = quantize_nvfp4(w_dev, s_global=sg, fusion_group=0, ct_divisor_snap=False, _skip_finite_check=True)
+        out_p = qt.w_packed.to("cpu").contiguous()
+        out_s = qt.w_scales.to("cpu").contiguous()
+        del w_dev, qt
+        return NVFP4Tensor(
+            w_packed=out_p,
+            w_scales=out_s,
+            s_global=sg,
+            shape=(total_rows, k_in),
+            fusion_group=0,
+        )
+
+    # Multi-chunk VRAM-bounded path with pre-allocated CPU buffers (zero torch.cat copy!)
+    if s_global is None:
+        max_abs = 0.0
+        if dev.type in ("cuda", "xpu"):
+            for e0 in range(0, e_cnt, chunk_e):
+                e1 = min(e_cnt, e0 + chunk_e)
+                wc_dev = weight_3d[e0:e1].to(device=dev)
+                assert_finite_weight(wc_dev, "weight_3d")
+                v = float(wc_dev.abs().amax().item())
+                if v > max_abs:
+                    max_abs = v
+                del wc_dev
+        else:
+            assert_finite_weight(w2d_src, "weight_3d")
+            max_abs = float(w2d_src.abs().amax().item())
+        sg = 1.0 if max_abs == 0.0 else float(max_abs / (NVFP4_MAX_VAL * UE4M3_MAX_VAL))
+    else:
+        sg = float(s_global)
+        if dev.type == "cpu":
+            assert_finite_weight(w2d_src, "weight_3d")
+
+    already_checked = (s_global is None) or (dev.type == "cpu")
+    w_p_all = torch.empty((total_rows, k_in // 2), dtype=torch.uint8)
+    w_s_all = torch.empty((total_rows, k_in // 16), dtype=torch.uint8)
+    for e0 in range(0, e_cnt, chunk_e):
+        e1 = min(e_cnt, e0 + chunk_e)
+        r0 = e0 * n_out
+        r1 = e1 * n_out
+        wc = w2d_src[r0:r1].to(device=dev)
+        if not already_checked:
+            assert_finite_weight(wc, "weight_3d")
+        qc = quantize_nvfp4(wc, s_global=sg, fusion_group=0, ct_divisor_snap=False, _skip_finite_check=True)
+        w_p_all[r0:r1].copy_(qc.w_packed.to("cpu"))
+        w_s_all[r0:r1].copy_(qc.w_scales.to("cpu"))
+        del wc, qc
+
+    return NVFP4Tensor(
+        w_packed=w_p_all,
+        w_scales=w_s_all,
+        s_global=sg,
+        shape=(total_rows, k_in),
+        fusion_group=0,
     )
 
 
@@ -552,51 +808,92 @@ def quantize_int4_uint4b8(
         if (row_fisher < 0).any():
             raise ValueError("row_fisher must be non-negative")
 
-    wf = weight.to(torch.float32)
-    num_groups = k // group_size
-    blocks = wf.reshape(n, num_groups, group_size)
-    amax = blocks.abs().amax(dim=-1)  # [N, G]
-    nonzero_blk = amax > 0.0
-
-    h_diag_blk: Optional[torch.Tensor] = None
     if hessian_diag is not None:
         assert_finite_weight(hessian_diag, "hessian_diag")
         if hessian_diag.shape != (k,):
             raise ValueError(f"hessian_diag must have shape ({k},), got {tuple(hessian_diag.shape)}")
+
+    # Fused Triton register-resident path (CUDA + Intel XPU)
+    use_triton = (
+        tuple(round(float(a), 6) for a in clip_alphas) == (0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0)
+        and weight.device.type in ("cuda", "xpu")
+    )
+    if use_triton:
+        from .quant_triton import quant_triton_available, triton_quantize_int4_uint4b8
+
+        if quant_triton_available(weight.device):
+            h_dev = (
+                hessian_diag.to(device=weight.device, dtype=torch.float32).clamp(min=0.0)
+                if hessian_diag is not None
+                else None
+            )
+            w_packed, best_scales = triton_quantize_int4_uint4b8(
+                weight.detach().contiguous(), group_size=group_size, hessian_diag=h_dev
+            )
+            return INT4Uint4b8Tensor(
+                w_packed=w_packed.contiguous(),
+                w_scales=best_scales.contiguous(),
+                shape=(n, k),
+                group_size=group_size,
+                fusion_group=fusion_group,
+            )
+
+    wf = weight.to(torch.float32)
+    num_groups = k // group_size
+    blocks = wf.reshape(n, num_groups, group_size)
+
+    h_diag_blk: Optional[torch.Tensor] = None
+    if hessian_diag is not None:
         h_diag_blk = hessian_diag.to(device=wf.device, dtype=torch.float32).clamp(min=0.0).reshape(1, num_groups, group_size)
 
-    best_err = torch.full((n, num_groups), float("inf"), device=wf.device, dtype=torch.float32)
-    best_scales = torch.zeros((n, num_groups), device=wf.device, dtype=torch.float16)
-    best_q = torch.full((n, num_groups, group_size), 8, device=wf.device, dtype=torch.uint8)
-
     fp16_min_pos = float(torch.finfo(torch.float16).tiny)
+    fp16_max = float(torch.finfo(torch.float16).max)
+    chunk_rows = max(1, min(n, max(1, 16_777_216 // max(1, k))))
 
-    for alpha in clip_alphas:
-        s_fp32 = (amax * float(alpha) / 7.0).clamp(min=0.0, max=float(torch.finfo(torch.float16).max))
-        s_fp16 = s_fp32.to(torch.float16)
-        s_f = s_fp16.to(torch.float32)
-        s_f = torch.where(nonzero_blk & (s_f == 0.0), torch.full_like(s_f, fp16_min_pos), s_f)
-        s_fp16 = s_f.to(torch.float16)
+    w_packed = torch.empty((n, k // 2), device=wf.device, dtype=torch.uint8)
+    best_scales_all = torch.empty((n, num_groups), device=wf.device, dtype=torch.float16)
 
-        safe_s = torch.where(s_f > 0.0, s_f, torch.ones_like(s_f)).unsqueeze(-1)
-        q_signed = torch.round(blocks / safe_s).clamp(-8, 7)
-        q_signed = torch.where(nonzero_blk.unsqueeze(-1), q_signed, torch.zeros_like(q_signed))
-        w_hat = q_signed * s_f.unsqueeze(-1)
-        diff = blocks - w_hat
-        if h_diag_blk is not None:
-            err = (diff * diff * h_diag_blk).sum(dim=-1)
-        else:
-            err = (diff * diff).sum(dim=-1)
+    for r0 in range(0, n, chunk_rows):
+        r1 = min(n, r0 + chunk_rows)
+        blk_c = blocks[r0:r1]
+        amax_c = blk_c.abs().amax(dim=-1)
+        nz_c = amax_c > 0.0
 
-        improved = err < best_err
-        best_err = torch.where(improved, err, best_err)
-        best_scales = torch.where(improved, s_fp16, best_scales)
-        best_q = torch.where(improved.unsqueeze(-1), (q_signed + 8).to(torch.uint8), best_q)
+        best_err = torch.full((r1 - r0, num_groups), float("inf"), device=wf.device, dtype=torch.float32)
+        best_scales = torch.zeros((r1 - r0, num_groups), device=wf.device, dtype=torch.float16)
+        has_best = torch.zeros((r1 - r0, num_groups), device=wf.device, dtype=torch.bool)
 
-    w_packed = pack_nibbles(best_q.reshape(n, k))
+        for alpha in clip_alphas:
+            s_fp32 = (amax_c * float(alpha) / 7.0).clamp(min=0.0, max=fp16_max)
+            s_fp16 = s_fp32.to(torch.float16)
+            s_f = s_fp16.to(torch.float32)
+            s_f = torch.where(nz_c & (s_f == 0.0), torch.full_like(s_f, fp16_min_pos), s_f)
+            s_fp16 = s_f.to(torch.float16)
+
+            safe_s = torch.where(s_f > 0.0, s_f, torch.ones_like(s_f)).unsqueeze(-1)
+            q_signed = torch.round(blk_c / safe_s).clamp(-8, 7)
+            q_signed = torch.where(nz_c.unsqueeze(-1), q_signed, torch.zeros_like(q_signed))
+            diff = blk_c - q_signed * s_f.unsqueeze(-1)
+            if h_diag_blk is not None:
+                err = (diff * diff * h_diag_blk).sum(dim=-1)
+            else:
+                err = (diff * diff).sum(dim=-1)
+
+            improved = (err < best_err) | (~has_best)
+            best_err = torch.where(improved, err, best_err)
+            best_scales = torch.where(improved, s_fp16, best_scales)
+            has_best = has_best | improved
+
+        best_scales_all[r0:r1] = best_scales
+        bs_f = best_scales.to(torch.float32)
+        safe_bs = torch.where(bs_f > 0.0, bs_f, torch.ones_like(bs_f)).unsqueeze(-1)
+        q_final = torch.round(blk_c / safe_bs).clamp(-8, 7)
+        q_final = torch.where(nz_c.unsqueeze(-1), q_final, torch.zeros_like(q_final))
+        w_packed[r0:r1] = pack_nibbles((q_final + 8).to(torch.uint8).reshape(r1 - r0, k))
+
     return INT4Uint4b8Tensor(
-        w_packed=w_packed,
-        w_scales=best_scales.contiguous(),
+        w_packed=w_packed.contiguous(),
+        w_scales=best_scales_all.contiguous(),
         shape=(n, k),
         group_size=group_size,
         fusion_group=fusion_group,

@@ -15,14 +15,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 import copy
 import gc
+import hashlib
 import inspect
 import json
 import math
 import os
+import queue
 import re
+import threading
 import time
 import warnings
 import torch
@@ -69,13 +72,14 @@ from .laws import (
     validate_frank_config,
 )
 from .mode_c import ModeCSlabTensor, quantize_mode_c
-from .mode_m import MXTensor, quantize_mxfp4, quantize_mxfp6
+from .mode_m import MXTensor, quantize_mxfp4, quantize_mxfp4_3d_moe, quantize_mxfp6
 from .mode_n import (
     INT4Uint4b8Tensor,
     NVFP4Tensor,
     compute_shared_s_global,
     quantize_int4_uint4b8,
     quantize_nvfp4,
+    quantize_nvfp4_3d_moe,
     quantize_nvfp4_rtn,
 )
 from .zipf_mckp import ZipfMCKPVocab, quantize_zipf_mckp_vocab
@@ -298,16 +302,55 @@ def _is_bf16_strict_spine(name: str) -> bool:
     return any(tok in lname for tok in _BF16_SPINE_KEYWORDS)
 
 
-def _quantize_engram_gaterq_4bit(w: torch.Tensor, group_size: int = 128) -> INT4Uint4b8Tensor:
-    """GateRQ (2610.35985) non-Zipf x^2-weighted 4-bit row quantization for Engram/PLE tables.
+def _quantize_engram_gaterq_4bit(
+    w: torch.Tensor,
+    group_size: int = 128,
+    device: Optional[torch.device] = None,
+) -> INT4Uint4b8Tensor:
+    """GateRQ (2610.35985) non-Zipf 4-bit row quantization for Engram/PLE tables.
 
     Explicitly avoids Zipf frequency tiering (Engram gates suppress frequent n-grams and
-    amplify rare long-tail entities): weights clip-ratio search by per-row L2 energy x^2.
+    amplify rare long-tail entities). Uses register-fused BF16-direct Triton on CUDA/XPU
+    with VRAM-bounded row chunking (zero full-matrix FP32 allocation, zero torch.cat copy).
     """
-    wf = w.detach().to(torch.float32)
-    gs = group_size if (wf.shape[1] % group_size == 0) else 32
-    row_energy = wf.pow(2).mean(dim=-1).clamp(min=1e-12)
-    return quantize_int4_uint4b8(wf, group_size=gs, fusion_group=0, row_fisher=row_energy)
+    n, k = int(w.shape[0]), int(w.shape[1])
+    gs = group_size if (k % group_size == 0) else 32
+    w_src = w.detach()
+    dev = w_src.device if device is None else device
+
+    if dev.type in ("cuda", "xpu") and w_src.device.type == "cpu":
+        elem_b = w_src.element_size()
+        chunk_rows = max(1, min(n, (256 * 1024 * 1024) // max(1, k * elem_b)))
+        if chunk_rows >= n:
+            w_dev = w_src.to(device=dev)
+            qt = quantize_int4_uint4b8(w_dev, group_size=gs, fusion_group=0)
+            out = INT4Uint4b8Tensor(
+                w_packed=qt.w_packed.to("cpu").contiguous(),
+                w_scales=qt.w_scales.to("cpu").contiguous(),
+                shape=(n, k),
+                group_size=gs,
+                fusion_group=0,
+            )
+            del w_dev, qt
+            return out
+        w_p_all = torch.empty((n, k // 2), dtype=torch.uint8)
+        w_s_all = torch.empty((n, k // gs), dtype=torch.float16)
+        for r0 in range(0, n, chunk_rows):
+            r1 = min(n, r0 + chunk_rows)
+            wc = w_src[r0:r1].to(device=dev)
+            qc = quantize_int4_uint4b8(wc, group_size=gs, fusion_group=0)
+            w_p_all[r0:r1].copy_(qc.w_packed.to("cpu"))
+            w_s_all[r0:r1].copy_(qc.w_scales.to("cpu"))
+            del wc, qc
+        return INT4Uint4b8Tensor(
+            w_packed=w_p_all,
+            w_scales=w_s_all,
+            shape=(n, k),
+            group_size=gs,
+            fusion_group=0,
+        )
+
+    return quantize_int4_uint4b8(w_src, group_size=gs, fusion_group=0)
 
 
 def _is_layer0_moe_gate_or_up(name: str) -> bool:
@@ -955,10 +998,138 @@ class HFQuantizeReport:
         return "\n".join(lines)
 
 
+def _is_accel(dev: torch.device) -> bool:
+    return dev.type in ("cuda", "xpu")
+
+
+def _empty_accel_cache(dev: torch.device) -> None:
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+    elif dev.type == "xpu" and hasattr(torch, "xpu") and hasattr(torch.xpu, "empty_cache"):
+        torch.xpu.empty_cache()
+
+
 def _resolve_device(device: str) -> torch.device:
     if device == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        if hasattr(torch, "xpu") and torch.xpu.is_available():
+            return torch.device("xpu")
+        return torch.device("cpu")
     return torch.device(device)
+
+
+def _fast_nvfp4_rtn_mse(w: torch.Tensor, dev: Optional[torch.device] = None) -> float:
+    """Fast NVFP4 RTN quantization MSE for sensitivity ranking (1-pass Triton on CUDA/XPU)."""
+    eff_dev = w.device if dev is None else dev
+    w2d = w.detach()
+    if w2d.ndim != 2 or (w2d.shape[1] % 32 != 0):
+        return float(w2d.to(torch.float32).pow(2).mean().item())
+    if _is_accel(eff_dev):
+        from .quant_triton import quant_triton_available, triton_nvfp4_rtn_mse
+
+        if quant_triton_available(eff_dev):
+            w_d = w2d.to(device=eff_dev)
+            max_abs = float(w_d.abs().amax().item())
+            if max_abs == 0.0:
+                return 0.0
+            sg = max_abs / (6.0 * 448.0)
+            mse = triton_nvfp4_rtn_mse(w_d, sg)
+            del w_d
+            return mse
+    wf = w2d.to(device=eff_dev, dtype=torch.float32)
+    return float((wf - quantize_nvfp4_rtn(wf).dequantize(dtype=torch.float32)).pow(2).mean().item())
+
+
+class _AsyncPrefetchIterator:
+    """Single-slot double-buffered background prefetcher overlapping disk I/O with GPU quantize.
+
+    Strictly bounds in-flight memory to `maxsize=1` prefetched item (O(1 layer) RAM).
+    """
+
+    def __init__(self, items: Sequence[Any], loader_fn: Callable[[Any], Any], *, enabled: bool = True) -> None:
+        self._items = list(items)
+        self._loader_fn = loader_fn
+        self._enabled = bool(enabled) and len(self._items) > 1
+        self._q: "queue.Queue[Any]" = queue.Queue(maxsize=1)
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._sentinel = object()
+
+    def _run(self) -> None:
+        try:
+            for item in self._items:
+                if self._stop.is_set():
+                    break
+                val = self._loader_fn(item)
+                while not self._stop.is_set():
+                    try:
+                        self._q.put((item, val, None), timeout=0.05)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as exc:
+            while not self._stop.is_set():
+                try:
+                    self._q.put((None, None, exc), timeout=0.05)
+                    break
+                except queue.Full:
+                    continue
+        finally:
+            try:
+                self._q.put(self._sentinel, timeout=1.0)
+            except queue.Full:
+                pass
+
+    def __iter__(self) -> Iterator[Tuple[Any, Any]]:
+        if not self._enabled:
+            for item in self._items:
+                yield item, self._loader_fn(item)
+            return
+        self._thread = threading.Thread(target=self._run, name="frk1-shard-prefetch", daemon=True)
+        self._thread.start()
+        try:
+            while True:
+                pkt = self._q.get()
+                if pkt is self._sentinel:
+                    break
+                item, val, exc = pkt
+                if exc is not None:
+                    raise exc
+                yield item, val
+        finally:
+            self._stop.set()
+            while not self._q.empty():
+                try:
+                    self._q.get_nowait()
+                except queue.Empty:
+                    break
+            if self._thread is not None and self._thread.is_alive():
+                self._thread.join(timeout=5.0)
+
+
+def _compute_calib_cache_dir(
+    calib_cache: Union[str, Path],
+    reader: "SafetensorsShardReader",
+    *,
+    calib_mode: str,
+    calib_data: Optional[Union[str, Path]],
+    calib_max_samples: int,
+    calib_seq_len: int,
+) -> Path:
+    h = hashlib.sha256()
+    for sp in reader.shards:
+        st = sp.stat()
+        h.update(f"{sp.name}:{st.st_size}:{int(st.st_mtime)}|".encode("utf-8"))
+    h.update(f"mode={calib_mode}|samples={calib_max_samples}|seq={calib_seq_len}|".encode("utf-8"))
+    if calib_data is not None:
+        cp = Path(calib_data)
+        if cp.is_file():
+            cst = cp.stat()
+            h.update(f"cdata={cp.name}:{cst.st_size}:{int(cst.st_mtime)}".encode("utf-8"))
+        else:
+            h.update(f"cdata={calib_data}".encode("utf-8"))
+    return Path(calib_cache) / h.hexdigest()[:20]
 
 
 def _prepare_calib_batches(
@@ -1202,6 +1373,7 @@ def quantize_hf_model(
     target_ctx: Optional[int] = None,
     offload_vision: Optional[bool] = None,
     fisher_fp8_frac: Optional[float] = None,
+    calib_cache: Optional[Union[str, Path]] = None,
     streaming: Optional[bool] = None,
     max_ram_gib: Optional[float] = None,
     verbose: bool = True,
@@ -1304,6 +1476,7 @@ def quantize_hf_model(
                 target_ctx=target_ctx,
                 offload_vision=offload_vision,
                 fisher_fp8_frac=fisher_fp8_frac,
+                calib_cache=calib_cache,
                 _resolved_vram_recipe=vram_recipe_dict,
                 max_ram_gib=max_ram_gib,
                 verbose=verbose,
@@ -2397,12 +2570,12 @@ def quantize_hf_model(
             lidx_cur = _extract_layer_index(pname)
             is_fp8_moe = (lidx_cur in promoted_moe_fp8_layers) or (q_mode == FrankMode.FP8_BLK128)
             if is_fp8_moe:
-                w2d = w.reshape(e_cnt * n_out, k_in).to(device=dev, dtype=torch.float32)
                 rec_3d = make_fp8_row_frk1_record(
                     pname,
-                    w2d,
+                    w.reshape(e_cnt * n_out, k_in),
                     role="moe_packed_3d_l0_fp8" if lidx_cur == 0 else "moe_packed_3d_fp8",
                     extra_meta={"packed_3d_shape": [e_cnt, n_out, k_in]},
+                    device=dev,
                 )
                 layer_specs.append(
                     LayerQuantSpec(
@@ -2416,7 +2589,8 @@ def quantize_hf_model(
                         max_batch_m=int(max_batch_m),
                     )
                 )
-                return rec_3d
+                frk1_tensors[pname] = rec_3d
+                continue
             # GPU-resident 3D Mode-C (2.75-3.00 bpw) for ultra-tight 16GB/12GB VRAM tiers!
             if eff_allow_cold_mc and cold_moe_mode == "mode_c":
                 mc_3d = quantize_mode_c(w.to(device=dev, dtype=torch.float32), n16=eff_mc_n16)
@@ -2437,32 +2611,55 @@ def quantize_hf_model(
                         target_mma="register_unpack",
                     )
                 )
-                return rec_mc
-            # Quantize in 32-expert chunks on GPU (peak VRAM < 300 MB) sharing a single s_global!
-            sg_3d = compute_shared_s_global([w.reshape(e_cnt * n_out, k_in)])
-            packed_chunks: List[torch.Tensor] = []
-            scale_chunks: List[torch.Tensor] = []
-            chunk_e = 32
-            for e0 in range(0, e_cnt, chunk_e):
-                e1 = min(e_cnt, e0 + chunk_e)
-                wc = w[e0:e1].reshape((e1 - e0) * n_out, k_in).to(device=dev, dtype=torch.float32)
-                qc = quantize_nvfp4(wc, s_global=sg_3d, fusion_group=0)
-                packed_chunks.append(qc.w_packed.cpu())
-                scale_chunks.append(qc.w_scales.cpu())
-                del wc, qc
-            w_p_all = torch.cat(packed_chunks, dim=0).contiguous()
-            w_s_all = torch.cat(scale_chunks, dim=0).contiguous()
+                frk1_tensors[pname] = rec_mc
+                continue
+            if q_mode == FrankMode.MODE_M_MXFP4_H32:
+                qt_3d_mx = quantize_mxfp4_3d_moe(w, rot_seed=int(rot_seed), device=dev)
+                rec_mx = FRK1TensorRecord(
+                    name=pname,
+                    mode=FrankMode.MODE_M_MXFP4_H32,
+                    logical_shape=(e_cnt * n_out, k_in),
+                    blobs=[
+                        FRK1BlobSpec("w_packed", qt_3d_mx.w_packed, "weight", 4096),
+                        FRK1BlobSpec("w_scales", qt_3d_mx.w_scales, "scale", 128),
+                    ],
+                    fusion_group=0,
+                    rot_seed=int(qt_3d_mx.rot_seed),
+                    s_global=1.0,
+                    group_size=32,
+                    superblock_size=32,
+                    extra_meta={
+                        "bits": 4,
+                        "role": "moe_packed_3d_mxfp4",
+                        "packed_3d_shape": [e_cnt, n_out, k_in],
+                    },
+                )
+                layer_specs.append(
+                    LayerQuantSpec(
+                        name=pname,
+                        mode=FrankMode.MODE_M_MXFP4_H32,
+                        fusion_group=0,
+                        s_global=1.0,
+                        rotation_kind="block_local_h32" if qt_3d_mx.rot_seed != 0 else "none",
+                        rotation_block_size=32 if qt_3d_mx.rot_seed != 0 else 1,
+                        rot_seed=int(qt_3d_mx.rot_seed),
+                        max_batch_m=int(max_batch_m),
+                    )
+                )
+                frk1_tensors[pname] = rec_mx
+                continue
+            qt_3d_nv = quantize_nvfp4_3d_moe(w, device=dev)
             rec_nv = FRK1TensorRecord(
                 name=pname,
                 mode=FrankMode.MODE_N_NVFP4,
                 logical_shape=(e_cnt * n_out, k_in),
                 blobs=[
-                    FRK1BlobSpec("w_packed", w_p_all, "weight", 4096),
-                    FRK1BlobSpec("w_scales", w_s_all, "scale", 128),
+                    FRK1BlobSpec("w_packed", qt_3d_nv.w_packed, "weight", 4096),
+                    FRK1BlobSpec("w_scales", qt_3d_nv.w_scales, "scale", 128),
                 ],
                 fusion_group=0,
                 rot_seed=0,
-                s_global=float(sg_3d),
+                s_global=float(qt_3d_nv.s_global),
                 group_size=16,
                 superblock_size=32,
                 extra_meta={
@@ -2475,14 +2672,15 @@ def quantize_hf_model(
                     name=pname,
                     mode=FrankMode.MODE_N_NVFP4,
                     fusion_group=0,
-                    s_global=float(sg_3d),
+                    s_global=float(qt_3d_nv.s_global),
                     rotation_kind="none",
                     rotation_block_size=1,
                     rot_seed=0,
                     max_batch_m=int(max_batch_m),
                 )
             )
-            return rec_nv
+            frk1_tensors[pname] = rec_nv
+            continue
 
         # 8. All other parameters (norms, biases, untied embeddings, non-32-div linears, int buffers) -> raw protected
         role = "norm" if "norm" in pname.lower() else ("bias" if pname.endswith(".bias") else "raw_protected")
@@ -3465,6 +3663,7 @@ def quantize_hf_model_streaming(
     target_ctx: Optional[int] = None,
     offload_vision: Optional[bool] = None,
     fisher_fp8_frac: Optional[float] = None,
+    calib_cache: Optional[Union[str, Path]] = None,
     _resolved_vram_recipe: Optional[Dict[str, Any]] = None,
     max_ram_gib: Optional[float] = None,
     verbose: bool = True,
@@ -3669,27 +3868,58 @@ def quantize_hf_model_streaming(
             edge_mlp_layer_indices.add(arch.num_layers - 1)
 
     use_marlin_fp8_elevation = (fisher_fp8_frac is not None and float(fisher_fp8_frac) > 0.0)
+    cache_dir: Optional[Path] = None
+    cached_sens: Dict[str, Any] = {}
+    cached_calib: Optional[Dict[str, Any]] = None
+    if calib_cache is not None:
+        cache_dir = _compute_calib_cache_dir(
+            calib_cache,
+            reader,
+            calib_mode=calib_mode_norm,
+            calib_data=calib_data,
+            calib_max_samples=calib_max_samples,
+            calib_seq_len=calib_seq_len,
+        )
+        sens_file = cache_dir / "sensitivity_scores.json"
+        if sens_file.is_file():
+            try:
+                cached_sens = json.loads(sens_file.read_text(encoding="utf-8"))
+            except Exception:
+                cached_sens = {}
+        cal_file = cache_dir / "calib_activations.pt"
+        if calib_mode_norm == "full" and cal_file.is_file():
+            try:
+                cached_calib = torch.load(str(cal_file), map_location="cpu", weights_only=True)
+            except Exception:
+                cached_calib = None
+
     # Streaming O(1-layer) measured per-layer 3D MoE NVFP4 quantization-error ranking!
     promoted_moe_fp8_layers: set[int] = set()
+    sens_dirty = False
     if q_mode == FrankMode.FP8_BLK128:
         promoted_moe_fp8_layers = set(range(arch.num_layers))
     elif use_marlin_fp8_elevation:
         moe_3d_keys = [k for k in all_param_keys if ".experts." in k and ("gate_up_proj" in k or "down_proj" in k)]
         moe_3d_scores: Dict[int, float] = {}
-        for mk in moe_3d_keys:
-            li_m = _extract_layer_index(mk)
-            if li_m is None:
-                continue
-            loaded_m = reader.load_tensors([mk], target_dtype=dtype)
-            _record_loaded_batch(loaded_m)
-            wm = loaded_m[mk]
-            if wm.ndim == 3 and (wm.shape[2] % 32 == 0):
-                step_e = max(1, int(wm.shape[0]) // 16)
-                sub_w = wm[::step_e].reshape(-1, int(wm.shape[2])).to(torch.float32)
-                err_m = float((sub_w - quantize_nvfp4_rtn(sub_w).dequantize(dtype=torch.float32)).pow(2).mean().item())
-                moe_3d_scores[li_m] = moe_3d_scores.get(li_m, 0.0) + err_m
-                del sub_w
-            del loaded_m, wm
+        if "moe_3d_scores" in cached_sens and cached_sens["moe_3d_scores"]:
+            moe_3d_scores = {int(k): float(v) for k, v in cached_sens["moe_3d_scores"].items()}
+        elif moe_3d_keys:
+            for mk in moe_3d_keys:
+                li_m = _extract_layer_index(mk)
+                if li_m is None:
+                    continue
+                loaded_m = reader.load_tensors([mk], target_dtype=dtype)
+                _record_loaded_batch(loaded_m)
+                wm = loaded_m[mk]
+                if wm.ndim == 3 and (wm.shape[2] % 32 == 0):
+                    step_e = max(1, int(wm.shape[0]) // 16)
+                    sub_w = wm[::step_e].reshape(-1, int(wm.shape[2]))
+                    err_m = _fast_nvfp4_rtn_mse(sub_w, dev=dev)
+                    moe_3d_scores[li_m] = moe_3d_scores.get(li_m, 0.0) + err_m
+                    del sub_w
+                del loaded_m, wm
+            cached_sens["moe_3d_scores"] = {str(k): float(v) for k, v in moe_3d_scores.items()}
+            sens_dirty = True
         if moe_3d_scores:
             target_k = int(round(max(0.0, min(1.0, float(fisher_fp8_frac))) * len(moe_3d_scores)))
             if protect_spine and 0 in moe_3d_scores:
@@ -3711,6 +3941,8 @@ def quantize_hf_model_streaming(
     elevated_down_proj_weights = set()
     if elevate_down_proj_fisher or use_marlin_fp8_elevation:
         mid_down_candidates: List[Tuple[float, str]] = []
+        cached_down = cached_sens.get("down_proj_scores", {})
+        down_scores_map: Dict[str, float] = {str(k): float(v) for k, v in cached_down.items()} if isinstance(cached_down, dict) else {}
         for q_mod in arch.quantizable_linears:
             if not _is_down_projection(q_mod):
                 continue
@@ -3718,25 +3950,31 @@ def quantize_hf_model_streaming(
             if lidx in edge_mlp_layer_indices:
                 continue
             wname = f"{q_mod}.weight"
-            loaded_one = reader.load_tensors([wname], target_dtype=dtype)
-            _record_loaded_batch(loaded_one)
-            t_one = loaded_one[wname]
-            w_f32 = t_one.to(torch.float32)
-            # Real NVFP4 quantization-error sensitivity instead of naive weight L2 norm!
-            q_err = (
-                (w_f32 - quantize_nvfp4_rtn(w_f32).dequantize(dtype=torch.float32)).pow(2)
-                if (w_f32.ndim == 2 and w_f32.shape[1] % 32 == 0)
-                else w_f32.pow(2)
-            )
-            score = float(q_err.mean().item())
+            if wname in down_scores_map:
+                score = down_scores_map[wname]
+            else:
+                loaded_one = reader.load_tensors([wname], target_dtype=dtype)
+                _record_loaded_batch(loaded_one)
+                t_one = loaded_one[wname]
+                score = _fast_nvfp4_rtn_mse(t_one, dev=dev)
+                down_scores_map[wname] = score
+                sens_dirty = True
+                del loaded_one, t_one
             mid_down_candidates.append((score, wname))
-            del loaded_one, t_one, w_f32, q_err
+        if sens_dirty and down_scores_map:
+            cached_sens["down_proj_scores"] = down_scores_map
         if mid_down_candidates:
             mid_down_candidates.sort(key=lambda x: x[0], reverse=True)
             frac = float(fisher_fp8_frac) if use_marlin_fp8_elevation else 0.5
             k_top = max(1, int(math.ceil(max(0.0, min(1.0, frac)) * len(mid_down_candidates))))
             for _, wname in mid_down_candidates[:k_top]:
                 elevated_down_proj_weights.add(wname)
+
+    if cache_dir is not None and sens_dirty:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        (cache_dir / "sensitivity_scores.json").write_text(
+            json.dumps(cached_sens, indent=2, sort_keys=True), encoding="utf-8"
+        )
 
     # Partition keys by transformer layer index vs non-layer keys
     # Stream giant PLE ngram_embedding shards 1-by-1 in non_layer_keys to keep RAM/VRAM O(1 shard)!
@@ -3951,8 +4189,7 @@ def quantize_hf_model_streaming(
         if pname in engram_ple_weight_names or (_is_engram_or_ple(pname) and w.ndim == 2):
             if w.ndim == 2 and (w.shape[1] % 32 == 0):
                 gs = 128 if (w.shape[1] % 128 == 0) else 32
-                w_dev = w.to(device=dev, dtype=torch.float32) if dev.type == "cuda" else w
-                qt_e = _quantize_engram_gaterq_4bit(w_dev, group_size=gs)
+                qt_e = _quantize_engram_gaterq_4bit(w, group_size=gs, device=dev)
                 rec_e = FRK1TensorRecord(
                     name=pname,
                     mode=FrankMode.MODE_N_INT4_G128,
@@ -3978,13 +4215,14 @@ def quantize_hf_model_streaming(
             engram_ple_meta.append(pname)
             return make_fp8_row_frk1_record(
                 pname,
-                w.to(device=dev, dtype=torch.float32),
+                w,
                 role="engram_ple_fp8_mmap",
                 extra_meta={
                     "policy": "gaterq_x2_non_zipf",
                     "zipf_tiering_forbidden": True,
                     "host_mmap_eligible": True,
                 },
+                device=dev,
             )
 
         # 1. MoE Router -> strictly FP32
@@ -4396,12 +4634,12 @@ def quantize_hf_model_streaming(
             lidx_cur = _extract_layer_index(pname)
             is_fp8_moe = (lidx_cur in promoted_moe_fp8_layers) or (q_mode == FrankMode.FP8_BLK128)
             if is_fp8_moe:
-                w2d = w.reshape(e_cnt * n_out, k_in).to(device=dev, dtype=torch.float32)
                 rec_3d = make_fp8_row_frk1_record(
                     pname,
-                    w2d,
+                    w.reshape(e_cnt * n_out, k_in),
                     role="moe_packed_3d_l0_fp8" if lidx_cur == 0 else "moe_packed_3d_fp8",
                     extra_meta={"packed_3d_shape": [e_cnt, n_out, k_in]},
+                    device=dev,
                 )
                 layer_specs.append(
                     LayerQuantSpec(
@@ -4437,31 +4675,52 @@ def quantize_hf_model_streaming(
                     )
                 )
                 return rec_mc
-            # Quantize in 32-expert chunks on GPU (peak VRAM < 300 MB) sharing a single s_global!
-            sg_3d = compute_shared_s_global([w.reshape(e_cnt * n_out, k_in)])
-            packed_chunks: List[torch.Tensor] = []
-            scale_chunks: List[torch.Tensor] = []
-            chunk_e = 32
-            for e0 in range(0, e_cnt, chunk_e):
-                e1 = min(e_cnt, e0 + chunk_e)
-                wc = w[e0:e1].reshape((e1 - e0) * n_out, k_in).to(device=dev, dtype=torch.float32)
-                qc = quantize_nvfp4(wc, s_global=sg_3d, fusion_group=0)
-                packed_chunks.append(qc.w_packed.cpu())
-                scale_chunks.append(qc.w_scales.cpu())
-                del wc, qc
-            w_p_all = torch.cat(packed_chunks, dim=0).contiguous()
-            w_s_all = torch.cat(scale_chunks, dim=0).contiguous()
+            if q_mode == FrankMode.MODE_M_MXFP4_H32:
+                qt_3d_mx = quantize_mxfp4_3d_moe(w, rot_seed=int(rot_seed), device=dev)
+                rec_mx = FRK1TensorRecord(
+                    name=pname,
+                    mode=FrankMode.MODE_M_MXFP4_H32,
+                    logical_shape=(e_cnt * n_out, k_in),
+                    blobs=[
+                        FRK1BlobSpec("w_packed", qt_3d_mx.w_packed, "weight", 4096),
+                        FRK1BlobSpec("w_scales", qt_3d_mx.w_scales, "scale", 128),
+                    ],
+                    fusion_group=0,
+                    rot_seed=int(qt_3d_mx.rot_seed),
+                    s_global=1.0,
+                    group_size=32,
+                    superblock_size=32,
+                    extra_meta={
+                        "bits": 4,
+                        "role": "moe_packed_3d_mxfp4",
+                        "packed_3d_shape": [e_cnt, n_out, k_in],
+                    },
+                )
+                layer_specs.append(
+                    LayerQuantSpec(
+                        name=pname,
+                        mode=FrankMode.MODE_M_MXFP4_H32,
+                        fusion_group=0,
+                        s_global=1.0,
+                        rotation_kind="block_local_h32" if qt_3d_mx.rot_seed != 0 else "none",
+                        rotation_block_size=32 if qt_3d_mx.rot_seed != 0 else 1,
+                        rot_seed=int(qt_3d_mx.rot_seed),
+                        max_batch_m=int(max_batch_m),
+                    )
+                )
+                return rec_mx
+            qt_3d_nv = quantize_nvfp4_3d_moe(w, device=dev)
             rec_nv = FRK1TensorRecord(
                 name=pname,
                 mode=FrankMode.MODE_N_NVFP4,
                 logical_shape=(e_cnt * n_out, k_in),
                 blobs=[
-                    FRK1BlobSpec("w_packed", w_p_all, "weight", 4096),
-                    FRK1BlobSpec("w_scales", w_s_all, "scale", 128),
+                    FRK1BlobSpec("w_packed", qt_3d_nv.w_packed, "weight", 4096),
+                    FRK1BlobSpec("w_scales", qt_3d_nv.w_scales, "scale", 128),
                 ],
                 fusion_group=0,
                 rot_seed=0,
-                s_global=float(sg_3d),
+                s_global=float(qt_3d_nv.s_global),
                 group_size=16,
                 superblock_size=32,
                 extra_meta={
@@ -4474,7 +4733,7 @@ def quantize_hf_model_streaming(
                     name=pname,
                     mode=FrankMode.MODE_N_NVFP4,
                     fusion_group=0,
-                    s_global=float(sg_3d),
+                    s_global=float(qt_3d_nv.s_global),
                     rotation_kind="none",
                     rotation_block_size=1,
                     rot_seed=0,
@@ -4503,15 +4762,28 @@ def quantize_hf_model_streaming(
     # Use zero-copy 4 MiB reserved header slot for real checkpoints (>= 512 MiB) so finalize() is ~2 ms
     # with 0 B duplicate temp file on disk (instead of copying 30+ GB on spinning HDDs!).
     _reserve_hdr = (4 * 1024 * 1024) if (reader.total_param_bytes >= 512 * 1024 * 1024) else 0
-    with StreamingFRK1Writer(frk1_path, reserve_header_bytes=_reserve_hdr) as writer:
+    _calib_save_x_ref: Dict[int, Dict[str, torch.Tensor]] = {}
+    _calib_save_x_q: Dict[int, Dict[str, torch.Tensor]] = {}
+    _use_cached_calib = (
+        cached_calib is not None
+        and isinstance(cached_calib, dict)
+        and "x_ref_by_layer" in cached_calib
+    )
+
+    _enable_prefetch = (_peak_tracker is None) and (reader.total_disk_bytes >= 4 * 1024 * 1024)
+    active_layers = [lidx for lidx in range(arch.num_layers) if layer_keys.get(lidx)]
+
+    with StreamingFRK1Writer(frk1_path, reserve_header_bytes=_reserve_hdr, async_write=True) as writer:
         # -----------------------------------------------------------------
-        # Stream Transformer Layers 0 .. num_layers-1 (strictly 1 layer live!)
+        # Stream Transformer Layers 0 .. num_layers-1 (strictly O(1 layer)!)
         # -----------------------------------------------------------------
-        for lidx in range(arch.num_layers):
-            keys_l = layer_keys.get(lidx, [])
-            if not keys_l:
-                continue
-            layer_params, layer_fp8_pt = _load_unit_params(keys_l)
+        layer_stream = _AsyncPrefetchIterator(
+            active_layers,
+            lambda li: _load_unit_params(layer_keys[li]),
+            enabled=_enable_prefetch,
+        )
+        for lidx, (layer_params, layer_fp8_pt) in layer_stream:
+            keys_l = layer_keys[lidx]
             layer_absorbed_set = set()
 
             # Step 1 (layer-local): Optional RoPE-free ManifoldKV R_v / MLA absorption
@@ -4592,12 +4864,17 @@ def quantize_hf_model_streaming(
                     layer_params[pname] = b_tensor.to(torch.float32)
                     k_proj_biases_meta[pname] = {"layer_idx": int(k_bias_by_name[pname]), "dtype_contract": "fp32"}
 
-            # Step 3 (layer-local): Streaming Path-B block-to-block calibration forward + FEED
+            # Step 3 (layer-local): Streaming Path-B block-to-block calibration forward + FEED (or calib-cache hit!)
             x_ref_layer: Dict[str, torch.Tensor] = {}
             x_q_layer: Dict[str, torch.Tensor] = {}
             layer_prefix_cur: Optional[str] = None
             layer_rot_cur: Optional[nn.Module] = None
-            if calib_mode_norm == "full" and meta_layers is not None and lidx < len(meta_layers) and hidden_list:
+            if calib_mode_norm == "full" and _use_cached_calib and cached_calib is not None:
+                c_ref = cached_calib.get("x_ref_by_layer", {}).get(lidx, {})
+                c_q = cached_calib.get("x_q_by_layer", {}).get(lidx, {})
+                x_ref_layer = {str(k): v.to(torch.float32) for k, v in c_ref.items()}
+                x_q_layer = {str(k): v.to(torch.float32) for k, v in c_q.items()} if c_q else x_ref_layer
+            elif calib_mode_norm == "full" and meta_layers is not None and lidx < len(meta_layers) and hidden_list:
                 layer_prefix = layer_prefix_template.format(i=lidx)
                 layer_prefix_cur = layer_prefix
                 text_cfg_l = getattr(config, "text_config", None) or config
@@ -4661,6 +4938,10 @@ def quantize_hf_model_streaming(
                                     w_e = layer_params.get(f"{elin}.weight")
                                     if w_e is not None and w_e.shape[1] == xe.shape[1]:
                                         x_ref_layer[elin] = xe
+                if cache_dir is not None:
+                    _calib_save_x_ref[lidx] = {k: v.detach().to("cpu", dtype=torch.bfloat16) for k, v in x_ref_layer.items()}
+                    if x_q_layer is not x_ref_layer:
+                        _calib_save_x_q[lidx] = {k: v.detach().to("cpu", dtype=torch.bfloat16) for k, v in x_q_layer.items()}
 
             # Step 5 (layer-local): GPU-accelerated shared norm folding + shared s_global (Law 3 & Law 4)
             layer_folded_norms: Dict[str, bool] = {}
@@ -4826,8 +5107,7 @@ def quantize_hf_model_streaming(
                 x_q_layer.clear()
             del layer_params, layer_fp8_pt, x_ref_layer, x_q_layer
             gc.collect()
-            if dev.type == "cuda":
-                torch.cuda.empty_cache()
+            _empty_accel_cache(dev)
 
         # -----------------------------------------------------------------
         # Stream Final Non-Layer Tensors (embed_tokens, final_norm, lm_head)
@@ -4853,9 +5133,11 @@ def quantize_hf_model_streaming(
                 "deleted_online_gemms_per_layer": 2,
             }
 
-        # Compute h_bf16 from final_norm if Path B streaming calibration ran
+        # Compute h_bf16 from final_norm if Path B streaming calibration ran (or load from calib_cache)
         h_bf16: Optional[torch.Tensor] = None
-        if (
+        if calib_mode_norm == "full" and _use_cached_calib and cached_calib is not None and cached_calib.get("h_bf16") is not None:
+            h_bf16 = cached_calib["h_bf16"].to(torch.float32)
+        elif (
             calib_mode_norm == "full"
             and hidden_list
             and meta_base is not None
@@ -4879,6 +5161,19 @@ def quantize_hf_model_streaming(
                 h_bf16 = torch.cat(chunks_h, dim=0)[:256]
                 del nmod, fn_loaded, chunks_h
         hidden_list.clear()
+
+        if cache_dir is not None and calib_mode_norm == "full" and not _use_cached_calib and (_calib_save_x_ref or h_bf16 is not None):
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {
+                    "x_ref_by_layer": _calib_save_x_ref,
+                    "x_q_by_layer": _calib_save_x_q,
+                    "h_bf16": h_bf16.detach().to("cpu", dtype=torch.bfloat16) if h_bf16 is not None else None,
+                },
+                str(cache_dir / "calib_activations.pt"),
+            )
+        _calib_save_x_ref.clear()
+        _calib_save_x_q.clear()
 
         # Handle final_norm + lm_head together if Step 7 Forward-KL polish applies, else 1 tensor at a time
         handled_non_layer = set()
@@ -4919,7 +5214,7 @@ def quantize_hf_model_streaming(
                 lm_w_q = _dequantize_signed_e4m3_rows(bmap["w_fp8"], bmap["w_scales"])
             # For large vocab (e.g. V>=100K, >5 GB FP32), avoid multi-minute CPU matmuls;
             # run on GPU if enough VRAM or cap polish_steps when CPU-bound.
-            polish_dev = dev if (dev.type == "cuda" and lm_w_q.numel() * 4 < 6_000_000_000) else torch.device("cpu")
+            polish_dev = dev if (_is_accel(dev) and lm_w_q.numel() * 4 < 6_000_000_000) else torch.device("cpu")
             eff_polish_steps = int(polish_steps)
             if polish_dev.type == "cpu" and lm_w_q.numel() > 200_000_000:
                 eff_polish_steps = 0
@@ -4953,15 +5248,20 @@ def quantize_hf_model_streaming(
             handled_non_layer.update((fnorm_weight_name, lm_head_weight_name))
             del lm_obj, lm_w_q, h_unit, fnorm_w, polished_gamma
             gc.collect()
-            if dev.type == "cuda":
-                torch.cuda.empty_cache()
+            _empty_accel_cache(dev)
 
-        for pname in non_layer_keys:
-            if pname in handled_non_layer:
-                continue
-            if arch.tie_word_embeddings and embed_weight_name and pname == embed_weight_name and lm_head_weight_name:
-                continue
-            u_params, u_fp8_pt = _load_unit_params([pname])
+        rem_non_layer = [
+            pname
+            for pname in non_layer_keys
+            if pname not in handled_non_layer
+            and not (arch.tie_word_embeddings and embed_weight_name and pname == embed_weight_name and lm_head_weight_name)
+        ]
+        non_layer_stream = _AsyncPrefetchIterator(
+            rem_non_layer,
+            lambda pn: _load_unit_params([pn]),
+            enabled=_enable_prefetch,
+        )
+        for pname, (u_params, u_fp8_pt) in non_layer_stream:
             if pname not in u_params:
                 continue
             qobj = _quantize_unit_tensor(
@@ -4980,8 +5280,7 @@ def quantize_hf_model_streaming(
             u_fp8_pt.clear()
             del u_params, u_fp8_pt
             gc.collect()
-            if dev.type == "cuda":
-                torch.cuda.empty_cache()
+            _empty_accel_cache(dev)
 
         # Step 8: Validate ALL 6 Non-Composition Laws + R141
         domain_spec = DomainPrecisionSpec(
@@ -5234,3 +5533,1214 @@ def quantize_hf_model_streaming(
     if verbose:
         print(report.format_summary())
     return report
+
+
+def quantize_hf_model_multi_tier(
+    model_or_path: Union[str, Path],
+    tier_specs: Sequence[Mapping[str, Any]],
+    *,
+    calib_mode: str = "online",
+    calib_data: Optional[Union[str, Path]] = None,
+    calib_cache: Optional[Union[str, Path]] = None,
+    calib_max_samples: int = 8,
+    calib_seq_len: int = 128,
+    rot_seed: int = 1337,
+    max_batch_m: int = 16,
+    device: str = "auto",
+    dtype: torch.dtype = torch.bfloat16,
+    verbose: bool = True,
+) -> Dict[str, HFQuantizeReport]:
+    """Single-pass multi-tier streaming quantizer for `frank ladder-build`.
+
+    Reads the BF16 safetensors checkpoint ONCE, runs sensitivity ranking (and optional Path-B
+    calibration) ONCE, streams every layer & Engram/PLE shard ONCE with double-buffered disk
+    prefetch, deduplicates identical quantized tensors across tiers (e.g. GateRQ PLE shards,
+    GDN/shared-expert FP8 spine, attention, matching NVFP4/FP8 MoE layers, norms/routers),
+    and writes all tiers in parallel via async `StreamingFRK1Writer` instances!
+
+    Enforces all 6 Non-Composition Laws + R141 independently on every emitted tier.
+    """
+    t_start = time.perf_counter()
+    if not tier_specs:
+        return {}
+
+    dev = _resolve_device(device)
+    model_dir = _resolve_local_safetensors_dir(model_or_path)
+    model_source_str = str(model_or_path)
+    calib_mode_norm = str(calib_mode).strip().lower()
+    if calib_mode_norm not in ("online", "full"):
+        raise ValueError(f"calib_mode must be 'online' or 'full', got {calib_mode!r}")
+
+    eff_calib_texts: Optional[Sequence[str]] = None
+    if calib_data is not None:
+        eff_calib_texts = load_calib_texts_from_file(calib_data, max_samples=max(1, int(calib_max_samples)))
+
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, PretrainedConfig
+
+    try:
+        config = AutoConfig.from_pretrained(str(model_dir), trust_remote_code=True)
+    except Exception:
+        cfg_json = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+        config = PretrainedConfig.from_dict(cfg_json)
+        if "text_config" in cfg_json and isinstance(cfg_json["text_config"], dict):
+            config.text_config = PretrainedConfig.from_dict(cfg_json["text_config"])
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
+    except Exception:
+        tokenizer = None
+
+    reader = SafetensorsShardReader(model_dir)
+    native_q = _detect_native_quant_from_safetensors(model_dir, config, reader)
+    arch = _detect_architecture_from_safetensors(config, reader)
+
+    lm_head_weight_name = f"{arch.lm_head_name}.weight" if arch.lm_head_name else None
+    embed_weight_name = f"{arch.embed_tokens_name}.weight" if arch.embed_tokens_name else None
+
+    all_param_keys = [
+        k for k in sorted(reader.weight_map.keys())
+        if not k.endswith(".weight_scale_inv") and not k.endswith(".scale_inv")
+    ]
+    bf16_baseline_bytes = 0
+    for k in all_param_keys:
+        if arch.tie_word_embeddings and lm_head_weight_name and embed_weight_name and k == lm_head_weight_name:
+            continue
+        bf16_baseline_bytes += math.prod(reader.shapes[k]) * 2
+
+    # 1. Single shared sensitivity ranking pass (or load from calib_cache)
+    cache_dir: Optional[Path] = None
+    cached_sens: Dict[str, Any] = {}
+    cached_calib: Optional[Dict[str, Any]] = None
+    if calib_cache is not None:
+        cache_dir = _compute_calib_cache_dir(
+            calib_cache,
+            reader,
+            calib_mode=calib_mode_norm,
+            calib_data=calib_data,
+            calib_max_samples=calib_max_samples,
+            calib_seq_len=calib_seq_len,
+        )
+        sens_file = cache_dir / "sensitivity_scores.json"
+        if sens_file.is_file():
+            try:
+                cached_sens = json.loads(sens_file.read_text(encoding="utf-8"))
+            except Exception:
+                cached_sens = {}
+        cal_file = cache_dir / "calib_activations.pt"
+        if calib_mode_norm == "full" and cal_file.is_file():
+            try:
+                cached_calib = torch.load(str(cal_file), map_location="cpu", weights_only=True)
+            except Exception:
+                cached_calib = None
+
+    sens_dirty = False
+    moe_3d_keys = [k for k in all_param_keys if ".experts." in k and ("gate_up_proj" in k or "down_proj" in k)]
+    moe_3d_scores: Dict[int, float] = {}
+    if "moe_3d_scores" in cached_sens and cached_sens["moe_3d_scores"]:
+        moe_3d_scores = {int(k): float(v) for k, v in cached_sens["moe_3d_scores"].items()}
+    elif moe_3d_keys and any(getattr(ts["recipe"], "fisher_fp8_frac", 0.0) > 0.0 for ts in tier_specs):
+        for mk in moe_3d_keys:
+            li_m = _extract_layer_index(mk)
+            if li_m is None:
+                continue
+            loaded_m = reader.load_tensors([mk], target_dtype=dtype)
+            wm = loaded_m[mk]
+            if wm.ndim == 3 and (wm.shape[2] % 32 == 0):
+                step_e = max(1, int(wm.shape[0]) // 16)
+                sub_w = wm[::step_e].reshape(-1, int(wm.shape[2]))
+                moe_3d_scores[li_m] = moe_3d_scores.get(li_m, 0.0) + _fast_nvfp4_rtn_mse(sub_w, dev=dev)
+                del sub_w
+            del loaded_m, wm
+        cached_sens["moe_3d_scores"] = {str(k): float(v) for k, v in moe_3d_scores.items()}
+        sens_dirty = True
+
+    need_down_scores = any(
+        getattr(ts["recipe"], "fisher_fp8_frac", 0.0) > 0.0
+        or QUANTIZE_PRESETS.get(str(ts["recipe"].preset).lower(), {}).get("elevate_down_proj_fisher", False)
+        for ts in tier_specs
+    )
+    down_scores_map: Dict[str, float] = {
+        str(k): float(v) for k, v in (cached_sens.get("down_proj_scores", {}) or {}).items()
+    }
+    if need_down_scores:
+        for q_mod in arch.quantizable_linears:
+            if not _is_down_projection(q_mod):
+                continue
+            wname = f"{q_mod}.weight"
+            if wname not in down_scores_map:
+                loaded_one = reader.load_tensors([wname], target_dtype=dtype)
+                down_scores_map[wname] = _fast_nvfp4_rtn_mse(loaded_one[wname], dev=dev)
+                sens_dirty = True
+                del loaded_one
+        if sens_dirty and down_scores_map:
+            cached_sens["down_proj_scores"] = down_scores_map
+
+    if cache_dir is not None and sens_dirty:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        (cache_dir / "sensitivity_scores.json").write_text(
+            json.dumps(cached_sens, indent=2, sort_keys=True), encoding="utf-8"
+        )
+
+    # 2. Build per-tier resolved state & writers
+    tier_states: List[Dict[str, Any]] = []
+    _reserve_hdr = (4 * 1024 * 1024) if (reader.total_param_bytes >= 512 * 1024 * 1024) else 0
+    for ts in tier_specs:
+        rec = ts["recipe"]
+        t_out = Path(ts["out_dir"])
+        t_out.mkdir(parents=True, exist_ok=True)
+        preset_name = str(rec.preset).strip().lower()
+        pspec = QUANTIZE_PRESETS.get(preset_name, QUANTIZE_PRESETS["near-lossless"])
+        q_mode = _resolve_mode_arg(rec.base_mode)
+        attn_prec = str(rec.attn_precision).strip().lower()
+        protect_spine = preset_name in ("lossless-max", "near-lossless")
+        protect_edge = bool(pspec["protect_edge_mlp_mxfp6"])
+        elevate_down = bool(pspec["elevate_down_proj_fisher"])
+        lm_head_policy = str(getattr(rec, "lm_head_policy", pspec["lm_head_policy"]))
+        allow_cold_mc = bool(rec.allow_cold_mode_c)
+        cold_mc_n16 = int(rec.cold_mode_c_n16)
+        cold_moe_mode = str(pspec["cold_moe_mode"])
+        comp_rank = int(getattr(rec, "compensator_rank", 0))
+        offload_vis = bool(getattr(rec, "offload_vision", False))
+        f_frac = float(getattr(rec, "fisher_fp8_frac", 0.0)) if getattr(rec, "marlin_pure", True) else 0.0
+        use_marlin_fp8_elev = f_frac > 0.0
+
+        edge_set = set()
+        if protect_edge and arch.num_layers >= 1:
+            edge_set.add(0)
+            if arch.num_layers >= 3:
+                edge_set.add(arch.num_layers - 1)
+
+        prom_moe: set[int] = set()
+        if q_mode == FrankMode.FP8_BLK128:
+            prom_moe = set(range(arch.num_layers))
+        elif use_marlin_fp8_elev and moe_3d_scores:
+            target_k = int(round(max(0.0, min(1.0, f_frac)) * len(moe_3d_scores)))
+            if protect_spine and 0 in moe_3d_scores:
+                target_k = max(1, target_k)
+                prom_moe.add(0)
+            if target_k >= 2 and (arch.num_layers - 1) in moe_3d_scores:
+                prom_moe.add(arch.num_layers - 1)
+            rem_slots = max(0, target_k - len(prom_moe))
+            if rem_slots > 0:
+                ranked_moe = sorted(((sc, li) for li, sc in moe_3d_scores.items() if li not in prom_moe), reverse=True)
+                for _, li in ranked_moe[:rem_slots]:
+                    prom_moe.add(li)
+        elif protect_spine:
+            prom_moe.add(0)
+
+        elev_down: set[str] = set()
+        if elevate_down or use_marlin_fp8_elev:
+            cands = [
+                (down_scores_map.get(f"{qm}.weight", 0.0), f"{qm}.weight")
+                for qm in arch.quantizable_linears
+                if _is_down_projection(qm) and (_extract_layer_index(qm) not in edge_set)
+            ]
+            if cands:
+                cands.sort(key=lambda x: x[0], reverse=True)
+                frac = f_frac if use_marlin_fp8_elev else 0.5
+                k_top = max(1, int(math.ceil(max(0.0, min(1.0, frac)) * len(cands))))
+                for _, wn in cands[:k_top]:
+                    elev_down.add(wn)
+
+        tier_states.append(
+            {
+                "tier_label": str(ts["tier_label"]),
+                "out_dir": t_out,
+                "frk1_path": t_out / "model.frk1",
+                "recipe": rec,
+                "preset_name": preset_name,
+                "q_mode": q_mode,
+                "attn_prec": attn_prec,
+                "protect_spine": protect_spine,
+                "edge_set": edge_set,
+                "prom_moe": prom_moe,
+                "elev_down": elev_down,
+                "use_marlin_fp8_elev": use_marlin_fp8_elev,
+                "lm_head_policy": lm_head_policy,
+                "allow_cold_mc": allow_cold_mc,
+                "cold_mc_n16": cold_mc_n16,
+                "cold_moe_mode": cold_moe_mode,
+                "comp_rank": comp_rank,
+                "offload_vision": offload_vis,
+                "writer": StreamingFRK1Writer(
+                    t_out / "model.frk1",
+                    reserve_header_bytes=_reserve_hdr,
+                    async_write=True,
+                    max_queue_items=2,
+                ),
+                "layer_specs": [],
+                "valid_fusion_members": {},
+                "engram_ple_meta": [],
+                "k_proj_biases_meta": {},
+                "dedup_hits": 0,
+                "dedup_misses": 0,
+            }
+        )
+
+    # Partition keys once across all tiers
+    any_keeps_vision = any(not st["offload_vision"] for st in tier_states)
+    layer_keys: Dict[int, List[str]] = {i: [] for i in range(arch.num_layers)}
+    non_layer_keys: List[str] = []
+    for k in all_param_keys:
+        if _is_vision_tensor(k):
+            if any_keeps_vision:
+                non_layer_keys.append(k)
+            continue
+        if "ngram_embedding.shard_" in k:
+            non_layer_keys.append(k)
+            continue
+        lidx = _extract_layer_index(k)
+        if lidx is not None and lidx in layer_keys:
+            layer_keys[lidx].append(k)
+        else:
+            non_layer_keys.append(k)
+    if lm_head_weight_name and lm_head_weight_name not in non_layer_keys and reader.has_key(lm_head_weight_name):
+        non_layer_keys.append(lm_head_weight_name)
+
+    name_to_gid: Dict[str, int] = {}
+    layer_fusion_groups: Dict[int, List[int]] = {}
+    for gid, members in arch.fusion_groups.items():
+        for m in members:
+            name_to_gid[m] = int(gid)
+        lidx = _extract_layer_index(members[0])
+        if lidx is not None:
+            layer_fusion_groups.setdefault(lidx, []).append(int(gid))
+
+    k_bias_by_name = {bname: lidx for bname, lidx in arch.k_proj_biases}
+    router_weight_names = {f"{r}.weight" for r in arch.moe_routers}
+    router_bias_names = {f"{r}.bias" for r in arch.moe_routers}
+    gdn_weight_names = {f"{g}.weight" for g in arch.gdn_protected_modules}
+    engram_ple_weight_names = {f"{e}.weight" for e in arch.engram_ple_modules}
+    quant_linear_weight_names = {f"{q}.weight" for q in arch.quantizable_linears}
+    quant_linears_by_layer: Dict[int, List[str]] = {}
+    for qm in arch.quantizable_linears:
+        lidx = _extract_layer_index(qm)
+        if lidx is not None:
+            quant_linears_by_layer.setdefault(lidx, []).append(qm)
+
+    # Optional single-pass Path-B calibration forward setup
+    meta_layers: Any = None
+    rotary_emb: Optional[nn.Module] = None
+    hidden_list: List[torch.Tensor] = []
+    attn_impl = "sdpa"
+    layer_prefix_template = "model.layers.{i}"
+    _use_cached_calib = (
+        cached_calib is not None
+        and isinstance(cached_calib, dict)
+        and "x_ref_by_layer" in cached_calib
+    )
+    _calib_save_x_ref: Dict[int, Dict[str, torch.Tensor]] = {}
+    if calib_mode_norm == "full" and not _use_cached_calib:
+        calib_batches = _prepare_calib_batches(
+            tokenizer=tokenizer,
+            vocab_size=arch.vocab_size or 256,
+            calib_texts=eff_calib_texts,
+            calib_input_ids=None,
+            max_samples=calib_max_samples,
+            seq_len=calib_seq_len,
+            device=torch.device("cpu"),
+        )
+        with torch.device("meta"):
+            try:
+                meta_model = AutoModelForCausalLM.from_config(config)
+            except ValueError:
+                from transformers import AutoModel, AutoModelForImageTextToText
+
+                try:
+                    meta_model = AutoModelForImageTextToText.from_config(config)
+                except ValueError:
+                    meta_model = AutoModel.from_config(config)
+        text_cfg = getattr(config, "text_config", None) or config
+        attn_impl = str(
+            getattr(text_cfg, "_attn_implementation", None)
+            or getattr(meta_model.config, "_attn_implementation", "sdpa")
+            or "sdpa"
+        )
+        meta_base = (
+            getattr(meta_model, "model", None)
+            or getattr(meta_model, "transformer", None)
+            or getattr(meta_model, "backbone", None)
+        )
+        if meta_base is not None and hasattr(meta_base, "language_model"):
+            meta_base = getattr(meta_base, "language_model")
+        if meta_base is not None:
+            meta_layers = getattr(meta_base, "layers", None) or getattr(meta_base, "h", None)
+            rotary_emb = _instantiate_streaming_rotary(meta_base, text_cfg, dev)
+        for k in all_param_keys:
+            if _is_vision_tensor(k):
+                continue
+            m = _LAYER_INDEX_RE.search(k)
+            if m is not None:
+                pref_before = k[: m.end() - 1]
+                lnum = m.group(1)
+                layer_prefix_template = pref_before[: -len(lnum)] + "{i}"
+                break
+        if embed_weight_name and reader.has_key(embed_weight_name):
+            emb_loaded = reader.load_tensors([embed_weight_name], target_dtype=dtype)
+            emb_w = emb_loaded[embed_weight_name].to(device=dev, dtype=dtype)
+            with torch.no_grad():
+                for ids in calib_batches:
+                    hidden_list.append(F.embedding(ids.to(dev), emb_w).detach().to("cpu"))
+            del emb_w, emb_loaded
+            _empty_accel_cache(dev)
+
+    fp8_dtypes = tuple(
+        dt
+        for dt in (
+            getattr(torch, "float8_e4m3fn", None),
+            getattr(torch, "float8_e4m3fnuz", None),
+            getattr(torch, "float8_e5m2", None),
+        )
+        if dt is not None
+    )
+
+    def _load_unit(keys: Sequence[str]):
+        scale_keys = []
+        for k in keys:
+            if k.endswith(".weight"):
+                pref = k[: -len(".weight")]
+                for sc_suf in (".weight_scale_inv", ".scale_inv"):
+                    sk = pref + sc_suf
+                    if sk in reader.weight_map:
+                        scale_keys.append(sk)
+        raw_loaded = reader.load_tensors(list(keys) + scale_keys, target_dtype=dtype)
+        unit_params: Dict[str, torch.Tensor] = {}
+        unit_fp8_pt: Dict[str, Tuple[torch.Tensor, torch.Tensor, Tuple[int, int]]] = {}
+        for k in keys:
+            if k not in raw_loaded:
+                continue
+            t = raw_loaded[k]
+            if t.dtype in fp8_dtypes:
+                pref = k[: -len(".weight")] if k.endswith(".weight") else k
+                sc = raw_loaded.get(pref + ".weight_scale_inv") or raw_loaded.get(pref + ".scale_inv")
+                if sc is not None:
+                    unit_fp8_pt[k] = (t, sc, native_q.weight_block_size)
+                unit_params[k] = dequantize_native_fp8_block(
+                    t, sc, block_size=native_q.weight_block_size, dtype=torch.float32
+                )
+            else:
+                unit_params[k] = t
+        return unit_params, unit_fp8_pt
+
+    def _quantize_for_tier(
+        st: Dict[str, Any],
+        pname: str,
+        w: torch.Tensor,
+        *,
+        unit_fp8_pt: Mapping[str, Tuple[torch.Tensor, torch.Tensor, Tuple[int, int]]],
+        group_s_global: Mapping[int, float],
+        x_ref_layer: Mapping[str, torch.Tensor],
+        dedup_cache: Dict[Any, Any],
+    ) -> Tuple[Optional[Any], List[Tuple[str, FRK1TensorRecord]]]:
+        if _is_vision_tensor(pname) and st["offload_vision"]:
+            return None, []
+        if arch.tie_word_embeddings and embed_weight_name and pname == embed_weight_name and lm_head_weight_name:
+            return None, []
+
+        # Build canonical dedup key so identical quantized tensors across tiers are computed ONCE!
+        if _is_bf16_strict_spine(pname):
+            dkey: Any = (pname, "bf16_spine")
+            if dkey in dedup_cache:
+                st["dedup_hits"] += 1
+                return dedup_cache[dkey], []
+            st["dedup_misses"] += 1
+            obj = make_raw_frk1_record(pname, w.to(torch.bfloat16), role="bf16_spine_protected")
+            dedup_cache[dkey] = obj
+            return obj, []
+
+        if pname in engram_ple_weight_names or (_is_engram_or_ple(pname) and w.ndim == 2):
+            st["engram_ple_meta"].append(pname)
+            if w.ndim == 2 and (w.shape[1] % 32 == 0):
+                gs = 128 if (w.shape[1] % 128 == 0) else 32
+                dkey = (pname, "engram_ple_4bit", gs)
+                if dkey in dedup_cache:
+                    st["dedup_hits"] += 1
+                    return dedup_cache[dkey], []
+                st["dedup_misses"] += 1
+                qt_e = _quantize_engram_gaterq_4bit(w, group_size=gs, device=dev)
+                rec_e = FRK1TensorRecord(
+                    name=pname,
+                    mode=FrankMode.MODE_N_INT4_G128,
+                    logical_shape=(int(w.shape[0]), int(w.shape[1])),
+                    blobs=[
+                        FRK1BlobSpec("w_packed", qt_e.w_packed.cpu(), "weight", 4096),
+                        FRK1BlobSpec("w_scales", qt_e.w_scales.cpu(), "scale", 128),
+                    ],
+                    fusion_group=0,
+                    rot_seed=0,
+                    s_global=1.0,
+                    group_size=gs,
+                    superblock_size=32,
+                    extra_meta={
+                        "role": "engram_ple_4bit_mmap",
+                        "policy": "gaterq_x2_non_zipf",
+                        "zipf_tiering_forbidden": True,
+                        "host_mmap_eligible": True,
+                    },
+                )
+                dedup_cache[dkey] = rec_e
+                return rec_e, []
+            dkey = (pname, "engram_ple_fp8")
+            if dkey in dedup_cache:
+                st["dedup_hits"] += 1
+                return dedup_cache[dkey], []
+            st["dedup_misses"] += 1
+            rec_e8 = make_fp8_row_frk1_record(
+                pname,
+                w,
+                role="engram_ple_fp8_mmap",
+                extra_meta={"policy": "gaterq_x2_non_zipf", "zipf_tiering_forbidden": True, "host_mmap_eligible": True},
+                device=dev,
+            )
+            dedup_cache[dkey] = rec_e8
+            return rec_e8, []
+
+        if pname in router_weight_names or pname in router_bias_names:
+            dkey = (pname, "fp32_router")
+            if dkey in dedup_cache:
+                st["dedup_hits"] += 1
+                return dedup_cache[dkey], []
+            st["dedup_misses"] += 1
+            obj = make_raw_frk1_record(pname, w.to(torch.float32), role="fp32_router")
+            dedup_cache[dkey] = obj
+            return obj, []
+
+        if pname in k_bias_by_name:
+            st["k_proj_biases_meta"][pname] = {"layer_idx": int(k_bias_by_name[pname]), "dtype_contract": "fp32"}
+            dkey = (pname, "fp32_k_bias")
+            if dkey in dedup_cache:
+                st["dedup_hits"] += 1
+                return dedup_cache[dkey], []
+            st["dedup_misses"] += 1
+            obj = make_raw_frk1_record(pname, w.to(torch.float32), role="fp32_k_bias")
+            dedup_cache[dkey] = obj
+            return obj, []
+
+        if pname in gdn_weight_names or _is_gdn_or_recurrent(pname):
+            dkey = (pname, "gdn")
+            if dkey in dedup_cache:
+                st["dedup_hits"] += 1
+                return dedup_cache[dkey], []
+            st["dedup_misses"] += 1
+            if pname in unit_fp8_pt:
+                orig_fp8, orig_sc_inv, orig_blk = unit_fp8_pt[pname]
+                obj = make_fp8_block_frk1_record(pname, orig_fp8, orig_sc_inv, block_size=orig_blk, role="gdn_native_fp8_passthrough")
+            elif w.ndim == 2 and min(w.shape) >= 32:
+                obj = make_fp8_row_frk1_record(pname, w, role="gdn_fp8_ef", device=dev)
+            else:
+                obj = make_raw_frk1_record(pname, w.to(dtype), role="gdn_bf16_protected")
+            dedup_cache[dkey] = obj
+            return obj, []
+
+        if _is_shared_expert(pname) and w.ndim == 2 and st["protect_spine"]:
+            dkey = (pname, "shared_expert_spine")
+            if dkey in dedup_cache:
+                st["dedup_hits"] += 1
+                return dedup_cache[dkey], []
+            st["dedup_misses"] += 1
+            if min(w.shape) >= 32:
+                obj = make_fp8_row_frk1_record(pname, w, role="shared_expert_fp8", device=dev)
+            else:
+                obj = make_raw_frk1_record(pname, w.to(dtype), role="shared_expert_bf16")
+            dedup_cache[dkey] = obj
+            return obj, []
+
+        if lm_head_weight_name and pname == lm_head_weight_name:
+            pol = st["lm_head_policy"]
+            q_mode = st["q_mode"]
+            dkey = (pname, "lm_head", pol, int(q_mode))
+            if dkey in dedup_cache:
+                st["dedup_hits"] += 1
+                lm_q = dedup_cache[dkey]
+            else:
+                st["dedup_misses"] += 1
+                if w.ndim == 2 and (w.shape[1] % 32 == 0):
+                    v = int(w.shape[0])
+                    if pol == "fp8_all":
+                        t0_sz, t1_sz, t1_mode, t2_n16 = v, 0, "nvfp4", 48
+                    elif pol == "no_mode_c_tail":
+                        t0_sz = min(v, min(16384, max(32, v // 2)))
+                        t1_sz, t1_mode, t2_n16 = v - t0_sz, "nvfp4", 48
+                    elif pol == "zipf_compact":
+                        t0_sz = min(v, min(4096, max(16, v // 8)))
+                        t1_sz = min(v - t0_sz, min(16384, v // 4))
+                        t1_mode, t2_n16 = "int4", 44
+                    else:
+                        t0_sz = min(v, min(8192, max(16, v // 4)))
+                        t1_sz = min(v - t0_sz, min(32768, v // 2))
+                        t1_mode = "nvfp4" if q_mode == FrankMode.MODE_N_NVFP4 else "int4"
+                        t2_n16 = 48
+                    lm_src = w.cpu() if w.numel() > 250_000_000 else w.to(device=dev)
+                    lm_q = quantize_zipf_mckp_vocab(
+                        lm_src,
+                        tier0_size=t0_sz,
+                        tier1_size=t1_sz,
+                        tier0_dtype="fp8",
+                        tier1_mode=t1_mode,
+                        tier2_n16=t2_n16,
+                    ).cpu()
+                else:
+                    lm_q = make_fp8_row_frk1_record(pname, w, role="lm_head_fp8", device=dev)
+                dedup_cache[dkey] = lm_q
+            if isinstance(lm_q, ZipfMCKPVocab):
+                st["layer_specs"].append(
+                    LayerQuantSpec(
+                        name=pname,
+                        mode=FrankMode.ZIPF_MCKP_VOCAB,
+                        fusion_group=0,
+                        s_global=float(getattr(lm_q.tier1_weight, "s_global", 1.0)),
+                    )
+                )
+            return lm_q, []
+
+        # 3D packed MoE experts `[E, N, K]`
+        if w.ndim == 3 and ".experts." in pname and (w.shape[2] % 32 == 0):
+            e_cnt, n_out, k_in = int(w.shape[0]), int(w.shape[1]), int(w.shape[2])
+            lidx_cur = _extract_layer_index(pname)
+            q_mode = st["q_mode"]
+            is_fp8_moe = (lidx_cur in st["prom_moe"]) or (q_mode == FrankMode.FP8_BLK128)
+            if is_fp8_moe:
+                role_s = "moe_packed_3d_l0_fp8" if lidx_cur == 0 else "moe_packed_3d_fp8"
+                dkey = (pname, "moe3d_fp8", role_s)
+                if dkey in dedup_cache:
+                    st["dedup_hits"] += 1
+                    rec_3d = dedup_cache[dkey]
+                else:
+                    st["dedup_misses"] += 1
+                    rec_3d = make_fp8_row_frk1_record(
+                        pname,
+                        w.reshape(e_cnt * n_out, k_in),
+                        role=role_s,
+                        extra_meta={"packed_3d_shape": [e_cnt, n_out, k_in]},
+                        device=dev,
+                    )
+                    dedup_cache[dkey] = rec_3d
+                st["layer_specs"].append(
+                    LayerQuantSpec(name=pname, mode=FrankMode.FP8_BLK128, fusion_group=0, s_global=1.0, max_batch_m=int(max_batch_m))
+                )
+                return rec_3d, []
+            if st["allow_cold_mc"] and st["cold_moe_mode"] == "mode_c":
+                n16_v = st["cold_mc_n16"]
+                dkey = (pname, "moe3d_mode_c", n16_v)
+                if dkey in dedup_cache:
+                    st["dedup_hits"] += 1
+                    rec_mc = dedup_cache[dkey]
+                else:
+                    st["dedup_misses"] += 1
+                    mc_3d = quantize_mode_c(w.to(device=dev, dtype=torch.float32), n16=n16_v)
+                    rec_mc = to_frk1_record(pname, mc_3d)
+                    rec_mc.extra_meta.update({"role": "moe_packed_3d_mode_c", "packed_3d_shape": [e_cnt, n_out, k_in]})
+                    dedup_cache[dkey] = rec_mc
+                st["layer_specs"].append(
+                    LayerQuantSpec(
+                        name=pname,
+                        mode=FrankMode.MODE_C_SLAB,
+                        fusion_group=0,
+                        s_global=1.0,
+                        is_cold_moe_expert=True,
+                        max_batch_m=int(max_batch_m),
+                        codec_family="mode_c",
+                        target_mma="register_unpack",
+                    )
+                )
+                return rec_mc, []
+            if q_mode == FrankMode.MODE_M_MXFP4_H32:
+                dkey = (pname, "moe3d_mxfp4", int(rot_seed))
+                if dkey in dedup_cache:
+                    st["dedup_hits"] += 1
+                    rec_mx = dedup_cache[dkey]
+                else:
+                    st["dedup_misses"] += 1
+                    qt_3d_mx = quantize_mxfp4_3d_moe(w, rot_seed=int(rot_seed), device=dev)
+                    rec_mx = FRK1TensorRecord(
+                        name=pname,
+                        mode=FrankMode.MODE_M_MXFP4_H32,
+                        logical_shape=(e_cnt * n_out, k_in),
+                        blobs=[
+                            FRK1BlobSpec("w_packed", qt_3d_mx.w_packed, "weight", 4096),
+                            FRK1BlobSpec("w_scales", qt_3d_mx.w_scales, "scale", 128),
+                        ],
+                        fusion_group=0,
+                        rot_seed=int(qt_3d_mx.rot_seed),
+                        s_global=1.0,
+                        group_size=32,
+                        superblock_size=32,
+                        extra_meta={"bits": 4, "role": "moe_packed_3d_mxfp4", "packed_3d_shape": [e_cnt, n_out, k_in]},
+                    )
+                    dedup_cache[dkey] = rec_mx
+                st["layer_specs"].append(
+                    LayerQuantSpec(
+                        name=pname,
+                        mode=FrankMode.MODE_M_MXFP4_H32,
+                        fusion_group=0,
+                        s_global=1.0,
+                        rotation_kind="block_local_h32" if rec_mx.rot_seed != 0 else "none",
+                        rotation_block_size=32 if rec_mx.rot_seed != 0 else 1,
+                        rot_seed=int(rec_mx.rot_seed),
+                        max_batch_m=int(max_batch_m),
+                    )
+                )
+                return rec_mx, []
+            dkey = (pname, "moe3d_nvfp4")
+            if dkey in dedup_cache:
+                st["dedup_hits"] += 1
+                rec_nv = dedup_cache[dkey]
+            else:
+                st["dedup_misses"] += 1
+                qt_3d_nv = quantize_nvfp4_3d_moe(w, device=dev)
+                rec_nv = FRK1TensorRecord(
+                    name=pname,
+                    mode=FrankMode.MODE_N_NVFP4,
+                    logical_shape=(e_cnt * n_out, k_in),
+                    blobs=[
+                        FRK1BlobSpec("w_packed", qt_3d_nv.w_packed, "weight", 4096),
+                        FRK1BlobSpec("w_scales", qt_3d_nv.w_scales, "scale", 128),
+                    ],
+                    fusion_group=0,
+                    rot_seed=0,
+                    s_global=float(qt_3d_nv.s_global),
+                    group_size=16,
+                    superblock_size=32,
+                    extra_meta={"role": "moe_packed_3d_nvfp4", "packed_3d_shape": [e_cnt, n_out, k_in]},
+                )
+                dedup_cache[dkey] = rec_nv
+            st["layer_specs"].append(
+                LayerQuantSpec(
+                    name=pname,
+                    mode=FrankMode.MODE_N_NVFP4,
+                    fusion_group=0,
+                    s_global=float(rec_nv.s_global),
+                    max_batch_m=int(max_batch_m),
+                )
+            )
+            return rec_nv, []
+
+        # Standard 2D quantizable linears
+        if pname in quant_linear_weight_names and w.ndim == 2 and (w.shape[1] % 32 == 0):
+            mod_name = pname[: -len(".weight")]
+            gid = name_to_gid.get(pname, 0)
+            sg = group_s_global.get(gid, None)
+            q_mode = st["q_mode"]
+            attn_prec = st["attn_prec"]
+            eff_mode = q_mode
+            is_attn_proj = _is_attention_projection(mod_name)
+            lidx_cur = _extract_layer_index(mod_name)
+            use_marlin_fp8_edge = (attn_prec == "fp8") and (arch.num_layers >= 8)
+
+            if is_attn_proj and attn_prec == "bf16":
+                dkey = (pname, "attn_bf16")
+                if dkey in dedup_cache:
+                    st["dedup_hits"] += 1
+                    return dedup_cache[dkey], []
+                st["dedup_misses"] += 1
+                obj = make_raw_frk1_record(pname, w.to(torch.bfloat16), role="attn_bf16_protected")
+                dedup_cache[dkey] = obj
+                return obj, []
+
+            if is_attn_proj and attn_prec != "same":
+                if attn_prec == "fp8":
+                    eff_mode = FrankMode.FP8_BLK128
+                elif attn_prec in ("elevated", "mxfp6") and q_mode in (
+                    FrankMode.MODE_N_NVFP4,
+                    FrankMode.MODE_N_INT4_G128,
+                    FrankMode.MODE_M_MXFP4_H32,
+                ):
+                    eff_mode = FrankMode.MODE_M_MXFP6_H32
+            elif not is_attn_proj and eff_mode in (
+                FrankMode.MODE_N_NVFP4,
+                FrankMode.MODE_N_INT4_G128,
+                FrankMode.MODE_M_MXFP4_H32,
+            ):
+                if lidx_cur in st["edge_set"]:
+                    eff_mode = FrankMode.FP8_BLK128 if use_marlin_fp8_edge else FrankMode.MODE_M_MXFP6_H32
+                elif (st["protect_spine"] and _is_layer0_moe_gate_or_up(pname)) or _is_shared_expert(mod_name):
+                    eff_mode = FrankMode.FP8_BLK128 if use_marlin_fp8_edge else FrankMode.MODE_M_MXFP6_H32
+                elif pname in st["elev_down"]:
+                    eff_mode = FrankMode.FP8_BLK128 if st["use_marlin_fp8_elev"] else FrankMode.MODE_M_MXFP6_H32
+
+            if eff_mode == FrankMode.FP8_BLK128:
+                dkey = (pname, "fp8_row", gid)
+                if dkey in dedup_cache:
+                    st["dedup_hits"] += 1
+                    rec_fp8 = dedup_cache[dkey]
+                else:
+                    st["dedup_misses"] += 1
+                    rec_fp8 = make_fp8_row_frk1_record(pname, w, role="attn_fp8_elevated", device=dev)
+                    rec_fp8.fusion_group = gid
+                    rec_fp8.s_global = 1.0
+                    dedup_cache[dkey] = rec_fp8
+                if gid > 0:
+                    st["valid_fusion_members"].setdefault(gid, []).append(pname)
+                st["layer_specs"].append(
+                    LayerQuantSpec(name=pname, mode=FrankMode.FP8_BLK128, fusion_group=gid, s_global=1.0, max_batch_m=int(max_batch_m))
+                )
+                return rec_fp8, []
+
+            x_cal = x_ref_layer.get(mod_name)
+            has_x = x_cal is not None and x_cal.ndim == 2 and x_cal.shape[1] == w.shape[1]
+            comp_list: List[Tuple[str, FRK1TensorRecord]] = []
+
+            if eff_mode == FrankMode.MODE_N_NVFP4:
+                dkey = (pname, "nvfp4", gid, sg, has_x)
+                if dkey in dedup_cache:
+                    st["dedup_hits"] += 1
+                    qt = dedup_cache[dkey]
+                else:
+                    st["dedup_misses"] += 1
+                    w_d = w.to(device=dev)
+                    h_diag = x_cal.to(device=dev, dtype=torch.float32).pow(2).mean(dim=0) if has_x else None
+                    qt_d = quantize_nvfp4(w_d, s_global=sg, fusion_group=gid, hessian_diag=h_diag)
+                    qt = NVFP4Tensor(
+                        w_packed=qt_d.w_packed.cpu(),
+                        w_scales=qt_d.w_scales.cpu(),
+                        s_global=qt_d.s_global,
+                        shape=qt_d.shape,
+                        fusion_group=qt_d.fusion_group,
+                        group_size=qt_d.group_size,
+                        superblock_size=qt_d.superblock_size,
+                    )
+                    del w_d, qt_d
+                    dedup_cache[dkey] = qt
+
+                if st["comp_rank"] > 0 and calib_mode_norm == "full" and has_x and not is_attn_proj and _extract_expert_index(mod_name) is None:
+                    is_down = _is_down_projection(mod_name)
+                    target_r = st["comp_rank"] if is_down else max(0, st["comp_rank"] // 2)
+                    target_r = min(target_r, min(int(w.shape[0]), int(w.shape[1])) // 64)
+                    if target_r > 0:
+                        ckey = (pname, "svd_comp", target_r, dkey)
+                        if ckey in dedup_cache:
+                            st["dedup_hits"] += 1
+                            c_rec = dedup_cache[ckey]
+                        else:
+                            st["dedup_misses"] += 1
+                            from .compensator import fit_linear_svd_compensator
+
+                            w_f32_d = w.to(device=dev, dtype=torch.float32)
+                            qt_deq_d = NVFP4Tensor(
+                                qt.w_packed.to(dev), qt.w_scales.to(dev), qt.s_global, qt.shape
+                            ).dequantize(dtype=torch.float32)
+                            comp_obj, _ = fit_linear_svd_compensator(
+                                w_f32_d, qt_deq_d, x_cal=x_cal.to(dev), rank=target_r, dtype=dtype  # type: ignore[union-attr]
+                            )
+                            c_rec = comp_obj.to_frk1_record(f"{mod_name}.frank_comp") if comp_obj is not None else None
+                            dedup_cache[ckey] = c_rec
+                            del w_f32_d, qt_deq_d
+                        if c_rec is not None:
+                            comp_list.append((f"{mod_name}.frank_comp", c_rec))
+
+                if gid > 0:
+                    st["valid_fusion_members"].setdefault(gid, []).append(pname)
+                st["layer_specs"].append(
+                    LayerQuantSpec(name=pname, mode=FrankMode.MODE_N_NVFP4, fusion_group=gid, s_global=float(qt.s_global), max_batch_m=int(max_batch_m))
+                )
+                return qt, comp_list
+
+            if eff_mode == FrankMode.MODE_N_INT4_G128:
+                gs = 128 if (w.shape[1] % 128 == 0) else 32
+                dkey = (pname, "int4", gs, gid)
+                if dkey in dedup_cache:
+                    st["dedup_hits"] += 1
+                    qt = dedup_cache[dkey]
+                else:
+                    st["dedup_misses"] += 1
+                    qt_d = quantize_int4_uint4b8(w.to(device=dev), group_size=gs, fusion_group=gid)
+                    qt = INT4Uint4b8Tensor(
+                        w_packed=qt_d.w_packed.cpu(),
+                        w_scales=qt_d.w_scales.cpu(),
+                        shape=qt_d.shape,
+                        group_size=qt_d.group_size,
+                        fusion_group=qt_d.fusion_group,
+                    )
+                    del qt_d
+                    dedup_cache[dkey] = qt
+                if gid > 0:
+                    st["valid_fusion_members"].setdefault(gid, []).append(pname)
+                st["layer_specs"].append(
+                    LayerQuantSpec(name=pname, mode=FrankMode.MODE_N_INT4_G128, fusion_group=gid, s_global=1.0, max_batch_m=int(max_batch_m))
+                )
+                return qt, []
+
+            if eff_mode in (FrankMode.MODE_M_MXFP4_H32, FrankMode.MODE_M_MXFP6_H32):
+                bits_m = 4 if eff_mode == FrankMode.MODE_M_MXFP4_H32 else 6
+                dkey = (pname, f"mxfp{bits_m}", int(rot_seed), gid)
+                if dkey in dedup_cache:
+                    st["dedup_hits"] += 1
+                    qt = dedup_cache[dkey]
+                else:
+                    st["dedup_misses"] += 1
+                    fn_m = quantize_mxfp4 if bits_m == 4 else quantize_mxfp6
+                    qt_d = fn_m(w.to(device=dev), rot_seed=int(rot_seed), fusion_group=gid)
+                    qt = MXTensor(
+                        w_packed=qt_d.w_packed.cpu(),
+                        w_scales=qt_d.w_scales.cpu(),
+                        shape=qt_d.shape,
+                        rot_seed=qt_d.rot_seed,
+                        bits=qt_d.bits,
+                        group_size=qt_d.group_size,
+                        fusion_group=qt_d.fusion_group,
+                        mode=qt_d.mode,
+                    )
+                    del qt_d
+                    dedup_cache[dkey] = qt
+                if gid > 0:
+                    st["valid_fusion_members"].setdefault(gid, []).append(pname)
+                st["layer_specs"].append(
+                    LayerQuantSpec(
+                        name=pname,
+                        mode=eff_mode,
+                        fusion_group=gid,
+                        s_global=1.0,
+                        rotation_kind="block_local_h32" if qt.rot_seed != 0 else "none",
+                        rotation_block_size=32 if qt.rot_seed != 0 else 1,
+                        rot_seed=int(qt.rot_seed),
+                        max_batch_m=int(max_batch_m),
+                    )
+                )
+                return qt, []
+
+        # Default raw protected tensor (norms, biases, untied embed_tokens, etc.)
+        role = "norm" if "norm" in pname.lower() else ("bias" if pname.endswith(".bias") else "raw_protected")
+        save_dtype = (
+            w.dtype
+            if not w.is_floating_point()
+            else (
+                torch.float32
+                if role == "bias"
+                else (w.dtype if w.dtype in (torch.float16, torch.bfloat16, torch.float32) else dtype)
+            )
+        )
+        dkey = (pname, "raw", role, save_dtype)
+        if dkey in dedup_cache:
+            st["dedup_hits"] += 1
+            return dedup_cache[dkey], []
+        st["dedup_misses"] += 1
+        obj = make_raw_frk1_record(pname, w.to(save_dtype), role=role)
+        dedup_cache[dkey] = obj
+        return obj, []
+
+    reports: Dict[str, HFQuantizeReport] = {}
+    _enable_prefetch = reader.total_disk_bytes >= 4 * 1024 * 1024
+    try:
+        # 3. Stream every transformer layer ONCE across all tiers
+        active_layers = [lidx for lidx in range(arch.num_layers) if layer_keys.get(lidx)]
+        layer_stream = _AsyncPrefetchIterator(active_layers, lambda li: _load_unit(layer_keys[li]), enabled=_enable_prefetch)
+        for lidx, (layer_params, layer_fp8_pt) in layer_stream:
+            keys_l = layer_keys[lidx]
+            x_ref_layer: Dict[str, torch.Tensor] = {}
+            if calib_mode_norm == "full":
+                if _use_cached_calib and cached_calib is not None:
+                    c_ref = cached_calib.get("x_ref_by_layer", {}).get(lidx, {})
+                    x_ref_layer = {str(k): v.to(torch.float32) for k, v in c_ref.items()}
+                elif meta_layers is not None and lidx < len(meta_layers) and hidden_list:
+                    layer_prefix = layer_prefix_template.format(i=lidx)
+                    text_cfg_l = getattr(config, "text_config", None) or config
+                    layer_rope_thetas = getattr(text_cfg_l, "layer_rope_theta", None)
+                    layer_rot = rotary_emb
+                    if isinstance(layer_rope_thetas, (list, tuple)) and lidx < len(layer_rope_thetas) and not layer_rope_thetas[lidx]:
+                        layer_rot = None
+                    hidden_list, x_ref_layer = _run_streaming_decoder_layer_forward(
+                        meta_layers[lidx],
+                        layer_prefix=layer_prefix,
+                        layer_params=layer_params,
+                        hidden_list=hidden_list,
+                        rotary_emb=layer_rot,
+                        target_linear_names=quant_linears_by_layer.get(lidx, ()),
+                        dev=dev,
+                        dtype=dtype,
+                        attn_impl=attn_impl,
+                    )
+                    if cache_dir is not None:
+                        _calib_save_x_ref[lidx] = {k: v.detach().to("cpu", dtype=torch.bfloat16) for k, v in x_ref_layer.items()}
+
+            # Shared s_global per fusion group in this layer (Law 4)
+            layer_group_sg: Dict[int, float] = {}
+            for gid in layer_fusion_groups.get(lidx, ()):
+                members = arch.fusion_groups[gid]
+                present_t = [layer_params[m] for m in members if m in layer_params and layer_params[m].ndim == 2]
+                if present_t:
+                    layer_group_sg[int(gid)] = compute_shared_s_global(present_t)
+
+            layer_dedup: Dict[Any, Any] = {}
+            for pname in keys_l:
+                if pname not in layer_params:
+                    continue
+                w = layer_params[pname]
+                for st in tier_states:
+                    qobj, extra_comps = _quantize_for_tier(
+                        st,
+                        pname,
+                        w,
+                        unit_fp8_pt=layer_fp8_pt,
+                        group_s_global=layer_group_sg,
+                        x_ref_layer=x_ref_layer,
+                        dedup_cache=layer_dedup,
+                    )
+                    if qobj is not None:
+                        st["writer"].add_tensor(pname, qobj)
+                        for c_name, c_rec in extra_comps:
+                            st["writer"].add_tensor(c_name, c_rec)
+            layer_dedup.clear()
+            layer_params.clear()
+            layer_fp8_pt.clear()
+            x_ref_layer.clear()
+            del layer_dedup, layer_params, layer_fp8_pt, x_ref_layer
+            gc.collect()
+            _empty_accel_cache(dev)
+            if verbose and ((lidx + 1) % 4 == 0 or lidx == 0 or lidx == arch.num_layers - 1):
+                print(
+                    f"  [multi-tier layer {lidx+1}/{arch.num_layers} x {len(tier_states)} tiers] elapsed={time.perf_counter()-t_start:.1f}s",
+                    flush=True,
+                )
+
+        if cache_dir is not None and calib_mode_norm == "full" and not _use_cached_calib and _calib_save_x_ref:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {"x_ref_by_layer": _calib_save_x_ref, "x_q_by_layer": {}, "h_bf16": None},
+                str(cache_dir / "calib_activations.pt"),
+            )
+        _calib_save_x_ref.clear()
+        hidden_list.clear()
+
+        # 4. Stream non-layer tensors (including all 128 PLE shards!) ONCE across all tiers
+        non_layer_stream = _AsyncPrefetchIterator(non_layer_keys, lambda pn: _load_unit([pn]), enabled=_enable_prefetch)
+        for pname, (u_params, u_fp8_pt) in non_layer_stream:
+            if pname not in u_params:
+                continue
+            w = u_params[pname]
+            unit_dedup: Dict[Any, Any] = {}
+            for st in tier_states:
+                qobj, extra_comps = _quantize_for_tier(
+                    st,
+                    pname,
+                    w,
+                    unit_fp8_pt=u_fp8_pt,
+                    group_s_global={},
+                    x_ref_layer={},
+                    dedup_cache=unit_dedup,
+                )
+                if qobj is not None:
+                    st["writer"].add_tensor(pname, qobj)
+                    for c_name, c_rec in extra_comps:
+                        st["writer"].add_tensor(c_name, c_rec)
+            unit_dedup.clear()
+            u_params.clear()
+            u_fp8_pt.clear()
+            del unit_dedup, u_params, u_fp8_pt
+            gc.collect()
+            _empty_accel_cache(dev)
+
+        # 5. Validate ALL 6 laws & finalize every tier
+        import shutil
+
+        for st in tier_states:
+            domain_spec = DomainPrecisionSpec(
+                gdn_state_dtype="fp8_ef" if arch.is_hybrid_gdn else "bf16",
+                gdn_state_error_feedback=True,
+                router_dtype="fp32",
+                k_proj_bias_dtype="fp32",
+                drafter_dtype="bf16",
+                drafter_params_millions=50.0,
+            )
+            verify_spec = VerifyPathSpec(
+                m1_act_quant="bf16",
+                m_verify_act_quant="bf16",
+                m1_kernel_family="unified_fp32_acc",
+                m_verify_kernel_family="unified_fp32_acc",
+                m_verify_max=16,
+                allow_digit_dpas_int16_in_verify=False,
+                is_native_qat_checkpoint=bool(native_q.is_native_qat_checkpoint),
+            )
+            r141_spec = R141PrefillSpec(
+                k_dim=max(arch.hidden_size, 1024),
+                rotated_a8_prefill=(st["q_mode"] in (FrankMode.MODE_M_MXFP4_H32, FrankMode.MODE_M_MXFP6_H32)),
+                act_quant_group_size=128,
+                in_scales_dtype="fp16",
+                folded_d_is_non_unit=False,
+                in_scales_binarized=False,
+            )
+            validate_frank_config(
+                FrankConfig(
+                    layers=tuple(st["layer_specs"]),
+                    verify_path=verify_spec,
+                    domain_precision=domain_spec,
+                    fused_group_members=st["valid_fusion_members"],
+                    r141_prefill=r141_spec,
+                )
+            )
+            frk1_metadata: Dict[str, Any] = {
+                "format": "FRK1",
+                "quant_method": "frank",
+                "preset": st["preset_name"],
+                "mode": st["q_mode"].name,
+                "mode_id": int(st["q_mode"]),
+                "calib_mode": calib_mode_norm,
+                "attn_precision": st["attn_prec"],
+                "cold_moe_mode": st["cold_moe_mode"],
+                "act_quant": "bf16",
+                "native_qat": bool(native_q.is_native_qat_checkpoint),
+                "native_quantization": native_q.to_dict(),
+                "engram_ple_tables": st["engram_ple_meta"],
+                "rot_seed": int(rot_seed) if st["q_mode"] in (FrankMode.MODE_M_MXFP4_H32, FrankMode.MODE_M_MXFP6_H32) else 0,
+                "model_source": model_source_str,
+                "model_type": arch.model_type,
+                "architecture": {
+                    "num_layers": int(arch.num_layers),
+                    "hidden_size": int(arch.hidden_size),
+                    "num_q_heads": int(arch.num_q_heads),
+                    "num_kv_heads": int(arch.num_kv_heads),
+                    "head_dim": int(arch.head_dim),
+                    "vocab_size": int(arch.vocab_size),
+                    "tie_word_embeddings": bool(arch.tie_word_embeddings),
+                    "lm_head_name": arch.lm_head_name,
+                    "embed_tokens_name": arch.embed_tokens_name,
+                    "tied_embed_tokens_source": lm_head_weight_name if (arch.tie_word_embeddings and lm_head_weight_name) else None,
+                    "is_moe": bool(arch.is_moe),
+                    "is_hybrid_gdn": bool(arch.is_hybrid_gdn),
+                    "num_moe_routers": len(arch.moe_routers),
+                    "num_gdn_protected_modules": len(arch.gdn_protected_modules),
+                },
+                "fusion_groups": {str(k): list(v) for k, v in st["valid_fusion_members"].items()},
+                "k_proj_biases": st["k_proj_biases_meta"],
+                "absorbed_manifold_rv": {"enabled": False, "kind": "none"},
+                "vram_recipe": st["recipe"].to_dict(),
+                "offload_vision": bool(st["offload_vision"]),
+                "multi_tier_single_pass": {
+                    "enabled": True,
+                    "tier_label": st["tier_label"],
+                    "dedup_hits": int(st["dedup_hits"]),
+                    "dedup_misses": int(st["dedup_misses"]),
+                },
+                "laws": {
+                    "all_6_verified": True,
+                    "domain_precision": {
+                        "gdn_state_dtype": domain_spec.gdn_state_dtype,
+                        "gdn_state_error_feedback": domain_spec.gdn_state_error_feedback,
+                        "router_dtype": domain_spec.router_dtype,
+                        "k_proj_bias_dtype": domain_spec.k_proj_bias_dtype,
+                        "drafter_dtype": domain_spec.drafter_dtype,
+                        "drafter_params_millions": domain_spec.drafter_params_millions,
+                    },
+                    "verify_path": {
+                        "m1_act_quant": verify_spec.m1_act_quant,
+                        "m_verify_act_quant": verify_spec.m_verify_act_quant,
+                        "m1_kernel_family": verify_spec.m1_kernel_family,
+                        "m_verify_kernel_family": verify_spec.m_verify_kernel_family,
+                        "m_verify_max": verify_spec.m_verify_max,
+                        "allow_digit_dpas_int16_in_verify": verify_spec.allow_digit_dpas_int16_in_verify,
+                        "is_native_qat_checkpoint": verify_spec.is_native_qat_checkpoint,
+                    },
+                    "r141_prefill": {
+                        "k_dim": r141_spec.k_dim,
+                        "rotated_a8_prefill": r141_spec.rotated_a8_prefill,
+                        "act_quant_group_size": r141_spec.act_quant_group_size,
+                        "in_scales_dtype": r141_spec.in_scales_dtype,
+                        "folded_d_is_non_unit": r141_spec.folded_d_is_non_unit,
+                        "in_scales_binarized": r141_spec.in_scales_binarized,
+                    },
+                },
+            }
+            byte_report = st["writer"].finalize(metadata=frk1_metadata)
+            t_out = st["out_dir"]
+            quant_config_dict = {
+                "quant_method": "frank",
+                "format": "FRK1",
+                "preset": st["preset_name"],
+                "mode": st["q_mode"].name,
+                "attn_precision": st["attn_prec"],
+                "cold_moe_mode": st["cold_moe_mode"],
+                "calib_mode": calib_mode_norm,
+                "frk1_file": "model.frk1",
+                "rot_seed": frk1_metadata["rot_seed"],
+                "absorbed_manifold_rv": False,
+                "k_proj_bias_count": len(st["k_proj_biases_meta"]),
+            }
+            cfg_dict = copy.deepcopy(config.to_dict()) if hasattr(config, "to_dict") else {}
+            cfg_dict["quantization_config"] = quant_config_dict
+            (t_out / "config.json").write_text(json.dumps(cfg_dict, indent=2, sort_keys=True), encoding="utf-8")
+            if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
+                try:
+                    tokenizer.save_pretrained(str(t_out))
+                except Exception:
+                    pass
+            if isinstance(model_or_path, (str, Path)):
+                src_dir = Path(model_or_path)
+                if src_dir.is_dir():
+                    for fname in (
+                        "preprocessor_config.json",
+                        "processor_config.json",
+                        "image_processor_config.json",
+                        "video_preprocessor_config.json",
+                        "generation_config.json",
+                        "chat_template.jinja",
+                    ):
+                        src_f = src_dir / fname
+                        dst_f = t_out / fname
+                        if src_f.is_file() and not dst_f.exists():
+                            try:
+                                shutil.copy2(src_f, dst_f)
+                            except Exception:
+                                pass
+            wall_time = time.perf_counter() - t_start
+            comp_ratio = (
+                float(bf16_baseline_bytes) / float(byte_report.total_counted_bytes)
+                if byte_report.total_counted_bytes > 0
+                else 1.0
+            )
+            manifest: Dict[str, Any] = {
+                "format": "FRK1",
+                "version": 1,
+                "frk1_file": "model.frk1",
+                "quantization_config": quant_config_dict,
+                "wall_time_sec": round(wall_time, 4),
+                "streaming_telemetry": {
+                    "streaming": True,
+                    "multi_tier_single_pass": True,
+                    "num_shards": len(reader.shards),
+                    "total_checkpoint_param_bytes": int(reader.total_param_bytes),
+                    "total_checkpoint_disk_bytes": int(reader.total_disk_bytes),
+                },
+                "byte_accounting": {
+                    "preamble_bytes": byte_report.preamble_bytes,
+                    "header_json_bytes": byte_report.header_json_bytes,
+                    "header_padding_bytes": byte_report.header_padding_bytes,
+                    "weight_payload_bytes": byte_report.weight_payload_bytes,
+                    "scale_bytes": byte_report.scale_bytes,
+                    "meta_blob_bytes": byte_report.meta_blob_bytes,
+                    "blob_alignment_padding_bytes": byte_report.blob_alignment_padding_bytes,
+                    "total_counted_bytes": byte_report.total_counted_bytes,
+                    "logical_params": byte_report.logical_params,
+                    "effective_bpw": round(byte_report.effective_bpw, 4),
+                    "payload_plus_scales_bpw": round(byte_report.payload_plus_scales_bpw, 4),
+                    "bf16_baseline_bytes": bf16_baseline_bytes,
+                    "compression_ratio_vs_bf16": round(comp_ratio, 4),
+                    "vram_savings_bytes": bf16_baseline_bytes - byte_report.total_counted_bytes,
+                },
+                **{k: v for k, v in frk1_metadata.items() if k != "format"},
+            }
+            manifest_path = t_out / "frank_manifest.json"
+            manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+            reports[st["tier_label"]] = HFQuantizeReport(
+                out_dir=t_out,
+                frk1_path=st["frk1_path"],
+                manifest_path=manifest_path,
+                mode=st["q_mode"],
+                calib_mode=calib_mode_norm,
+                wall_time_sec=wall_time,
+                byte_report=byte_report,
+                bf16_baseline_bytes=bf16_baseline_bytes,
+                compression_ratio=comp_ratio,
+                vram_savings_bytes=bf16_baseline_bytes - byte_report.total_counted_bytes,
+                absorbed_manifold_rv={"enabled": False},
+                k_proj_bias_layers=tuple(sorted(st["k_proj_biases_meta"].keys())),
+                unispec_hot_vocab_count=0,
+                feed_reports_count=0,
+                polish_result=None,
+                manifest=manifest,
+                skipped=False,
+                skip_reason=None,
+                native_quantization=native_q.to_dict(),
+            )
+    finally:
+        for st in tier_states:
+            st["writer"].close()
+
+    return reports

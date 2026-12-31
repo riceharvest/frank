@@ -36,9 +36,15 @@ from .mode_n import (
 def _quantize_signed_e4m3_rows(w: torch.Tensor, row_chunk: int = 16384) -> Tuple[torch.Tensor, torch.Tensor]:
     """Portable bit-exact signed E4M3FN per-row quantization (1 byte/param + FP32 row scale).
 
-    Chunks large vocab matrices along dim 0 so peak temporary memory (from `torch.bucketize`
-    int64 intermediates) stays bounded under ~150 MiB even for V=152K..256K.
+    Uses register-fused Triton directly from BF16/FP16/FP32 on CUDA/XPU (zero FP32 full-matrix
+    allocation!), and native `torch.float8_e4m3fn` with bounded row chunking on CPU.
     """
+    if w.ndim == 2 and w.device.type in ("cuda", "xpu") and w.numel() > 0:
+        from .quant_triton import quant_triton_available, triton_quantize_fp8_row
+
+        if quant_triton_available(w.device):
+            return triton_quantize_fp8_row(w.detach())
+
     n = int(w.shape[0])
     if n <= row_chunk or w.ndim != 2:
         wf = w.to(torch.float32)
@@ -46,9 +52,15 @@ def _quantize_signed_e4m3_rows(w: torch.Tensor, row_chunk: int = 16384) -> Tuple
         nonzero = row_amax > 0.0
         row_scale = torch.where(nonzero, row_amax / UE4M3_MAX_VAL, torch.ones_like(row_amax))
         scaled = wf / row_scale.unsqueeze(-1)
-        sign = (scaled < 0).to(torch.uint8) << 7
-        mag_code = encode_ue4m3(scaled.abs())  # [0..126]
-        packed = torch.where(mag_code == 0, torch.zeros_like(mag_code), sign | mag_code)
+        if hasattr(torch, "float8_e4m3fn"):
+            raw_u8 = scaled.clamp(-UE4M3_MAX_VAL, UE4M3_MAX_VAL).to(torch.float8_e4m3fn).view(torch.uint8)
+            # Canonicalize -0.0 (0x80) to +0.0 (0x00) and zero-out all-zero rows
+            packed = torch.where((raw_u8 & 0x7F) == 0, torch.zeros_like(raw_u8), raw_u8)
+            packed = torch.where(nonzero.unsqueeze(-1), packed, torch.zeros_like(packed))
+        else:
+            sign = (scaled < 0).to(torch.uint8) << 7
+            mag_code = encode_ue4m3(scaled.abs())  # [0..126]
+            packed = torch.where(mag_code == 0, torch.zeros_like(mag_code), sign | mag_code)
         row_scale = torch.where(nonzero, row_scale, torch.zeros_like(row_scale))
         return packed.contiguous(), row_scale.contiguous()
 
