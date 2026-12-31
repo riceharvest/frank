@@ -1427,6 +1427,27 @@ def _attach_compensators_to_layer(
     layer.register_buffer("frank_comp_b", b_blk.contiguous())
 
 
+class FrankCPUOffloadEmbedding(nn.Module):
+    """CPU-resident input `embed_tokens` (0 B GPU VRAM) for tight VRAM-tier recipes.
+
+    Input embeddings are pure O(seq_len) row gathers per step, so keeping an untied
+    `embed_tokens` table on CPU frees 0.5-1.0+ GB VRAM with negligible decode latency.
+    """
+
+    def __init__(self, weight_cpu: torch.Tensor, out_dtype: torch.dtype = torch.bfloat16) -> None:
+        super().__init__()
+        self.register_buffer("weight", weight_cpu.detach().to(device="cpu", dtype=out_dtype).contiguous())
+        self.num_embeddings = int(self.weight.shape[0])
+        self.embedding_dim = int(self.weight.shape[1])
+        self.out_dtype = out_dtype
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        out_dev = input_ids.device
+        idx_cpu = input_ids.detach().to(device="cpu", dtype=torch.long)
+        gathered = F.embedding(idx_cpu, self.weight)
+        return gathered.to(device=out_dev, dtype=self.out_dtype, non_blocking=(out_dev.type == "cuda"))
+
+
 class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
     """vLLM `BaseModelLoader` for `--load-format frank` loading pre-quantized `model.frk1` with ZERO double-quant."""
 
@@ -1631,6 +1652,43 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                                 ple_mounted += 1
                                 break
             model._frank_host_mmap_ple_count = ple_mounted
+
+            # Optional 0-GPU-VRAM CPU offload for untied `embed_tokens` (controlled by env or vram_recipe)
+            env_off_emb = os.environ.get("FRANK_OFFLOAD_EMBED_TOKENS", "").strip().lower()
+            recipe_off_emb = bool(meta.get("vram_recipe", {}).get("offload_embed_tokens", False))
+            offload_embed = (
+                (env_off_emb in ("1", "true", "yes", "on"))
+                if env_off_emb
+                else recipe_off_emb
+            )
+            embed_offloaded = False
+            if offload_embed and not tied_src:
+                for mod_name, mod in list(model.named_modules()):
+                    leaf = mod_name.rsplit(".", 1)[-1]
+                    if leaf not in ("embed_tokens", "wte", "tok_embeddings", "word_embeddings"):
+                        continue
+                    if not (isinstance(mod, nn.Embedding) or hasattr(mod, "weight")):
+                        continue
+                    for cname in _candidate_prefixes(mod_name):
+                        ekey = f"{cname}.weight"
+                        if ekey in tm_by_name and ekey not in attached_keys:
+                            obj = _read_one(ekey)
+                            em = dict(tm_by_name[ekey].get("extra_meta", {}))
+                            for _, w_cpu in self._yield_weight_from_obj(
+                                ekey, obj, target_dtype, None, None, None, extra_meta=em
+                            ):
+                                cpu_emb = FrankCPUOffloadEmbedding(w_cpu, out_dtype=target_dtype)
+                                parent_path, _, leaf_attr = mod_name.rpartition(".")
+                                parent_mod = model.get_submodule(parent_path) if parent_path else model
+                                setattr(parent_mod, leaf_attr, cpu_emb)
+                                attached_keys.add(ekey)
+                                embed_offloaded = True
+                                break
+                            if embed_offloaded:
+                                break
+                    if embed_offloaded:
+                        break
+            model._frank_embed_tokens_cpu_offloaded = embed_offloaded
 
             for mod_name, mod in model.named_modules():
                 qm = getattr(mod, "quant_method", None)

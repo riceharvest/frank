@@ -1199,6 +1199,7 @@ def quantize_hf_model(
     target_vram_gb: Optional[float] = None,
     target_ctx: Optional[int] = None,
     offload_vision: Optional[bool] = None,
+    fisher_fp8_frac: Optional[float] = None,
     streaming: Optional[bool] = None,
     max_ram_gib: Optional[float] = None,
     verbose: bool = True,
@@ -1238,6 +1239,8 @@ def quantize_hf_model(
             compensator_rank = _vrec.compensator_rank
         if offload_vision is None:
             offload_vision = _vrec.offload_vision
+        if fisher_fp8_frac is None and _vrec.marlin_pure and _vrec.fisher_fp8_frac > 0:
+            fisher_fp8_frac = _vrec.fisher_fp8_frac
 
     # Route to O(1 layer) safetensors shard streaming when explicitly requested or when the
     # checkpoint disk footprint exceeds available RAM/VRAM budget.
@@ -1298,6 +1301,7 @@ def quantize_hf_model(
                 target_vram_gb=target_vram_gb,
                 target_ctx=target_ctx,
                 offload_vision=offload_vision,
+                fisher_fp8_frac=fisher_fp8_frac,
                 _resolved_vram_recipe=vram_recipe_dict,
                 max_ram_gib=max_ram_gib,
                 verbose=verbose,
@@ -1792,7 +1796,8 @@ def quantize_hf_model(
             edge_mlp_layer_indices.add(arch.num_layers - 1)
 
     elevated_down_proj_weights = set()
-    if elevate_down_proj_fisher:
+    use_marlin_fp8_elevation = (fisher_fp8_frac is not None and float(fisher_fp8_frac) > 0.0)
+    if elevate_down_proj_fisher or use_marlin_fp8_elevation:
         mid_down_candidates: List[Tuple[float, str]] = []
         for q_mod in arch.quantizable_linears:
             if not _is_down_projection(q_mod):
@@ -1807,7 +1812,8 @@ def quantize_hf_model(
             mid_down_candidates.append((score, f"{q_mod}.weight"))
         if mid_down_candidates:
             mid_down_candidates.sort(key=lambda x: x[0], reverse=True)
-            k_top = max(1, int(math.ceil(0.5 * len(mid_down_candidates))))
+            frac = float(fisher_fp8_frac) if use_marlin_fp8_elevation else 0.5
+            k_top = max(1, int(math.ceil(max(0.0, min(1.0, frac)) * len(mid_down_candidates))))
             for _, wname in mid_down_candidates[:k_top]:
                 elevated_down_proj_weights.add(wname)
 
@@ -2157,7 +2163,7 @@ def quantize_hf_model(
                     or _is_shared_expert(mod_name)
                 )
             ):
-                eff_mode = FrankMode.MODE_M_MXFP6_H32
+                eff_mode = FrankMode.FP8_BLK128 if use_marlin_fp8_elevation else FrankMode.MODE_M_MXFP6_H32
 
             # Pass-through preservation of already-native Block128 FP8 attention weights
             # in `lossless-max` / `near-lossless` (or `attn_precision="fp8"`) so we NEVER double-quantize them!
@@ -3386,6 +3392,7 @@ def quantize_hf_model_streaming(
     target_vram_gb: Optional[float] = None,
     target_ctx: Optional[int] = None,
     offload_vision: Optional[bool] = None,
+    fisher_fp8_frac: Optional[float] = None,
     _resolved_vram_recipe: Optional[Dict[str, Any]] = None,
     max_ram_gib: Optional[float] = None,
     verbose: bool = True,
@@ -3583,8 +3590,9 @@ def quantize_hf_model_streaming(
         if arch.num_layers >= 3:
             edge_mlp_layer_indices.add(arch.num_layers - 1)
 
+    use_marlin_fp8_elevation = (fisher_fp8_frac is not None and float(fisher_fp8_frac) > 0.0)
     elevated_down_proj_weights = set()
-    if elevate_down_proj_fisher:
+    if elevate_down_proj_fisher or use_marlin_fp8_elevation:
         mid_down_candidates: List[Tuple[float, str]] = []
         for q_mod in arch.quantizable_linears:
             if not _is_down_projection(q_mod):
@@ -3601,7 +3609,8 @@ def quantize_hf_model_streaming(
             del loaded_one, t_one
         if mid_down_candidates:
             mid_down_candidates.sort(key=lambda x: x[0], reverse=True)
-            k_top = max(1, int(math.ceil(0.5 * len(mid_down_candidates))))
+            frac = float(fisher_fp8_frac) if use_marlin_fp8_elevation else 0.5
+            k_top = max(1, int(math.ceil(max(0.0, min(1.0, frac)) * len(mid_down_candidates))))
             for _, wname in mid_down_candidates[:k_top]:
                 elevated_down_proj_weights.add(wname)
 
@@ -3610,7 +3619,11 @@ def quantize_hf_model_streaming(
     layer_keys: Dict[int, List[str]] = {i: [] for i in range(arch.num_layers)}
     non_layer_keys: List[str] = []
     for k in all_param_keys:
-        if _is_vision_tensor(k) or "ngram_embedding.shard_" in k:
+        if _is_vision_tensor(k):
+            if not offload_vision:
+                non_layer_keys.append(k)
+            continue
+        if "ngram_embedding.shard_" in k:
             non_layer_keys.append(k)
             continue
         lidx = _extract_layer_index(k)
@@ -4046,11 +4059,12 @@ def quantize_hf_model_streaming(
                     eff_mode = FrankMode.FP8_BLK128 if use_marlin_fp8_edge else FrankMode.MODE_M_MXFP6_H32
                 elif (protect_spine and _is_layer0_moe_gate_or_up(pname)) or _is_shared_expert(mod_name):
                     eff_mode = FrankMode.FP8_BLK128 if use_marlin_fp8_edge else FrankMode.MODE_M_MXFP6_H32
-                elif (pname in elevated_down_proj_weights) and not (use_svd_comp_on_mlp and use_marlin_fp8_edge):
-                    # On large real models with Marlin-first near-lossless, interior down_proj uses
-                    # NVFP4 (Marlin PTX 2.59x faster!) + rank-64 X-weighted BF16 SVD compensator
-                    # instead of non-Marlin MXFP6.
-                    eff_mode = FrankMode.MODE_M_MXFP6_H32
+                elif pname in elevated_down_proj_weights:
+                    if use_marlin_fp8_elevation:
+                        # Marlin-pure VRAM ladder: promote Fisher-top layers directly to FP8-row (100% Marlin PTX!)
+                        eff_mode = FrankMode.FP8_BLK128
+                    elif not (use_svd_comp_on_mlp and use_marlin_fp8_edge):
+                        eff_mode = FrankMode.MODE_M_MXFP6_H32
 
             if (
                 is_attn_proj

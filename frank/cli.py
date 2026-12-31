@@ -478,7 +478,7 @@ def build_frank_parser() -> argparse.ArgumentParser:
         "ladder",
         help="Compute optimal VRAM-tier quantization recipes (48/32/24/16/12 GB) with max context + PLE/vision offload",
     )
-    p_l.add_argument("model", help="HF repo ID, local model/config.json path, or built-in key (qwen4-35b-a3b, muse-glimmer-30b, qwen3.5-27b)")
+    p_l.add_argument("model", help="HF repo ID, local model/config.json path, or built-in key (qwen4-35b-a3b, muse-glimmer-30b)")
     p_l.add_argument(
         "--vram-tiers",
         default=",".join(str(int(x)) for x in DEFAULT_VRAM_TIERS_GB),

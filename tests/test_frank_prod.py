@@ -2197,8 +2197,8 @@ class TestMarlinPTXAndLinearSVDCompensator:
         from frank.vllm_quant import FrankModelLoader
         from frank.vram_ladder import build_vram_ladder, format_vram_ladder
 
-        # 1. Verify strict VRAM budgets & Engram/PLE host-mmap on Qwen4-35B-A3B & Muse-30B
-        for key in ("qwen4-35b-a3b", "muse-glimmer-30b", "qwen3.5-27b"):
+        # 1. Verify strict VRAM budgets, 100% Marlin-pure preference, & Engram/PLE host-mmap on Qwen4-35B-A3B & Muse-30B
+        for key in ("qwen4-35b-a3b", "muse-glimmer-30b"):
             ladder = build_vram_ladder(key, vram_tiers_gb=(80, 48, 32, 24, 16, 12))
             assert len(ladder) == 6
             txt = format_vram_ladder(ladder)
@@ -2209,19 +2209,27 @@ class TestMarlinPTXAndLinearSVDCompensator:
                     assert r.achieved_ctx >= 8192
                     assert r.quantize_cmd and r.serve_cmd
 
-        # Qwen4-35B-A3B specifically must offload its 10.24 GB 4-bit Engram/PLE to host on 24GB/32GB/48GB!
+        # Qwen4-35B-A3B must offload its 10.24 GB 4-bit Engram/PLE to host on 24GB/32GB/48GB and stay Marlin-pure on >=24GB!
         q4_ladder = {r.tier_label: r for r in build_vram_ladder("qwen4-35b-a3b", vram_tiers_gb=(48, 32, 24, 16))}
         assert q4_ladder["24GB"].feasible is True
+        assert q4_ladder["24GB"].marlin_pure is True
+        assert q4_ladder["32GB"].marlin_pure is True
+        assert q4_ladder["48GB"].marlin_pure is True
         assert q4_ladder["24GB"].offload_engram_ple is True
         assert q4_ladder["24GB"].ple_gpu_gib == 0.0
         assert q4_ladder["24GB"].ple_host_gib > 9.0
         assert q4_ladder["16GB"].offload_vision is True
         assert q4_ladder["24GB"].achieved_ctx == 262144  # full 256k context on 24GB via PLE offload + ManifoldKV!
         assert q4_ladder["48GB"].quality_score >= q4_ladder["32GB"].quality_score >= q4_ladder["24GB"].quality_score
-        # Offloading vision on 24GB directly frees VRAM that buys higher Fisher-MXFP6 fraction!
+        # Offloading vision on 24GB directly frees VRAM (keeping embed on GPU or upgrading FP8/KV)!
         q4_24_novis = build_vram_ladder("qwen4-35b-a3b", vram_tiers_gb=(24,), offload_vision=True)[0]
         assert q4_24_novis.offload_vision is True
-        assert q4_24_novis.fisher_mxfp6_frac > q4_ladder["24GB"].fisher_mxfp6_frac
+        assert (
+            q4_24_novis.fisher_fp8_frac > q4_ladder["24GB"].fisher_fp8_frac
+            or q4_24_novis.kv_cache_gib > q4_ladder["24GB"].kv_cache_gib
+            or (q4_ladder["24GB"].offload_embed_tokens and not q4_24_novis.offload_embed_tokens)
+            or q4_24_novis.free_margin_gib > q4_ladder["24GB"].free_margin_gib
+        )
 
         # CLI `frank ladder` smoke check
         assert frank_cli_main(["ladder", "qwen4-35b-a3b", "--vram-tiers", "48,32,24,16"]) == 0
@@ -2244,21 +2252,31 @@ class TestMarlinPTXAndLinearSVDCompensator:
         assert rep.manifest["vram_recipe"]["vram_gb"] == 24.0
         assert rep.manifest["vram_recipe"]["feasible"] is True
 
-        # 3. Verify FrankModelLoader mounts 4-bit GateRQ Engram/PLE directly as 0-GPU-VRAM FrankHostMmapEmbedding
+        # 3. Verify FrankModelLoader mounts 4-bit GateRQ Engram/PLE (0 GPU B) AND CPU-offloaded untied embed_tokens!
+        from frank.vllm_quant import FrankCPUOffloadEmbedding
+        from frank.container import make_raw_frk1_record
+
         torch.manual_seed(13)
         ple_w = torch.randn(128, 64) * 0.05
+        emb_w = torch.randn(256, 64) * 0.05
         q_ple = quantize_int4_uint4b8(ple_w, group_size=32)
         rec_ple = to_frk1_record("model.language_model.ngram_embedding.shard_0.weight", q_ple)
         rec_ple.extra_meta.update({"role": "engram_ple_4bit_mmap"})
+        rec_emb = make_raw_frk1_record("model.language_model.embed_tokens.weight", emb_w.to(torch.bfloat16))
         ple_dir = tmp_path / "ple_vllm"
         ple_dir.mkdir()
-        save_frk1(ple_dir / "model.frk1", {rec_ple.name: rec_ple})
+        save_frk1(
+            ple_dir / "model.frk1",
+            {rec_ple.name: rec_ple, rec_emb.name: rec_emb},
+            metadata={"vram_recipe": {"offload_embed_tokens": True}},
+        )
 
         class _DummyVLLMWithPLE(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
                 self.language_model = nn.Module()
                 self.language_model.model = nn.Module()
+                self.language_model.model.embed_tokens = nn.Embedding(256, 64)
                 self.language_model.model.ngram_embedding = nn.Module()
                 self.language_model.model.ngram_embedding.shard_0 = nn.Embedding(128, 64)
                 self.remaining: list[str] = []
@@ -2271,15 +2289,22 @@ class TestMarlinPTXAndLinearSVDCompensator:
         loader = FrankModelLoader(load_config=None)
         loader.load_weights(dm, types.SimpleNamespace(model=str(ple_dir), dtype=torch.bfloat16))
         mounted = dm.language_model.model.ngram_embedding.shard_0
+        mounted_emb = dm.language_model.model.embed_tokens
         assert isinstance(mounted, FrankHostMmapEmbedding)
+        assert isinstance(mounted_emb, FrankCPUOffloadEmbedding)
         assert dm._frank_host_mmap_ple_count == 1
+        assert dm._frank_embed_tokens_cpu_offloaded is True
         assert "model.language_model.ngram_embedding.shard_0.weight" not in dm.remaining
+        assert "model.language_model.embed_tokens.weight" not in dm.remaining
         assert sum(p.numel() for p in mounted.parameters()) == 0
+        assert mounted_emb.weight.device.type == "cpu"
         q_ids = torch.tensor([[0, 17, 63, 127]], dtype=torch.long)
         got = mounted(q_ids).float()
         ref = ple_w[q_ids]
         cos = torch.nn.functional.cosine_similarity(got.reshape(-1, 64), ref.reshape(-1, 64), dim=-1).mean().item()
         assert cos > 0.99
+        got_emb = mounted_emb(q_ids).float()
+        assert torch.allclose(got_emb, emb_w.to(torch.bfloat16)[q_ids].float())
         mounted.close()
 
 

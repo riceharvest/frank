@@ -205,9 +205,10 @@ def profile_from_hf_config(
         interior_mlp_params = max(0, (num_layers - 1) * per_layer_routed) + l0_down
         spine_fp8_params = gdn_params + num_layers * per_layer_shared + l0_protected
         router_params = num_layers * num_experts * hidden_size
-        # Compensable dense/shared/attn linears (for BF16 SVD compensator sizing)
-        comp_count = num_full_attn_layers * 4 + (num_layers * 3 if shared_inter > 0 else 0)
-        comp_avg_nk = int(hidden_size + max(q_dim, shared_inter or hidden_size))
+        # Attention + shared experts are already FP8 under near-lossless, so dense SVD count is 0 for MoE;
+        # leftover VRAM promotes sensitive MoE layers to FP8-row / higher KV precision instead.
+        comp_count = 0
+        comp_avg_nk = 0
     else:
         per_layer_mlp = 3 * inter_size * hidden_size
         edge_layers = min(2, num_layers)
@@ -331,8 +332,10 @@ BUILTIN_MODEL_PROFILES: Dict[str, ModelArchitectureProfile] = {
         vision_params=450_000_000,
         is_moe=True,
         num_experts=256,
-        compensable_linear_count=160,
-        compensable_avg_n_plus_k=4096,
+        # Attention + shared experts are already FP8 under near-lossless, so dense SVD count is 0 for MoE;
+        # leftover VRAM promotes sensitive MoE layers (L1..L4, last) to FP8-row / higher KV precision instead!
+        compensable_linear_count=0,
+        compensable_avg_n_plus_k=0,
         gdn_state_elems_per_layer=32 * 128 * 128,
     ),
     "muse-glimmer-30b": ModelArchitectureProfile(
@@ -361,33 +364,6 @@ BUILTIN_MODEL_PROFILES: Dict[str, ModelArchitectureProfile] = {
         compensable_linear_count=200,
         compensable_avg_n_plus_k=27648,
         gdn_state_elems_per_layer=32 * 128 * 128,
-    ),
-    "qwen3.5-27b": ModelArchitectureProfile(
-        name="Qwen/Qwen3.5-27B",
-        model_type="qwen3_5",
-        num_layers=64,
-        num_full_attn_layers=16,
-        num_gdn_layers=48,
-        hidden_size=5120,
-        num_attention_heads=24,
-        num_kv_heads=4,
-        head_dim=256,
-        vocab_size=248320,
-        max_context=262144,
-        tie_word_embeddings=False,
-        attn_params=16 * (6144 * 2 + 2 * 1024 + 6144) * 5120,
-        spine_fp8_params=48 * (12288 * 5120) + 2 * (3 * 17408 * 5120),
-        spine_bf16_params=64 * 4 * 5120,
-        interior_mlp_params=62 * (3 * 17408 * 5120),
-        lm_head_params=248320 * 5120,
-        embed_tokens_params=248320 * 5120,
-        engram_ple_params=0,
-        vision_params=450_000_000,
-        is_moe=False,
-        num_experts=0,
-        compensable_linear_count=218,
-        compensable_avg_n_plus_k=22528,
-        gdn_state_elems_per_layer=48 * 128 * 128,
     ),
 }
 
@@ -441,19 +417,20 @@ class _WeightRegime:
     allow_cold_mode_c: bool
     cold_mode_c_n16: int
     quality_score: float
+    marlin_pure: bool = True
 
 
 # Ordered from highest fidelity to highest compression.
+# Marlin-pure regimes run 100% on stock vLLM CUDA Marlin PTX (NVFP4/MXFP4/FP8-row);
+# Triton MXFP6 / Mode-C regimes are kept opt-in or tight-tier fallback.
 _WEIGHT_REGIMES: Tuple[_WeightRegime, ...] = (
-    _WeightRegime("fp8-full", "lossless-max", "fp8", "bf16", "fp8", "fp8", "fp8_all", 1.008, False, 48, 0.996),
-    _WeightRegime("lossless-max", "lossless-max", "mxfp6", "bf16", "mxfp6", "fp8", "fp8_all", 1.008, False, 48, 0.986),
-    _WeightRegime("lossless-max-fp8attn", "lossless-max", "mxfp6", "fp8", "mxfp6", "fp8", "fp8_all", 1.008, False, 48, 0.976),
-    _WeightRegime("near-lossless", "near-lossless", "nvfp4", "fp8", "nvfp4", "fp8", "no_mode_c_tail", 0.780, False, 48, 0.940),
-    _WeightRegime("near-lossless-mxfp6attn", "near-lossless", "nvfp4", "mxfp6", "nvfp4", "fp8", "no_mode_c_tail", 0.780, False, 48, 0.925),
-    _WeightRegime("balanced-nvfp4", "balanced", "nvfp4", "mxfp6", "nvfp4", "fp8", "no_mode_c_tail", 0.780, False, 48, 0.905),
-    _WeightRegime("balanced-mxfp4", "balanced", "mxfp4", "mxfp6", "mxfp4", "fp8", "no_mode_c_tail", 0.780, False, 48, 0.880),
-    _WeightRegime("balanced-mode-c-48", "balanced", "nvfp4", "mxfp6", "mode_c_n48", "fp8", "no_mode_c_tail", 0.780, True, 48, 0.835),
-    _WeightRegime("max-compress-mode-c-44", "max-compress", "mxfp4", "mxfp4", "mode_c_n44", "fp8", "zipf_compact", 0.580, True, 44, 0.770),
+    _WeightRegime("fp8-full", "lossless-max", "fp8", "bf16", "fp8", "fp8", "fp8_all", 1.008, False, 48, 0.996, True),
+    _WeightRegime("fp8-row-marlin", "lossless-max", "fp8", "fp8", "fp8", "fp8", "fp8_all", 1.008, False, 48, 0.990, True),
+    _WeightRegime("lossless-max", "lossless-max", "mxfp6", "bf16", "mxfp6", "fp8", "fp8_all", 1.008, False, 48, 0.982, False),
+    _WeightRegime("near-lossless-marlin", "near-lossless", "nvfp4", "fp8", "nvfp4", "fp8", "no_mode_c_tail", 0.780, False, 48, 0.955, True),
+    _WeightRegime("balanced-mxfp4-marlin", "balanced", "mxfp4", "fp8", "mxfp4", "fp8", "no_mode_c_tail", 0.780, False, 48, 0.915, True),
+    _WeightRegime("balanced-mode-c-48", "balanced", "nvfp4", "fp8", "mode_c_n48", "fp8", "no_mode_c_tail", 0.780, True, 48, 0.855, False),
+    _WeightRegime("max-compress-mode-c-44", "max-compress", "mxfp4", "mxfp4", "mode_c_n44", "fp8", "zipf_compact", 0.580, True, 44, 0.790, False),
 )
 
 
@@ -473,7 +450,8 @@ class VRAMTierRecipe:
     allow_cold_mode_c: bool
     cold_mode_c_n16: int
     compensator_rank: int
-    fisher_mxfp6_frac: float
+    fisher_fp8_frac: float
+    marlin_pure: bool
     lm_head_policy: str
     # Exact offloading policy
     offload_engram_ple: bool
@@ -524,24 +502,23 @@ def _compute_gpu_weight_bytes(
     offload_vision: bool,
     offload_embed_tokens: bool,
     cold_moe_cpu_offload_frac: float = 0.0,
-    fisher_mxfp6_frac: float = 0.0,
+    fisher_fp8_frac: float = 0.0,
     compensator_rank: int = 0,
 ) -> Tuple[int, int, int, int, int]:
     """Return `(lm_weights_gpu, comp_gpu, vision_gpu, ple_gpu, ple_host)` in exact bytes."""
-    # Only MoE models can use Mode-C cold expert slabs; dense models clamp Mode-C -> MXFP4
     interior_codec = regime.interior_codec
     if interior_codec.startswith("mode_c") and not profile.is_moe:
         interior_codec = "mxfp4"
 
-    # For MoE with Mode-C: hot 25% of routed experts stay NVFP4, cold 75% use Mode-C
     if profile.is_moe and interior_codec.startswith("mode_c"):
         base_int_bpp = 0.25 * BYTES_PER_PARAM["nvfp4"] + 0.75 * BYTES_PER_PARAM[interior_codec]
     else:
         base_int_bpp = BYTES_PER_PARAM[interior_codec]
 
-    # Fisher-top elevation shifts a fraction of interior MLP/experts up to MXFP6
-    f_frac = max(0.0, min(1.0, float(fisher_mxfp6_frac)))
-    eff_int_bpp = (1.0 - f_frac) * base_int_bpp + f_frac * max(base_int_bpp, BYTES_PER_PARAM["mxfp6"])
+    # Fisher-top elevation promotes the most sensitive interior layers straight to FP8-row (100% Marlin PTX!)
+    f_frac = max(0.0, min(1.0, float(fisher_fp8_frac)))
+    promo_bpp = BYTES_PER_PARAM["fp8"] if regime.marlin_pure else BYTES_PER_PARAM["mxfp6"]
+    eff_int_bpp = (1.0 - f_frac) * base_int_bpp + f_frac * max(base_int_bpp, promo_bpp)
 
     gpu_int_frac = 1.0 - max(0.0, min(0.85, float(cold_moe_cpu_offload_frac))) if profile.is_moe else 1.0
 
@@ -592,14 +569,15 @@ def plan_vram_tier(
     offload_vision: Optional[bool] = None,
     allow_embed_offload: bool = True,
     allow_cold_moe_cpu_offload: bool = True,
+    marlin_only: bool = True,
     unispec_drafter_mb: float = 48.0,
     runtime_headroom_gib: Optional[float] = None,
 ) -> VRAMTierRecipe:
     """Solve the highest-quality Frank + ManifoldKV + offload recipe for one exact GPU VRAM tier.
 
-    Guarantees at least `target_ctx` (default: full `profile.max_context`) whenever physically
-    feasible, stepping down KV precision via ManifoldKV before sacrificing weight quality, and
-    spending all leftover VRAM on BF16 SVD compensators and Fisher-top MXFP6 elevation.
+    By default (`marlin_only=True`), prioritizes 100% CUDA Marlin PTX regimes (`FP8-row`,
+    `NVFP4 + BF16 SVD + Fisher-top FP8-row`, `MXFP4`) so serving speed stays near HBM-bandwidth
+    parity, falling back to non-Marlin `Mode-C` only when no Marlin-pure regime fits the VRAM tier.
     """
     vram_bytes = int(round(float(vram_gb) * GIB))
     req_ctx = int(profile.max_context if target_ctx is None else min(int(target_ctx), profile.max_context))
@@ -627,112 +605,119 @@ def plan_vram_tier(
     )
     emb_opts = [False, True] if (allow_embed_offload and profile.embed_tokens_params > 0) else [False]
 
-    best_score = -1e9
-    best_cfg: Optional[Tuple[Any, ...]] = None
-
-    # Search exact combinations over (weight_regime, kv_mode, offload_ple, offload_vision, offload_embed)
-    for reg in _WEIGHT_REGIMES:
-        if reg.interior_codec.startswith("mode_c") and not profile.is_moe:
-            continue
-        for o_ple in ple_opts:
-            for o_vis in vis_opts:
-                for o_emb in emb_opts:
-                    lm_b, _, vis_b, ple_b, ple_host_b = _compute_gpu_weight_bytes(
-                        profile,
-                        reg,
-                        offload_engram_ple=o_ple,
-                        offload_vision=o_vis,
-                        offload_embed_tokens=o_emb,
-                        cold_moe_cpu_offload_frac=0.0,
-                    )
-                    static_b = lm_b + vis_b + ple_b + fixed_overhead_b
-                    if static_b >= vram_bytes:
-                        continue
-                    free_for_kv = vram_bytes - static_b
-                    for kv_name, _, _, _, kv_q, uses_mkv in kv_candidates:
-                        achieved_ctx = _max_ctx_that_fits(profile, free_for_kv, kv_name, batch_size, req_ctx)
-                        if achieved_ctx < eff_min_ctx:
-                            continue
-                        kv_b = compute_kv_cache_bytes(profile, achieved_ctx, kv_name, batch_size=batch_size)
-                        leftover = vram_bytes - (static_b + kv_b)
-                        if leftover < 0:
-                            continue
-
-                        # Greedily spend leftover GPU bytes on BF16 SVD compensators + Fisher-top MXFP6!
-                        comp_rank = 0
-                        comp_b = 0
-                        if reg.interior_codec in ("nvfp4", "mxfp4", "int4"):
-                            for r_cand in (128, 96, 64, 32, 16):
-                                cb = _compensator_bytes(profile, r_cand)
-                                # Leave >= 2% VRAM or 256 MiB safety margin
-                                if cb <= max(0, leftover - min(256 * MIB, int(0.02 * vram_bytes))):
-                                    comp_rank = r_cand
-                                    comp_b = cb
-                                    break
-                        rem_after_comp = leftover - comp_b
-
-                        # Spend any further leftover bytes elevating Fisher-top interior weights -> MXFP6
-                        fisher_frac = 0.0
-                        if reg.interior_codec in ("nvfp4", "mxfp4", "int4") and profile.interior_mlp_params > 0:
-                            delta_bpp = BYTES_PER_PARAM["mxfp6"] - BYTES_PER_PARAM[reg.interior_codec]
-                            if delta_bpp > 0:
-                                full_upgrade_b = profile.interior_mlp_params * delta_bpp
-                                usable = max(0, rem_after_comp - min(256 * MIB, int(0.02 * vram_bytes)))
-                                fisher_frac = round(min(0.85, usable / max(1.0, full_upgrade_b)), 2)
-                                if fisher_frac < 0.05:
-                                    fisher_frac = 0.0
-
-                        # Recompute exact final weight bytes with upgrades
-                        lm_final, comp_final, vis_final, ple_final, ple_host_final = _compute_gpu_weight_bytes(
+    def _search(regimes: Sequence[_WeightRegime]) -> Optional[Tuple[Any, ...]]:
+        best_score = -1e9
+        found: Optional[Tuple[Any, ...]] = None
+        for reg in regimes:
+            if reg.interior_codec.startswith("mode_c") and not profile.is_moe:
+                continue
+            for o_ple in ple_opts:
+                for o_vis in vis_opts:
+                    for o_emb in emb_opts:
+                        lm_b, _, vis_b, ple_b, ple_host_b = _compute_gpu_weight_bytes(
                             profile,
                             reg,
                             offload_engram_ple=o_ple,
                             offload_vision=o_vis,
                             offload_embed_tokens=o_emb,
-                            fisher_mxfp6_frac=fisher_frac,
-                            compensator_rank=comp_rank,
+                            cold_moe_cpu_offload_frac=0.0,
                         )
-                        total_gpu = lm_final + comp_final + vis_final + ple_final + kv_b + fixed_overhead_b
-                        if total_gpu > vram_bytes:
+                        static_b = lm_b + vis_b + ple_b + fixed_overhead_b
+                        if static_b >= vram_bytes:
                             continue
+                        free_for_kv = vram_bytes - static_b
+                        for kv_name, _, _, _, kv_q, uses_mkv in kv_candidates:
+                            achieved_ctx = _max_ctx_that_fits(profile, free_for_kv, kv_name, batch_size, req_ctx)
+                            if achieved_ctx < eff_min_ctx:
+                                continue
+                            kv_b = compute_kv_cache_bytes(profile, achieved_ctx, kv_name, batch_size=batch_size)
+                            leftover = vram_bytes - (static_b + kv_b)
+                            if leftover < 0:
+                                continue
 
-                        # Composite quality score:
-                        #   - Strong bonus for achieving >= 100% (or >= min_goal_ctx) target context
-                        #   - Strict regime monotonicity: fp8-full > lossless-max > near-lossless+svd+mx6 > balanced > max-compress
-                        #   - Tiny preference for keeping vision/embed/PLE on GPU only when weights+ctx are equal
-                        ctx_cov = achieved_ctx / float(max(1, req_ctx))
-                        ctx_bonus = 10.0 if achieved_ctx >= req_ctx else (5.0 * ctx_cov if achieved_ctx >= min_goal_ctx else 1.5 * ctx_cov)
-                        svd_bonus = 0.016 * (min(comp_rank, 128) / 128.0) ** 0.7 if comp_rank > 0 else 0.0
-                        mxfp6_bonus = 0.014 * fisher_frac
-                        offload_tiebreak = (
-                            (-0.002 if o_ple else 0.0)
-                            + (-0.004 if o_vis else 0.0)
-                            + (-0.003 if o_emb else 0.0)
-                        )
-                        score = ctx_bonus + 4.0 * (reg.quality_score + svd_bonus + mxfp6_bonus) + 0.35 * kv_q + offload_tiebreak
+                            # Greedily spend leftover GPU bytes on BF16 SVD compensators + Fisher-top FP8-row!
+                            comp_rank = 0
+                            comp_b = 0
+                            if reg.interior_codec in ("nvfp4", "mxfp4", "int4") and profile.compensable_linear_count > 0:
+                                for r_cand in (128, 96, 64, 32, 16):
+                                    cb = _compensator_bytes(profile, r_cand)
+                                    if cb <= max(0, leftover - min(256 * MIB, int(0.02 * vram_bytes))):
+                                        comp_rank = r_cand
+                                        comp_b = cb
+                                        break
+                            rem_after_comp = leftover - comp_b
 
-                        if score > best_score:
-                            best_score = score
-                            best_cfg = (
+                            fisher_frac = 0.0
+                            promo_bpp = BYTES_PER_PARAM["fp8"] if reg.marlin_pure else BYTES_PER_PARAM["mxfp6"]
+                            if reg.interior_codec in ("nvfp4", "mxfp4", "int4") and profile.interior_mlp_params > 0:
+                                delta_bpp = promo_bpp - BYTES_PER_PARAM[reg.interior_codec]
+                                if delta_bpp > 0:
+                                    full_upgrade_b = profile.interior_mlp_params * delta_bpp
+                                    usable = max(0, rem_after_comp - min(256 * MIB, int(0.02 * vram_bytes)))
+                                    fisher_frac = round(min(0.85, usable / max(1.0, full_upgrade_b)), 2)
+                                    if fisher_frac < 0.05:
+                                        fisher_frac = 0.0
+
+                            lm_final, comp_final, vis_final, ple_final, ple_host_final = _compute_gpu_weight_bytes(
+                                profile,
                                 reg,
-                                kv_name,
-                                uses_mkv,
-                                o_ple,
-                                o_vis,
-                                o_emb,
-                                0.0,
-                                comp_rank,
-                                fisher_frac,
-                                achieved_ctx,
-                                lm_final,
-                                comp_final,
-                                vis_final,
-                                ple_final,
-                                ple_host_final,
-                                kv_b,
-                                total_gpu,
-                                min(1.0, reg.quality_score + svd_bonus + mxfp6_bonus),
+                                offload_engram_ple=o_ple,
+                                offload_vision=o_vis,
+                                offload_embed_tokens=o_emb,
+                                fisher_fp8_frac=fisher_frac,
+                                compensator_rank=comp_rank,
                             )
+                            total_gpu = lm_final + comp_final + vis_final + ple_final + kv_b + fixed_overhead_b
+                            if total_gpu > vram_bytes:
+                                continue
+
+                            # Composite serving-quality score:
+                            #   - Full target context strongly prioritized
+                            #   - Strict regime monotonicity: fp8-full > fp8-row-marlin > near-lossless-marlin+svd+fp8 > balanced > mode-c
+                            #   - KV >= manifold_4b3b strongly preferred over 3b3b/2b2b at long context (prevents needle retrieval drop!)
+                            ctx_cov = achieved_ctx / float(max(1, req_ctx))
+                            ctx_bonus = 10.0 if achieved_ctx >= req_ctx else (5.0 * ctx_cov if achieved_ctx >= min_goal_ctx else 1.5 * ctx_cov)
+                            svd_bonus = 0.015 * (min(comp_rank, 128) / 128.0) ** 0.7 if comp_rank > 0 else 0.0
+                            fp8_bonus = 0.018 * fisher_frac
+                            kv_weight = 0.75 if kv_q >= 0.90 else 0.55
+                            offload_tiebreak = (
+                                (-0.002 if o_ple else 0.0)
+                                + (-0.004 if o_vis else 0.0)
+                                + (-0.003 if o_emb else 0.0)
+                            )
+                            score = ctx_bonus + 4.0 * (reg.quality_score + svd_bonus + fp8_bonus) + kv_weight * kv_q + offload_tiebreak
+
+                            if score > best_score:
+                                best_score = score
+                                found = (
+                                    reg,
+                                    kv_name,
+                                    uses_mkv,
+                                    o_ple,
+                                    o_vis,
+                                    o_emb,
+                                    0.0,
+                                    comp_rank,
+                                    fisher_frac,
+                                    achieved_ctx,
+                                    lm_final,
+                                    comp_final,
+                                    vis_final,
+                                    ple_final,
+                                    ple_host_final,
+                                    kv_b,
+                                    total_gpu,
+                                    min(1.0, reg.quality_score + svd_bonus + fp8_bonus),
+                                )
+        return found
+
+    if marlin_only:
+        best_cfg = _search([r for r in _WEIGHT_REGIMES if r.marlin_pure])
+        # Fall back to non-Marlin Mode-C only if no Marlin-pure regime fits at all (e.g. 16 GB / 12 GB MoE)
+        if best_cfg is None:
+            best_cfg = _search([r for r in _WEIGHT_REGIMES if not r.marlin_pure])
+    else:
+        best_cfg = _search(_WEIGHT_REGIMES)
 
     # Last-resort fallback for MoE models on ultra-tight VRAM (e.g. 12 GB / 16 GB): cold MoE expert CPU offload
     if best_cfg is None and profile.is_moe and allow_cold_moe_cpu_offload:
@@ -794,7 +779,8 @@ def plan_vram_tier(
             allow_cold_mode_c=profile.is_moe,
             cold_mode_c_n16=44,
             compensator_rank=0,
-            fisher_mxfp6_frac=0.0,
+            fisher_fp8_frac=0.0,
+            marlin_pure=False,
             lm_head_policy="zipf_compact",
             offload_engram_ple=profile.engram_ple_params > 0,
             offload_vision=profile.vision_params > 0,
@@ -885,6 +871,8 @@ def plan_vram_tier(
         s_parts.append(f"--kv-cache-dtype {kv_name}")
     if o_ple and profile.engram_ple_params > 0:
         s_parts.insert(0, "FRANK_HOST_MMAP_PLE=1")
+    if o_emb and profile.embed_tokens_params > 0:
+        s_parts.insert(0, "FRANK_OFFLOAD_EMBED_TOKENS=1")
 
     notes: List[str] = []
     if o_ple and profile.engram_ple_params > 0:
@@ -892,11 +880,12 @@ def plan_vram_tier(
     if o_vis and profile.vision_params > 0:
         notes.append("Vision encoder offloaded (--language-model-only)")
     if o_emb and profile.embed_tokens_params > 0:
-        notes.append("Untied embed_tokens CPU-offloaded")
+        notes.append("Untied embed_tokens CPU-offloaded (FRANK_OFFLOAD_EMBED_TOKENS=1)")
     if comp_rank > 0:
         notes.append(f"X-weighted BF16 SVD compensators rank={comp_rank} ({comp_final / MIB:.0f} MiB)")
     if fisher_frac > 0:
-        notes.append(f"Fisher-top {int(round(fisher_frac * 100))}% interior elevated to MXFP6")
+        promo_lbl = "FP8-row (Marlin PTX)" if reg.marlin_pure else "MXFP6"
+        notes.append(f"Fisher-top {int(round(fisher_frac * 100))}% interior elevated to {promo_lbl}")
     if moe_off > 0:
         notes.append(f"LAST RESORT: {int(round(moe_off * 100))}% cold MoE experts CPU-offloaded (PCIe decode penalty)")
 
@@ -912,7 +901,8 @@ def plan_vram_tier(
         allow_cold_mode_c=reg.allow_cold_mode_c,
         cold_mode_c_n16=reg.cold_mode_c_n16,
         compensator_rank=int(comp_rank),
-        fisher_mxfp6_frac=float(fisher_frac),
+        fisher_fp8_frac=float(fisher_frac),
+        marlin_pure=bool(reg.marlin_pure),
         lm_head_policy=reg.lm_head_policy,
         offload_engram_ple=bool(o_ple),
         offload_vision=bool(o_vis),
@@ -956,6 +946,7 @@ def build_vram_ladder(
     offload_vision: Optional[bool] = None,
     allow_embed_offload: bool = True,
     allow_cold_moe_cpu_offload: bool = True,
+    marlin_only: bool = True,
     unispec_drafter_mb: float = 48.0,
 ) -> List[VRAMTierRecipe]:
     """Generate an ordered quality-maximizing VRAM ladder across GPU memory tiers."""
@@ -974,6 +965,7 @@ def build_vram_ladder(
             offload_vision=offload_vision,
             allow_embed_offload=allow_embed_offload,
             allow_cold_moe_cpu_offload=allow_cold_moe_cpu_offload,
+            marlin_only=marlin_only,
             unispec_drafter_mb=unispec_drafter_mb,
         )
         for g in tiers
@@ -1003,9 +995,10 @@ def format_vram_ladder(recipes: Sequence[VRAMTierRecipe]) -> str:
             off_tags.append(f"moe_off={int(round(r.cold_moe_cpu_offload_frac*100))}%")
         off_s = ",".join(off_tags) if off_tags else "all-gpu"
         svd_s = f"+svd{r.compensator_rank}" if r.compensator_rank > 0 else ""
-        mx_s = f"+mx6({int(round(r.fisher_mxfp6_frac*100))}%)" if r.fisher_mxfp6_frac > 0 else ""
+        promo_lbl = "fp8" if r.marlin_pure else "mx6"
+        fp8_s = f"+{promo_lbl}({int(round(r.fisher_fp8_frac*100))}%)" if r.fisher_fp8_frac > 0 else ""
         lines.append(
-            f"  {r.tier_label:>4s} | {r.regime_name}{svd_s}{mx_s} ({r.effective_gpu_bpw:.2f}bpw) "
+            f"  {r.tier_label:>4s} | {r.regime_name}{svd_s}{fp8_s} ({r.effective_gpu_bpw:.2f}bpw) "
             f"| ctx={r.achieved_ctx // 1024}k/{r.target_ctx // 1024}k ({r.kv_cache_dtype} {r.kv_cache_gib:.2f}G) "
             f"| GPU={r.total_gpu_gib:.2f}/{r.vram_gb:g}G (W={r.weights_gpu_gib + r.compensators_gpu_gib:.2f}G) "
             f"| {off_s}"
