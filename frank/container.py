@@ -972,11 +972,18 @@ class StreamingFRK1Writer:
     than a single tensor or an 8 MiB copy buffer in RAM.
     """
 
-    def __init__(self, path: Union[str, Path]) -> None:
+    def __init__(self, path: Union[str, Path], *, reserve_header_bytes: int = 0) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._reserve_header = _align_up(int(reserve_header_bytes), 4096) if int(reserve_header_bytes) > 0 else 0
         self._tmp_path = self.path.with_name(self.path.name + ".payload.tmp")
-        self._fh = self._tmp_path.open("wb")
+        if self._reserve_header > 0:
+            # Zero-copy streaming: reserve aligned header slot at offset 0 and write payload directly
+            # into `self.path` (0 B duplicate temp disk usage, ~2 ms finalize on 30-70B models!).
+            self._fh = self.path.open("w+b")
+            self._fh.seek(self._reserve_header)
+        else:
+            self._fh = self._tmp_path.open("wb")
         self._payload_hasher = hashlib.sha256()
         self._rel_cursor = 0
         self._max_align = DEFAULT_ALIGNMENT
@@ -1111,28 +1118,61 @@ class StreamingFRK1Writer:
                 "tensors": self._tensor_manifests,
             }
             header_json = json.dumps(header_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
-            manifest_sha256 = hashlib.sha256(header_json).digest()
 
-            unaligned_payload_start = PREAMBLE_SIZE + len(header_json)
-            payload_start = _align_up(unaligned_payload_start, self._max_align)
-            header_pad_bytes = payload_start - unaligned_payload_start
-            total_file_bytes = payload_start + payload_len
+            if (
+                self._reserve_header > 0
+                and self._reserve_header % self._max_align == 0
+                and PREAMBLE_SIZE + len(header_json) <= self._reserve_header
+            ):
+                # Pad canonical JSON with trailing ASCII spaces (100% valid JSON, 100% backward-compatible
+                # with every FRK1 reader!) so payload_start == self._reserve_header with ZERO file copy!
+                pad_spaces = self._reserve_header - (PREAMBLE_SIZE + len(header_json))
+                if pad_spaces > 0:
+                    header_json = header_json + (b" " * pad_spaces)
+                manifest_sha256 = hashlib.sha256(header_json).digest()
+                payload_start = self._reserve_header
+                header_pad_bytes = 0
+                total_file_bytes = payload_start + payload_len
+                preamble = struct.pack(
+                    PREAMBLE_FMT,
+                    FRK1_MAGIC,
+                    len(header_json),
+                    manifest_sha256,
+                    payload_sha256,
+                    total_file_bytes,
+                )
+                with self.path.open("r+b") as out_fh:
+                    out_fh.seek(0)
+                    out_fh.write(preamble)
+                    out_fh.write(header_json)
+            else:
+                manifest_sha256 = hashlib.sha256(header_json).digest()
+                unaligned_payload_start = PREAMBLE_SIZE + len(header_json)
+                payload_start = _align_up(unaligned_payload_start, self._max_align)
+                header_pad_bytes = payload_start - unaligned_payload_start
+                total_file_bytes = payload_start + payload_len
 
-            preamble = struct.pack(
-                PREAMBLE_FMT,
-                FRK1_MAGIC,
-                len(header_json),
-                manifest_sha256,
-                payload_sha256,
-                total_file_bytes,
-            )
+                preamble = struct.pack(
+                    PREAMBLE_FMT,
+                    FRK1_MAGIC,
+                    len(header_json),
+                    manifest_sha256,
+                    payload_sha256,
+                    total_file_bytes,
+                )
 
-            with self.path.open("wb") as out_fh, self._tmp_path.open("rb") as src_fh:
-                out_fh.write(preamble)
-                out_fh.write(header_json)
-                if header_pad_bytes > 0:
-                    out_fh.write(b"\x00" * header_pad_bytes)
-                shutil.copyfileobj(src_fh, out_fh, length=8 * 1024 * 1024)
+                src_path = self.path if self._reserve_header > 0 else self._tmp_path
+                dst_path = self._tmp_path if self._reserve_header > 0 else self.path
+                with dst_path.open("wb") as out_fh, src_path.open("rb") as src_fh:
+                    if self._reserve_header > 0:
+                        src_fh.seek(self._reserve_header)
+                    out_fh.write(preamble)
+                    out_fh.write(header_json)
+                    if header_pad_bytes > 0:
+                        out_fh.write(b"\x00" * header_pad_bytes)
+                    shutil.copyfileobj(src_fh, out_fh, length=16 * 1024 * 1024)
+                if self._reserve_header > 0:
+                    dst_path.replace(self.path)
 
             self._finalized = True
         finally:

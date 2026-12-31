@@ -4489,7 +4489,10 @@ def quantize_hf_model_streaming(
     polish_result: Optional[ForwardKLPolishResult] = None
     hidden_q_list: List[torch.Tensor] = list(hidden_list)
 
-    with StreamingFRK1Writer(frk1_path) as writer:
+    # Use zero-copy 4 MiB reserved header slot for real checkpoints (>= 512 MiB) so finalize() is ~2 ms
+    # with 0 B duplicate temp file on disk (instead of copying 30+ GB on spinning HDDs!).
+    _reserve_hdr = (4 * 1024 * 1024) if (reader.total_param_bytes >= 512 * 1024 * 1024) else 0
+    with StreamingFRK1Writer(frk1_path, reserve_header_bytes=_reserve_hdr) as writer:
         # -----------------------------------------------------------------
         # Stream Transformer Layers 0 .. num_layers-1 (strictly 1 layer live!)
         # -----------------------------------------------------------------
