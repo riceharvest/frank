@@ -1080,12 +1080,10 @@ def render_hf_ladder_card(
     all_tiers: Optional[Sequence[VRAMTierRecipe]] = None,
     revision: Optional[str] = None,
 ) -> str:
-    """Render a clean HuggingFace model card (`README.md`) for one pre-quantized VRAM-tier repo/branch."""
-    rev_flag = f" --revision {revision}" if (revision and revision != "main") else ""
-    serve_line = recipe.serve_cmd.replace(
-        f"./{recipe.model_name.split('/')[-1]}-Frank-{recipe.tier_label}",
-        f"{repo_id}{rev_flag}",
-    )
+    """Render a clean HuggingFace model card (`README.md`) for one pre-quantized VRAM-tier repo/folder."""
+    tier_sub = revision or recipe.tier_label.lower()
+    local_dir = f"./{recipe.model_name.split('/')[-1]}-Frank-{recipe.tier_label}"
+    serve_line = recipe.serve_cmd.replace(local_dir, local_dir)
     lines = [
         "---",
         f"base_model: {base_model_id}",
@@ -1098,7 +1096,7 @@ def render_hf_ladder_card(
         "license: apache-2.0",
         "---",
         "",
-        f"# {repo_id.split('/')[-1]}" + (f" (`{revision}`)" if revision else ""),
+        f"# {repo_id.split('/')[-1]} — `{tier_sub}/`",
         "",
         f"Pre-quantized **Frank (FRK1)** build of `{base_model_id}` optimized specifically for **{recipe.tier_label} VRAM** GPUs with **{recipe.achieved_ctx:,}-token** resident context (`{recipe.ctx_coverage_pct:.0f}%` of max context).",
         "",
@@ -1109,18 +1107,17 @@ def render_hf_ladder_card(
         f"- **KV Cache:** `{recipe.kv_cache_gib:.2f} GiB` (`{recipe.kv_cache_dtype}` at `{recipe.achieved_ctx:,}` tokens, `B={recipe.batch_size}`)",
         f"- **Offloading:** Engram/PLE host-mmap=`{recipe.offload_engram_ple}` (`{recipe.ple_host_gib:.2f} GiB` host / `0 GiB` GPU), Vision offloaded=`{recipe.offload_vision}`, Untied embed CPU=`{recipe.offload_embed_tokens}`",
         "",
-        "## Serve in Stock vLLM",
+        "## Download & Serve in Stock vLLM",
         "",
         "```bash",
         "pip install git+https://github.com/riceharvest/frank.git",
-        serve_line,
+        f"hf download {repo_id} --include \"{tier_sub}/*\" --local-dir {local_dir}",
+        serve_line.replace(local_dir, f"{local_dir}/{tier_sub}"),
         "```",
         "",
     ]
     if all_tiers:
-        lines.append("## Full VRAM Ladder (Single Repo Branches)")
-        lines.append("")
-        lines.append("Switch tiers via `--revision <branch>` (`main`/`nl`, `48gb`, `32gb`, `24gb`, `16gb`):")
+        lines.append("## Full VRAM Ladder (All Folders on `main`)")
         lines.append("")
         lines.append("```text")
         lines.append(format_vram_ladder(all_tiers))
@@ -1212,15 +1209,17 @@ def build_hf_ladder_release(
         uploaded_url = None
         if api is not None:
             if push_hf_repo:
-                api.create_branch(repo_id=repo_id, branch=branch_name, repo_type="model", exist_ok=True)
+                # Upload each tier into a visible self-contained `<tier>/` subfolder on `main`
+                # so every tier is immediately visible in the HF Files tab and individually downloadable!
                 api.upload_folder(
                     folder_path=str(tier_dir),
+                    path_in_repo=branch_name,
                     repo_id=repo_id,
                     repo_type="model",
-                    revision=branch_name,
+                    revision="main",
                     commit_message=f"Add Frank {rec.tier_label} VRAM tier ({rec.regime_name}, {rep.byte_report.effective_bpw:.2f} bpw)",
                 )
-                uploaded_url = f"https://huggingface.co/{repo_id}/tree/{branch_name}"
+                uploaded_url = f"https://huggingface.co/{repo_id}/tree/main/{branch_name}"
             else:
                 api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
                 api.upload_folder(folder_path=str(tier_dir), repo_id=repo_id, repo_type="model")

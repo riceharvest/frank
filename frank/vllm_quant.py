@@ -1774,7 +1774,10 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
         from .container import iter_frk1_tensors, read_frk1_header
 
         mdir = Path(model_config.model)
-        frk1_path = mdir / "model.frk1"
+        tier_env = os.environ.get("FRANK_TIER", "").strip()
+        frk1_path = (mdir / tier_env / "model.frk1") if tier_env else (mdir / "model.frk1")
+        if not frk1_path.is_file() and (mdir / "nl" / "model.frk1").is_file():
+            frk1_path = mdir / "nl" / "model.frk1"
         if not frk1_path.is_file():
             raise FileNotFoundError(f"FrankModelLoader: model.frk1 not found in {mdir}")
 
@@ -1799,7 +1802,10 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
         )
 
         mdir = Path(model_config.model)
-        frk1_path = mdir / "model.frk1"
+        tier_env = os.environ.get("FRANK_TIER", "").strip()
+        frk1_path = (mdir / tier_env / "model.frk1") if tier_env else (mdir / "model.frk1")
+        if not frk1_path.is_file() and (mdir / "nl" / "model.frk1").is_file():
+            frk1_path = mdir / "nl" / "model.frk1"
         if not frk1_path.is_file():
             raise FileNotFoundError(f"FrankModelLoader: model.frk1 not found in {mdir}")
 
