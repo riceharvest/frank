@@ -1087,6 +1087,7 @@ def render_hf_ladder_card(
     lines = [
         "---",
         f"base_model: {base_model_id}",
+        "library_name: transformers",
         "tags:",
         "  - frank",
         "  - frk1",
@@ -1111,7 +1112,7 @@ def render_hf_ladder_card(
         "",
         "```bash",
         "pip install git+https://github.com/riceharvest/frank.git",
-        f"hf download {repo_id} --include \"{tier_sub}/*\" --local-dir {local_dir}",
+        f"hf download {repo_id} --include \"config.json\" --include \"{tier_sub}/*\" --local-dir {local_dir}",
         serve_line.replace(local_dir, f"{local_dir}/{tier_sub}"),
         "```",
         "",
