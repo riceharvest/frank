@@ -79,21 +79,21 @@ Every tier quantizes the **41 GB BF16 PLE/Engram table** with non-Zipf **`GateRQ
 | **[`24gb/`](https://huggingface.co/darioooooo0o/Qwen4-35B-A3B-Frank/tree/main/24gb)** | `30.20 GiB` / `18.02 GiB` | `balanced-mxfp4-marlin` (`4.60 bpw`, `FP8` attn/spine + `MXFP4` experts, `emb→CPU`) | `983k` `manifold_3b3b` KV (`3.85 GiB`) |
 
 ```bash
-# nl/ — Verified Near-Lossless (31.47 GiB disk, ~19.5 GiB GPU w/ host-mmap PLE)
+# nl/ — Verified Near-Lossless (31.47 GiB disk, ~19.3 GiB GPU w/ host-mmap PLE)
 hf download darioooooo0o/Qwen4-35B-A3B-Frank --include "config.json" --include "nl/*" --local-dir ./qwen4-frank && \
-FRANK_HOST_MMAP_PLE=1 vllm serve ./qwen4-frank/nl --quantization frank --load-format frank
+FRANK_HOST_MMAP_PLE=1 vllm serve ./qwen4-frank/nl --quantization frank --load-format frank --trust-remote-code
 
 # 48gb/ — 48 GB GPU (fp8-full, vision included, 1M fp8 KV)
 hf download darioooooo0o/Qwen4-35B-A3B-Frank --include "config.json" --include "48gb/*" --local-dir ./qwen4-frank && \
-FRANK_HOST_MMAP_PLE=1 vllm serve ./qwen4-frank/48gb --quantization frank --load-format frank --max-model-len 1048576 --kv-cache-dtype fp8
+FRANK_HOST_MMAP_PLE=1 vllm serve ./qwen4-frank/48gb --quantization frank --load-format frank --trust-remote-code --max-model-len 1048576 --kv-cache-dtype fp8
 
 # 32gb/ — 32 GB GPU (near-lossless-marlin, 42% FP8 experts, 1M manifold_4b3b KV)
 hf download darioooooo0o/Qwen4-35B-A3B-Frank --include "config.json" --include "32gb/*" --local-dir ./qwen4-frank && \
-FRANK_HOST_MMAP_PLE=1 FRANK_OFFLOAD_EMBED_TOKENS=1 vllm serve ./qwen4-frank/32gb --quantization frank --load-format frank --language-model-only --max-model-len 1048576 --kv-cache-dtype manifold_4b3b
+FRANK_HOST_MMAP_PLE=1 FRANK_OFFLOAD_EMBED_TOKENS=1 vllm serve ./qwen4-frank/32gb --quantization frank --load-format frank --trust-remote-code --language-model-only --max-model-len 1048576 --kv-cache-dtype manifold_4b3b
 
 # 24gb/ — 24 GB GPU (balanced-mxfp4-marlin, 983k manifold_3b3b KV)
 hf download darioooooo0o/Qwen4-35B-A3B-Frank --include "config.json" --include "24gb/*" --local-dir ./qwen4-frank && \
-FRANK_HOST_MMAP_PLE=1 FRANK_OFFLOAD_EMBED_TOKENS=1 vllm serve ./qwen4-frank/24gb --quantization frank --load-format frank --language-model-only --max-model-len 1006592 --kv-cache-dtype manifold_3b3b
+FRANK_HOST_MMAP_PLE=1 FRANK_OFFLOAD_EMBED_TOKENS=1 vllm serve ./qwen4-frank/24gb --quantization frank --load-format frank --trust-remote-code --language-model-only --max-model-len 1006592 --kv-cache-dtype manifold_3b3b
 ```
 
 ---
