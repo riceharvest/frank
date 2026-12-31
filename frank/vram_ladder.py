@@ -1071,8 +1071,14 @@ def render_hf_ladder_card(
     repo_id: str,
     base_model_id: str,
     all_tiers: Optional[Sequence[VRAMTierRecipe]] = None,
+    revision: Optional[str] = None,
 ) -> str:
-    """Render a clean HuggingFace model card (`README.md`) for one pre-quantized VRAM-tier repo."""
+    """Render a clean HuggingFace model card (`README.md`) for one pre-quantized VRAM-tier repo/branch."""
+    rev_flag = f" --revision {revision}" if (revision and revision != "main") else ""
+    serve_line = recipe.serve_cmd.replace(
+        f"./{recipe.model_name.split('/')[-1]}-Frank-{recipe.tier_label}",
+        f"{repo_id}{rev_flag}",
+    )
     lines = [
         "---",
         f"base_model: {base_model_id}",
@@ -1085,7 +1091,7 @@ def render_hf_ladder_card(
         "license: apache-2.0",
         "---",
         "",
-        f"# {repo_id.split('/')[-1]}",
+        f"# {repo_id.split('/')[-1]}" + (f" (`{revision}`)" if revision else ""),
         "",
         f"Pre-quantized **Frank (FRK1)** build of `{base_model_id}` optimized specifically for **{recipe.tier_label} VRAM** GPUs with **{recipe.achieved_ctx:,}-token** resident context (`{recipe.ctx_coverage_pct:.0f}%` of max context).",
         "",
@@ -1100,12 +1106,14 @@ def render_hf_ladder_card(
         "",
         "```bash",
         "pip install git+https://github.com/riceharvest/frank.git",
-        recipe.serve_cmd.replace(f"./{recipe.model_name.split('/')[-1]}-Frank-{recipe.tier_label}", repo_id),
+        serve_line,
         "```",
         "",
     ]
     if all_tiers:
-        lines.append("## Full VRAM Ladder")
+        lines.append("## Full VRAM Ladder (Single Repo Branches)")
+        lines.append("")
+        lines.append("Switch tiers via `--revision <branch>` (`main`/`nl`, `48gb`, `32gb`, `24gb`, `16gb`):")
         lines.append("")
         lines.append("```text")
         lines.append(format_vram_ladder(all_tiers))
@@ -1133,11 +1141,19 @@ def build_hf_ladder_release(
     calib_mode: str = "online",
     calib_data: Optional[str | Path] = None,
     push_hf_prefix: Optional[str] = None,
+    push_hf_repo: Optional[str] = None,
+    cleanup_after_upload: bool = False,
     device: str = "auto",
     dtype: Any = None,
     verbose: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Quantize every feasible VRAM tier, generate HF model cards, and optionally upload to HuggingFace."""
+    """Quantize every feasible VRAM tier one at a time, generate HF cards, and optionally upload & cleanup.
+
+    Pass `push_hf_repo="user/Model-Frank"` to publish ALL tiers cleanly as branches (`48gb`, `32gb`,
+    `24gb`, `16gb`) inside a single HuggingFace repo (install/serve via `--revision <tier>`), or
+    `push_hf_prefix` for separate per-tier repos.
+    """
+    import shutil
     import torch
     from .hf_quantize import quantize_hf_model
 
@@ -1148,10 +1164,19 @@ def build_hf_ladder_release(
     slug = str(model_or_path).rstrip("/").split("/")[-1]
     results: List[Dict[str, Any]] = []
 
+    api = None
+    if push_hf_repo or push_hf_prefix:
+        from huggingface_hub import HfApi
+
+        api = HfApi()
+        if push_hf_repo:
+            api.create_repo(repo_id=push_hf_repo, repo_type="model", exist_ok=True)
+
     for rec in recipes:
         if not rec.feasible:
             results.append({"tier": rec.tier_label, "feasible": False, "notes": rec.notes})
             continue
+        branch_name = rec.tier_label.lower()
         tier_dir = root / f"{slug}-Frank-{rec.tier_label}"
         rep = quantize_hf_model(
             model_or_path,
@@ -1162,22 +1187,43 @@ def build_hf_ladder_release(
             calib_data=calib_data,
             device=device,
             dtype=eff_dtype,
+            streaming=True,
             verbose=verbose,
         )
-        repo_id = f"{push_hf_prefix}-{rec.tier_label}" if push_hf_prefix else f"{slug}-Frank-{rec.tier_label}"
-        card = render_hf_ladder_card(rec, repo_id=repo_id, base_model_id=str(model_or_path), all_tiers=recipes)
+        repo_id = push_hf_repo or (
+            f"{push_hf_prefix}-{rec.tier_label}" if push_hf_prefix else f"{slug}-Frank-{rec.tier_label}"
+        )
+        rev = branch_name if push_hf_repo else "main"
+        card = render_hf_ladder_card(
+            rec,
+            repo_id=repo_id,
+            base_model_id=str(model_or_path),
+            all_tiers=recipes,
+            revision=(branch_name if push_hf_repo else None),
+        )
         (tier_dir / "README.md").write_text(card, encoding="utf-8")
         uploaded_url = None
-        if push_hf_prefix:
-            from huggingface_hub import HfApi
-
-            api = HfApi()
-            api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
-            api.upload_folder(folder_path=str(tier_dir), repo_id=repo_id, repo_type="model")
-            uploaded_url = f"https://huggingface.co/{repo_id}"
+        if api is not None:
+            if push_hf_repo:
+                api.create_branch(repo_id=repo_id, branch=branch_name, repo_type="model", exist_ok=True)
+                api.upload_folder(
+                    folder_path=str(tier_dir),
+                    repo_id=repo_id,
+                    repo_type="model",
+                    revision=branch_name,
+                    commit_message=f"Add Frank {rec.tier_label} VRAM tier ({rec.regime_name}, {rep.byte_report.effective_bpw:.2f} bpw)",
+                )
+                uploaded_url = f"https://huggingface.co/{repo_id}/tree/{branch_name}"
+            else:
+                api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
+                api.upload_folder(folder_path=str(tier_dir), repo_id=repo_id, repo_type="model")
+                uploaded_url = f"https://huggingface.co/{repo_id}"
+            if cleanup_after_upload:
+                shutil.rmtree(tier_dir, ignore_errors=True)
         results.append(
             {
                 "tier": rec.tier_label,
+                "branch": rev,
                 "feasible": True,
                 "out_dir": str(tier_dir),
                 "effective_bpw": round(rep.byte_report.effective_bpw, 4),

@@ -335,6 +335,8 @@ def _cmd_ladder_build(ns: argparse.Namespace) -> int:
         calib_mode=ns.calib_mode,
         calib_data=ns.calib_data,
         push_hf_prefix=ns.push_hf_prefix,
+        push_hf_repo=ns.push_hf_repo,
+        cleanup_after_upload=bool(ns.cleanup_after_upload),
         device=ns.device,
         dtype=dtype,
         verbose=True,
@@ -525,7 +527,9 @@ def build_frank_parser() -> argparse.ArgumentParser:
     p_lb.add_argument("--ctx", default="max", help="Target context length (integer or 'max')")
     p_lb.add_argument("--calib-mode", choices=("online", "full"), default="online")
     p_lb.add_argument("--calib-data", default=None)
-    p_lb.add_argument("--push-hf-prefix", default=None, help="Optional HF repo prefix (e.g. darioooooo0o/Qwen4-35B-A3B-Frank)")
+    p_lb.add_argument("--push-hf-prefix", default=None, help="Optional per-tier HF repo prefix (e.g. user/Model-Frank)")
+    p_lb.add_argument("--push-hf-repo", default=None, help="Single HF repo ID hosting all tiers as branches (48gb/32gb/24gb/16gb)")
+    p_lb.add_argument("--cleanup-after-upload", action="store_true", help="Delete each local tier directory right after HF upload")
     p_lb.add_argument("--device", default="auto")
     p_lb.add_argument("--dtype", choices=("bfloat16", "float16"), default="bfloat16")
     p_lb.set_defaults(func=_cmd_ladder_build)
