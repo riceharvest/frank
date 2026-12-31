@@ -1,0 +1,303 @@
+{
+  "benchmark": "Colab NVIDIA L4 (sm_89, 23.66 GB / 22.03 GiB) Complete End-to-End Muse-Glimmer-1.5-30B Receipts",
+  "date": "2026-12-31",
+  "status": "verified_complete",
+  "hardware": {
+    "gpu": "NVIDIA L4 (sm_89, 23.66 GB / 22.03 GiB VRAM, 300 GB/s peak HBM)",
+    "torch": "2.14.1+cu130",
+    "transformers": "5.24.1",
+    "triton": "3.8.0",
+    "vllm": "0.36.0"
+  },
+  "model": {
+    "id": "meta-models/Muse-Glimmer-1.5-30B",
+    "architecture": "MuseGlimmerForConditionalGeneration (dense 30B text + 3.84 GB vision)",
+    "layers": 52,
+    "attention_schedule": "13 NoPE full_attention + 39 RoPE sliding_attention (elementwise output_gate_proj)",
+    "hidden_size": 6656,
+    "intermediate_size": 19968,
+    "num_heads": 32,
+    "num_kv_heads": 2,
+    "head_dim": 128,
+    "vocab_size": 202048,
+    "output_multiplier": 0.19611613513818404,
+    "final_logit_softcapping": 20.0,
+    "bf16_no_emb_gb": 50.33,
+    "bf16_w_emb_gb": 55.71,
+    "bf16_total_with_vision_gb": 59.55
+  },
+  "exact_o1_layer_bf16_teacher_eval_6domain_1536tok": {
+    "domains": ["code_python", "math_proof", "json_tools", "systems_arch", "debug_trace", "reasoning_prose"],
+    "n_tokens": 1536,
+    "ppl_ref": 2.5334,
+    "arms": [
+      {
+        "id": "bf16_noise_floor",
+        "label": "BF16 Noise Floor",
+        "no_emb_gb": 50.33,
+        "bpw_no_emb": 16.0,
+        "mean_kl_mnat": 0.1677,
+        "mean_tv": 0.003399,
+        "cvar_10pct": 0.017294,
+        "cvar_1pct": 0.033587,
+        "answer_nats_per_100": 0.2386,
+        "top1_pct": 99.35,
+        "top5_pct": 100.0,
+        "confident_flips_1nat_pct": 0.0,
+        "geomean_ldd": 5.853,
+        "delta_ppl_pct": -0.04
+      },
+      {
+        "id": "fp8_row",
+        "label": "FP8 (row E4M3)",
+        "no_emb_gb": 25.16,
+        "bpw_no_emb": 8.0,
+        "mean_kl_mnat": 1.3496,
+        "mean_tv": 0.0100,
+        "cvar_1pct": 0.0923,
+        "top1_pct": 98.57,
+        "confident_flips_1nat_pct": 0.0,
+        "geomean_ldd": 16.197,
+        "delta_ppl_pct": -0.284
+      },
+      {
+        "id": "frank_near_lossless",
+        "label": "Frank near-lossless (FRK1)",
+        "preset": "near-lossless",
+        "calib_mode": "online",
+        "sha256_verified": true,
+        "quant_wall_s": 1240.1,
+        "peak_vram_gb": 9.99,
+        "no_emb_gb": 15.73,
+        "w_emb_gb": 19.225,
+        "with_vision_gb": 23.07,
+        "bpw_no_emb": 5.001,
+        "mean_kl_mnat": 11.3354,
+        "median_kl_mnat": 0.4325,
+        "p99_kl_mnat": 113.2048,
+        "mean_tv": 0.029088,
+        "cvar_10pct": 0.140984,
+        "cvar_1pct": 0.269558,
+        "answer_nats_per_100": 2.4139,
+        "top1_pct": 97.07,
+        "top5_pct": 100.0,
+        "confident_flips_1nat_pct": 0.0,
+        "confident_flips_2nat_pct": 0.0,
+        "geomean_ldd": 45.3587,
+        "delta_ppl_pct": 1.4907,
+        "eval_100turn_1600tok": {
+          "mean_kl_mnat": 0.8065,
+          "mean_tv": 0.001705,
+          "cvar_1pct": 0.108101,
+          "top1_pct": 99.75,
+          "top5_pct": 100.0,
+          "confident_flips_1nat_pct": 0.0,
+          "geomean_ldd": 16.9092,
+          "delta_ppl_pct": 0.0782
+        }
+      },
+      {
+        "id": "rtn_nvfp4",
+        "label": "RTN NVFP4 (U=I baseline)",
+        "no_emb_gb": 14.15,
+        "bpw_no_emb": 4.5,
+        "mean_kl_mnat": 15.5621,
+        "mean_tv": 0.0350,
+        "cvar_1pct": 0.2799,
+        "top1_pct": 96.35,
+        "confident_flips_1nat_pct": 0.158,
+        "geomean_ldd": 52.053,
+        "delta_ppl_pct": 0.516
+      },
+      {
+        "id": "law1_violation_h32_nvfp4",
+        "label": "Law-1 Violation (H32 -> G=16 NVFP4)",
+        "no_emb_gb": 14.15,
+        "bpw_no_emb": 4.5,
+        "mean_kl_mnat": 17.9073,
+        "median_kl_mnat": 0.6847,
+        "p99_kl_mnat": 174.2548,
+        "mean_tv": 0.036435,
+        "cvar_10pct": 0.17806,
+        "cvar_1pct": 0.342209,
+        "answer_nats_per_100": 3.9606,
+        "top1_pct": 96.354,
+        "top5_pct": 99.805,
+        "confident_flips_1nat_pct": 0.2362,
+        "confident_flips_2nat_pct": 0.0,
+        "geomean_ldd": 53.2288,
+        "delta_ppl_pct": 1.5646,
+        "note": "Exact orthogonal apply_block_u32 + apply_block_u32_inverse before G=16 NVFP4: +15.1% KL, +22.3% CVaR 1%, +49% confident flips, 3.03x worse dPPL vs legal U=I NVFP4"
+      },
+      {
+        "id": "awq_w4a16",
+        "label": "AWQ-W4A16 (KIndex 84.4)",
+        "checkpoint": "stelterlab/Muse-Glimmer-1.5-30B-W4A16-AWQ",
+        "kindex_kaibrix": 84.4,
+        "no_emb_gb": 15.77,
+        "w_emb_gb": 18.46,
+        "bpw_no_emb": 4.21,
+        "mean_kl_mnat": 19.7959,
+        "mean_tv": 0.0393,
+        "cvar_1pct": 0.3256,
+        "top1_pct": 96.75,
+        "confident_flips_1nat_pct": 0.158,
+        "geomean_ldd": 57.599,
+        "delta_ppl_pct": 1.374
+      },
+      {
+        "id": "frank_balanced_pathb",
+        "label": "Frank balanced Path-B (FP8 lm_head)",
+        "preset": "balanced",
+        "calib_mode": "full",
+        "sha256_verified": true,
+        "quant_52layers_s": 1805.7,
+        "peak_vram_gb": 10.03,
+        "peak_host_ram_gb": 21.98,
+        "no_emb_gb": 14.816,
+        "w_emb_gb": 18.087,
+        "bpw_no_emb": 4.711,
+        "mean_kl_mnat": 21.0549,
+        "median_kl_mnat": 0.6425,
+        "p99_kl_mnat": 164.6843,
+        "mean_tv": 0.038179,
+        "cvar_10pct": 0.185347,
+        "cvar_1pct": 0.373706,
+        "answer_nats_per_100": 4.369,
+        "top1_pct": 95.964,
+        "top5_pct": 99.74,
+        "confident_flips_1nat_pct": 0.315,
+        "confident_flips_2nat_pct": 0.0,
+        "geomean_ldd": 55.8114,
+        "delta_ppl_pct": 2.3928,
+        "zipf_3tier_ablation_kl_mnat": 26.8843,
+        "eval_100turn_1600tok": {
+          "mean_kl_mnat": 2.1092,
+          "mean_tv": 0.002276,
+          "cvar_1pct": 0.143952,
+          "top1_pct": 99.625,
+          "top5_pct": 100.0,
+          "confident_flips_1nat_pct": 0.0,
+          "geomean_ldd": 23.0918,
+          "delta_ppl_pct": 0.0428
+        },
+        "note": "Measured with pre-fix narrow 8-trace calib + pre-fix norm-fold X scaling (subsequently patched in hf_quantize.py); still beats AWQ-W4A16 on Mean TV (0.0382 vs 0.0393), LDD (55.81 vs 57.60), and 100-turn KL (2.11 mnat, 0.000% cflip)"
+      }
+    ],
+    "ablations_note": {
+      "frank_max_compress_online_kl_mnat": 46.5318,
+      "frank_max_compress_no_emb_gb": 13.37,
+      "frank_max_compress_bpw": 4.25,
+      "note": "Zero-calibration uniform MXFP4+H32 baseline excluded from hero headline chart; demonstrates why near-lossless lane routing (MXFP6 attn/edge/top-down + NVFP4 MLP) drops 6-domain KL 4.10x from 46.53 -> 11.34 mnat."
+    }
+  },
+  "manifold_kv_30b_attention_eval": {
+    "layers_tested": [0, 3, 15, 27, 39, 51],
+    "hq": 32,
+    "hkv": 2,
+    "head_dim": 128,
+    "seq_len": 1600,
+    "methods": {
+      "fp8_kv": {"compression_vs_bf16": 2.0, "mean_attn_rel_l2": 0.00548, "max_attn_rel_l2": 0.01197, "mean_cosine_sim": 0.999974},
+      "manifold_kv_v5": {"preset": "manifold_4b_s4d2b", "compression_vs_bf16": 4.0, "mean_attn_rel_l2": 0.05324, "max_attn_rel_l2": 0.10197, "mean_cosine_sim": 0.997371},
+      "kivi_2b": {"compression_vs_bf16": 8.0, "mean_attn_rel_l2": 0.24821, "max_attn_rel_l2": 0.407, "mean_cosine_sim": 0.967192}
+    }
+  },
+  "l4_30b_triton_kernels_us": {
+    "gpu": "NVIDIA L4 (sm_89, BF16 activations, Law-6 M=1..16 exact 0.0 diff)",
+    "tile_mlp": "BLOCK_K=128, BLOCK_N=64",
+    "shapes": {
+      "attn_q_4096x6656": {
+        "M1": {"bf16": 216.1, "fp8": 64.1, "int4": 76.8, "nvfp4": 75.2, "mxfp4": 85.1, "mxfp6": 129.3},
+        "M16": {"bf16": 214.0, "fp8": 71.9, "int4": 81.5, "nvfp4": 76.7, "mxfp4": 176.5, "mxfp6": 130.7},
+        "M32": {"bf16": 233.8, "fp8": 85.0, "int4": 72.4, "nvfp4": 111.3, "mxfp4": 114.0, "mxfp6": 140.2}
+      },
+      "attn_o_6656x4096": {
+        "M1": {"bf16": 215.3, "fp8": 70.8, "int4": 107.9, "nvfp4": 83.5, "mxfp4": 166.0, "mxfp6": 135.1},
+        "M16": {"bf16": 201.4, "fp8": 75.3, "int4": 51.3, "nvfp4": 62.7, "mxfp4": 86.6, "mxfp6": 91.2},
+        "M32": {"bf16": 233.2, "fp8": 55.9, "int4": 53.2, "nvfp4": 69.8, "mxfp4": 85.5, "mxfp6": 100.6}
+      },
+      "mlp_up_19968x6656": {
+        "M1": {"bf16": 1022.5, "nvfp4": 398.4, "int4": 365.6},
+        "M4": {"bf16": 1065.2, "nvfp4": 402.3, "int4": 357.0},
+        "M8": {"bf16": 1069.1, "nvfp4": 538.2, "int4": 371.9},
+        "M16": {"bf16": 1081.9, "nvfp4": 407.7, "int4": 361.9}
+      },
+      "mlp_down_6656x19968": {
+        "M1": {"bf16": 1027.3, "nvfp4": 453.7, "int4": 376.9},
+        "M4": {"bf16": 1073.6, "nvfp4": 561.9, "int4": 378.6},
+        "M8": {"bf16": 1078.4, "nvfp4": 559.1, "int4": 380.1},
+        "M16": {"bf16": 1091.4, "nvfp4": 519.1, "int4": 378.7}
+      }
+    }
+  },
+  "live_vllm_0360_l4_h2h": {
+    "gpu": "NVIDIA L4 (22.03 GiB usable)",
+    "vllm_version": "0.36.0",
+    "config": "language_model_only=True, max_model_len=2048, max_num_batched_tokens=1024, dtype=bfloat16",
+    "batch_sizes": [1, 4, 8, 16],
+    "arms": [
+      {
+        "id": "stock_bf16",
+        "label": "Stock BF16",
+        "status": "OOM",
+        "weights_gib": 51.88,
+        "tok_s": [0.0, 0.0, 0.0, 0.0],
+        "note": "55.71 GB text weights exceed 22.03 GiB L4 VRAM"
+      },
+      {
+        "id": "frank_balanced_pathb",
+        "label": "Frank FRK1 (Stock vLLM + Triton)",
+        "quantization": "frank",
+        "load_format": "frank",
+        "kernel_family": "Pure Triton (NVFP4 MLP + MXFP6 H32 Attn, 260/260 FrankLinearMethod)",
+        "cudagraph_mode": "FULL_DECODE_ONLY [1,4,8,16] (4/4 CGs in 2s, 0.11 GiB)",
+        "weights_gib": 19.27,
+        "kv_cache_gib": 1.40,
+        "boot_s": 155.82,
+        "ttft_ms": 141.71,
+        "tok_s": [8.45, 31.35, 60.26, 112.71],
+        "coherent": true
+      },
+      {
+        "id": "awq_w4a16_marlin",
+        "label": "AWQ-W4A16 (Marlin PTX CUDA)",
+        "checkpoint": "stelterlab/Muse-Glimmer-1.5-30B-W4A16-AWQ",
+        "kernel_family": "Marlin hand-tuned PTX INT4 CUDA (260/260 MarlinLinearKernel)",
+        "cudagraph_mode": "FULL_AND_PIECEWISE + Inductor",
+        "weights_gib": 17.59,
+        "boot_s": 304.38,
+        "ttft_ms": 74.08,
+        "tok_s": [15.56, 59.21, 115.52, 214.61],
+        "coherent": true
+      }
+    ]
+  },
+  "kindex_published_30b_35b_targets": {
+    "snapshot_date": "2026-12-30",
+    "muse_glimmer_1_5_30b": {
+      "bf16_no_emb_gb": 56.86,
+      "entries": [
+        {"label": "intel-ai MXFP4", "no_emb_gb": 14.09, "kaibrix": 29.5, "family": "hw_fp4"},
+        {"label": "meta-models NVFP4-QAT", "no_emb_gb": 14.91, "kaibrix": 84.0, "family": "hw_fp4"},
+        {"label": "AWQ-W4A16 (stelterlab)", "no_emb_gb": 15.77, "kaibrix": 84.4, "family": "other"},
+        {"label": "GPTQ-Int4", "no_emb_gb": 15.67, "kaibrix": 86.2, "family": "other"},
+        {"label": "ggml Q4_K_M", "no_emb_gb": 17.80, "kaibrix": 95.1, "family": "other"},
+        {"label": "EXL3-SC 4.0bpw", "no_emb_gb": 13.61, "kaibrix": 96.1, "family": "pareto"},
+        {"label": "EXL3-KFC 4.35bpw", "no_emb_gb": 14.74, "kaibrix": 98.5, "family": "pareto"}
+      ]
+    },
+    "qwen4_35b_a3b": {
+      "bf16_no_emb_gb": 70.91,
+      "entries": [
+        {"label": "MLX MXFP4", "no_emb_gb": 18.36, "kaibrix": 43.8, "family": "hw_fp4"},
+        {"label": "RedHatAI NVFP4", "no_emb_gb": 21.31, "kaibrix": 84.8, "family": "hw_fp4"},
+        {"label": "AutoRound MXFP4", "no_emb_gb": 21.75, "kaibrix": 86.5, "family": "hw_fp4"},
+        {"label": "nvidia NVFP4", "no_emb_gb": 22.75, "kaibrix": 87.6, "family": "hw_fp4"},
+        {"label": "ggml Q4_K_M", "no_emb_gb": 20.83, "kaibrix": 93.0, "family": "other"},
+        {"label": "FITQ2 4.5bpw", "no_emb_gb": 19.71, "kaibrix": 95.0, "family": "pareto"},
+        {"label": "FP8 Official", "no_emb_gb": 36.85, "kaibrix": 95.7, "family": "other"}
+      ]
+    }
+  }
+}

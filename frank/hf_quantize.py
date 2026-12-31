@@ -134,8 +134,11 @@ _BF16_SPINE_KEYWORDS = (
     "indexer.k",
     "indexer_q",
     "indexer_k",
+    ".indexer.",
     "ple_key",
     "ple_value",
+    "ple.key_proj",
+    "ple.value_proj",
     "ssm_beta",
     "ssm_alpha",
     "beta_alpha",
@@ -198,14 +201,14 @@ QUANTIZE_PRESETS: Dict[str, Dict[str, Any]] = {
         "allow_cold_mode_c": False,
     },
     "balanced": {
-        "description": "Default balanced (~4.4-4.8 bpw): MXFP6 attn + Mode-N NVFP4 MLP + Mode-C cold MoE + 3-tier Zipf-MCKP lm_head",
+        "description": "Default balanced (~4.4-4.8 bpw): MXFP6 attn + Mode-N NVFP4 MLP + Mode-C cold MoE + FP8/NVFP4 Zipf-MCKP lm_head (no Mode-C tail)",
         "base_mode": FrankMode.MODE_N_NVFP4,
         "attn_precision": "elevated",
         "cold_moe_mode": "mode_c",
         "cold_mode_c_n16": 48,
         "protect_edge_mlp_mxfp6": False,
         "elevate_down_proj_fisher": False,
-        "lm_head_policy": "zipf_3tier",
+        "lm_head_policy": "no_mode_c_tail",
         "default_calib_mode": "online",
         "allow_cold_mode_c": True,
     },
@@ -2311,7 +2314,9 @@ def quantize_hf_model(
         if fnorm_w_name in frk1_tensors and isinstance(frk1_tensors[fnorm_w_name], FRK1TensorRecord):
             fnorm_w = frk1_tensors[fnorm_w_name].blobs[0].tensor.to(torch.float32)
             # Reconstruct pre-norm unit direction so optimizing continuous gamma is exact +0 B!
-            safe_gamma = torch.where(fnorm_w.abs() > 1e-6, fnorm_w, torch.ones_like(fnorm_w))
+            unit_offset_fnorm = _uses_unit_offset_rmsnorm(arch.model_type)
+            eff_gamma = (1.0 + fnorm_w) if unit_offset_fnorm else fnorm_w
+            safe_gamma = torch.where(eff_gamma.abs() > 1e-6, eff_gamma, torch.ones_like(eff_gamma))
             h_unit = h_bf16 / safe_gamma.unsqueeze(0)
             lm_obj = frk1_tensors[lm_head_weight_name]
             if isinstance(lm_obj, ZipfMCKPVocab):
@@ -2324,15 +2329,17 @@ def quantize_hf_model(
             eos_ids, tool_ids = _extract_tool_and_eos_ids(config, tokenizer, int(lm_w_q.shape[0]))
             polish_result = forward_kl_zero_byte_polish(
                 forward_quant_hidden=lambda params: h_unit * params[0].unsqueeze(0),
-                scale_params=[fnorm_w],
+                scale_params=[eff_gamma],
                 h_bf16=h_bf16,
                 lm_head_weight=lm_w_q,
                 eos_token_ids=eos_ids,
                 tool_token_ids=tool_ids,
                 steps=int(polish_steps),
                 lr=5e-3,
+                allow_negative=unit_offset_fnorm,
             )
-            polished_gamma = polish_result.polished_scale_params[0].to(fnorm_w.dtype)
+            pol_eff = polish_result.polished_scale_params[0].to(fnorm_w.dtype)
+            polished_gamma = (pol_eff - 1.0) if unit_offset_fnorm else pol_eff
             # Keep exact FP32/BF16 norm scales (never binarized, R141)
             frk1_tensors[fnorm_w_name] = make_raw_frk1_record(
                 fnorm_w_name,
@@ -4243,6 +4250,14 @@ def quantize_hf_model_streaming(
                                         layer_params[m] = (
                                             layer_params[m].to(torch.float32) * d_shared_cpu.unsqueeze(0)
                                         ).to(layer_params[m].dtype)
+                                        # Keep Path-B calibration activations matched to folded weights:
+                                        # (X / d) @ (W * d)^T == X @ W^T!
+                                        m_mod = m[: -len(".weight")] if m.endswith(".weight") else m
+                                        if m_mod in x_ref_layer:
+                                            x_ref_layer[m_mod] = (
+                                                x_ref_layer[m_mod].to(torch.float32)
+                                                / d_shared_cpu.clamp(min=1e-6).unsqueeze(0)
+                                            ).to(x_ref_layer[m_mod].dtype)
                                     layer_folded_norms[pnorm_name] = True
                                 del w_cat, gamma_dev, d_shared, w_cat_d, w_cat_d_hat
 
@@ -4360,7 +4375,9 @@ def quantize_hf_model_streaming(
             del lm_params, lm_fp8_pt
             fnorm_w = fn_params[fnorm_weight_name].to(torch.float32)
             del fn_params
-            safe_gamma = torch.where(fnorm_w.abs() > 1e-6, fnorm_w, torch.ones_like(fnorm_w))
+            unit_offset_fnorm = _uses_unit_offset_rmsnorm(arch.model_type)
+            eff_gamma = (1.0 + fnorm_w) if unit_offset_fnorm else fnorm_w
+            safe_gamma = torch.where(eff_gamma.abs() > 1e-6, eff_gamma, torch.ones_like(eff_gamma))
             h_unit = h_bf16 / safe_gamma.unsqueeze(0)
             if isinstance(lm_obj, ZipfMCKPVocab):
                 lm_w_q = lm_obj.dequantize(dtype=torch.float32)
@@ -4369,18 +4386,34 @@ def quantize_hf_model_streaming(
 
                 bmap = {b.name: b.tensor for b in lm_obj.blobs}
                 lm_w_q = _dequantize_signed_e4m3_rows(bmap["w_fp8"], bmap["w_scales"])
-            eos_ids, tool_ids = _extract_tool_and_eos_ids(config, tokenizer, int(lm_w_q.shape[0]))
-            polish_result = forward_kl_zero_byte_polish(
-                forward_quant_hidden=lambda params: h_unit * params[0].unsqueeze(0),
-                scale_params=[fnorm_w],
-                h_bf16=h_bf16,
-                lm_head_weight=lm_w_q,
-                eos_token_ids=eos_ids,
-                tool_token_ids=tool_ids,
-                steps=int(polish_steps),
-                lr=5e-3,
-            )
-            polished_gamma = polish_result.polished_scale_params[0].to(dtype)
+            # For large vocab (e.g. V>=100K, >5 GB FP32), avoid multi-minute CPU matmuls;
+            # run on GPU if enough VRAM or cap polish_steps when CPU-bound.
+            polish_dev = dev if (dev.type == "cuda" and lm_w_q.numel() * 4 < 6_000_000_000) else torch.device("cpu")
+            eff_polish_steps = int(polish_steps)
+            if polish_dev.type == "cpu" and lm_w_q.numel() > 200_000_000:
+                eff_polish_steps = 0
+            if eff_polish_steps > 0:
+                eos_ids, tool_ids = _extract_tool_and_eos_ids(config, tokenizer, int(lm_w_q.shape[0]))
+                h_unit_p = h_unit.to(polish_dev)
+                h_bf16_p = h_bf16.to(polish_dev)
+                lm_w_p = lm_w_q.to(polish_dev)
+                eff_gamma_p = eff_gamma.to(polish_dev)
+                polish_result = forward_kl_zero_byte_polish(
+                    forward_quant_hidden=lambda params: h_unit_p * params[0].unsqueeze(0),
+                    scale_params=[eff_gamma_p],
+                    h_bf16=h_bf16_p,
+                    lm_head_weight=lm_w_p,
+                    eos_token_ids=eos_ids,
+                    tool_token_ids=tool_ids,
+                    steps=eff_polish_steps,
+                    lr=5e-3,
+                    allow_negative=unit_offset_fnorm,
+                )
+                pol_eff = polish_result.polished_scale_params[0].to("cpu", dtype=torch.float32)
+                polished_gamma = ((pol_eff - 1.0) if unit_offset_fnorm else pol_eff).to(dtype)
+                del h_unit_p, h_bf16_p, lm_w_p, eff_gamma_p, pol_eff
+            else:
+                polished_gamma = fnorm_w.to(dtype)
             writer.add_tensor(
                 fnorm_weight_name,
                 make_raw_frk1_record(fnorm_weight_name, polished_gamma, role="norm_kl_polished"),

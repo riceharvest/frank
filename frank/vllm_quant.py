@@ -341,12 +341,19 @@ class FrankLinearMethod(_VLLM_LINEAR_METHOD_BASE):
         **extra_weight_attrs: Any,
     ) -> None:
         total_out = sum(int(x) for x in output_partition_sizes)
-        weight = nn.Parameter(
-            torch.empty(total_out, int(input_size_per_partition), dtype=params_dtype),
-            requires_grad=False,
-        )
-        if _VLLM_SET_WEIGHT_ATTRS is not None:
-            _VLLM_SET_WEIGHT_ATTRS(weight, {"input_dim": 1, "output_dim": 0, **extra_weight_attrs})
+        # When loading a pre-quantized FRK1 checkpoint (--load-format frank), NEVER allocate
+        # full BF16 [total_out, in_features] dummy weights on GPU (a 30B model would OOM a
+        # 24GB L4 / 40GB A100 with 50+ GB before FrankModelLoader attaches packed FRK1 bytes!).
+        # Keep a 0-byte device-bearing parameter so _attach_preloaded_frk1_to_layer knows `dev`.
+        if getattr(self.quant_config, "is_prequantized", False):
+            weight = nn.Parameter(torch.empty((0,), dtype=params_dtype), requires_grad=False)
+        else:
+            weight = nn.Parameter(
+                torch.empty(total_out, int(input_size_per_partition), dtype=params_dtype),
+                requires_grad=False,
+            )
+            if _VLLM_SET_WEIGHT_ATTRS is not None:
+                _VLLM_SET_WEIGHT_ATTRS(weight, {"input_dim": 1, "output_dim": 0, **extra_weight_attrs})
         layer.register_parameter("weight", weight)
         layer._frank_input_size = int(input_size_per_partition)
         layer._frank_output_size = total_out
@@ -369,7 +376,7 @@ class FrankLinearMethod(_VLLM_LINEAR_METHOD_BASE):
             return
 
         w = getattr(layer, "weight", None)
-        if w is None or getattr(layer, "_frank_qtensor", None) is not None:
+        if w is None or w.ndim != 2 or w.numel() == 0 or getattr(layer, "_frank_qtensor", None) is not None:
             return
         k_dim = int(w.shape[1])
         if k_dim % 32 != 0:
@@ -512,6 +519,7 @@ class FrankQuantizationConfig(_VLLM_QUANT_BASE):
         preset: Optional[str] = None,
         attn_precision: Optional[str] = None,
         cold_moe_mode: Optional[str] = None,
+        is_prequantized: bool = False,
     ) -> None:
         if _VLLM_QUANT_BASE is not object:
             super().__init__()
@@ -520,6 +528,7 @@ class FrankQuantizationConfig(_VLLM_QUANT_BASE):
         # Preserve explicit rot_seed for any MXFP4/MXFP6 elevated layers (e.g. near-lossless attn/L0)
         self.rot_seed = int(rot_seed) if int(rot_seed) != 0 else 1337
         self.frk1_file = str(frk1_file)
+        self.is_prequantized = bool(is_prequantized)
         self.absorbed_manifold_rv = bool(absorbed_manifold_rv)
         self.modules_to_not_convert = list(modules_to_not_convert or ("lm_head", "router"))
         if attn_precision is not None:
@@ -568,6 +577,7 @@ class FrankQuantizationConfig(_VLLM_QUANT_BASE):
         attn_precision = qcfg.get("attn_precision") or config.get("attn_precision")
         cold_moe_mode = qcfg.get("cold_moe_mode") or config.get("cold_moe_mode")
         rot_seed = int(qcfg.get("rot_seed", config.get("rot_seed", 1337)))
+        has_frk1 = ("frk1_file" in qcfg) or ("frk1_file" in config) or (str(qcfg.get("format", config.get("format", ""))).upper() == "FRK1")
         frk1_file = str(qcfg.get("frk1_file", config.get("frk1_file", "model.frk1")))
         abs_rv = qcfg.get("absorbed_manifold_rv", config.get("absorbed_manifold_rv", False))
         if isinstance(abs_rv, dict):
@@ -582,6 +592,7 @@ class FrankQuantizationConfig(_VLLM_QUANT_BASE):
             preset=preset,
             attn_precision=attn_precision,
             cold_moe_mode=cold_moe_mode,
+            is_prequantized=has_frk1,
         )
 
     def _is_layer_protected(self, prefix: str) -> bool:
@@ -692,6 +703,8 @@ def _attach_preloaded_frk1_to_layer(
     layer._frank_use_triton = bool(triton_available(dev))
     layer._frank_qtensor = True
     layer._frank_preloaded_frk1 = True
+    if "weight" in layer._parameters:
+        del layer._parameters["weight"]
     return True
 
 
@@ -772,14 +785,20 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
 
     def load_weights(self, model: nn.Module, model_config: Any) -> None:
         from pathlib import Path
-        from .container import iter_frk1_tensors, read_frk1_header
+        from .container import (
+            FRK1BlobSpec,
+            FRK1TensorRecord,
+            _bytes_to_tensor,
+            from_frk1_record,
+            read_frk1_header,
+        )
 
         mdir = Path(model_config.model)
         frk1_path = mdir / "model.frk1"
         if not frk1_path.is_file():
             raise FileNotFoundError(f"FrankModelLoader: model.frk1 not found in {mdir}")
 
-        header_obj, _, _ = read_frk1_header(frk1_path, verify_sha256=True)
+        header_obj, payload_start, _ = read_frk1_header(frk1_path, verify_sha256=True)
         meta = dict(header_obj.get("metadata", {}))
         arch_meta = dict(meta.get("architecture", {}))
         tied_src = arch_meta.get("tied_embed_tokens_source")
@@ -790,85 +809,107 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
         model.frank_metadata = meta
         model.absorbed_manifold_rv = bool(meta.get("absorbed_manifold_rv", {}).get("enabled", False))
 
-        # Index FRK1 tensors so quantized linears (including fused qkv_proj / gate_up_proj!)
-        # attach pre-quantized packed payloads & scales directly with ZERO double-quantization.
-        frk1_objs: Dict[str, Any] = dict(
-            iter_frk1_tensors(frk1_path, verify_sha256=False, reconstruct_typed=True)
-        )
+        # O(1-layer) streaming random-access FRK1 loader: never materializes the full 15-30 GB
+        # model.frk1 in CPU RAM while attaching bit-exact packed payloads directly onto GPU!
+        tm_by_name = {str(tm["name"]): tm for tm in header_obj["tensors"]}
         attached_keys = set()
 
-        for mod_name, mod in model.named_modules():
-            qm = getattr(mod, "quant_method", None)
-            is_frank_target = isinstance(qm, FrankLinearMethod) or hasattr(mod, "_frank_preloaded_frk1")
-            if not is_frank_target:
-                continue
+        with frk1_path.open("rb") as fh:
+            def _read_one(tname: str) -> Any:
+                tm = tm_by_name[tname]
+                blobs = []
+                for bd in tm["blobs"]:
+                    fh.seek(payload_start + int(bd["rel_offset"]))
+                    raw = fh.read(int(bd["nbytes"]))
+                    t = _bytes_to_tensor(memoryview(raw), str(bd["dtype"]), bd["shape"])
+                    blobs.append(FRK1BlobSpec(str(bd["name"]), t, str(bd["kind"]), int(bd["alignment"])))
+                rec = FRK1TensorRecord(
+                    name=tname,
+                    mode=FrankMode(int(tm["mode"])),
+                    logical_shape=tuple(int(d) for d in tm["logical_shape"]),
+                    blobs=blobs,
+                    fusion_group=int(tm["fusion_group"]),
+                    rot_seed=int(tm["rot_seed"]),
+                    s_global=float(tm["s_global"]),
+                    group_size=int(tm["group_size"]),
+                    superblock_size=int(tm["superblock_size"]),
+                    extra_meta=dict(tm.get("extra_meta", {})),
+                )
+                return from_frk1_record(rec)
 
-            # Candidate module names covering both CausalLM (`model.layers.*`) and
-            # multimodal VLM checkpoints (`model.language_model.layers.*`, e.g. MuseGlimmer).
-            cand_names = [mod_name]
-            if mod_name.startswith("model.") and not mod_name.startswith("model.language_model."):
-                cand_names.append("model.language_model." + mod_name[len("model.") :])
+            for mod_name, mod in model.named_modules():
+                qm = getattr(mod, "quant_method", None)
+                is_frank_target = isinstance(qm, FrankLinearMethod) or hasattr(mod, "_frank_preloaded_frk1")
+                if not is_frank_target:
+                    continue
 
-            # 1. Exact 1-to-1 match (plus MuseGlimmer `.self_attn.output_gate_proj` -> `.self_attn.gate_proj`)
-            matched = False
-            for cname in cand_names:
-                direct_keys = [f"{cname}.weight"]
-                if cname.endswith(".self_attn.output_gate_proj"):
-                    direct_keys.append(cname[: -len("output_gate_proj")] + "gate_proj.weight")
-                for direct_key in direct_keys:
-                    if direct_key in frk1_objs:
-                        tup = _extract_frk1_packed_tuple(frk1_objs[direct_key])
-                        if tup is not None and _attach_preloaded_frk1_to_layer(mod, [tup]):
-                            attached_keys.add(direct_key)
-                            matched = True
-                            break
+                # Candidate module names covering both CausalLM (`model.layers.*`) and
+                # multimodal VLM checkpoints (`model.language_model.layers.*`, e.g. MuseGlimmer).
+                cand_names = [mod_name]
+                if mod_name.startswith("model.") and not mod_name.startswith("model.language_model."):
+                    cand_names.append("model.language_model." + mod_name[len("model.") :])
+
+                # 1. Exact 1-to-1 match (plus MuseGlimmer `.self_attn.output_gate_proj` -> `.self_attn.gate_proj`)
+                matched = False
+                for cname in cand_names:
+                    direct_keys = [f"{cname}.weight"]
+                    if cname.endswith(".self_attn.output_gate_proj"):
+                        direct_keys.append(cname[: -len("output_gate_proj")] + "gate_proj.weight")
+                    for direct_key in direct_keys:
+                        if direct_key in tm_by_name:
+                            tup = _extract_frk1_packed_tuple(_read_one(direct_key))
+                            if tup is not None and _attach_preloaded_frk1_to_layer(mod, [tup]):
+                                attached_keys.add(direct_key)
+                                matched = True
+                                break
+                    if matched:
+                        break
                 if matched:
-                    break
-            if matched:
-                continue
-
-            # 2. vLLM fused QKVParallelLinear (`*.qkv_proj`) -> bit-exact concat of (q, k, v)
-            parent, _, leaf = mod_name.rpartition(".")
-            if leaf == "qkv_proj" and parent:
-                cand_parents = [parent]
-                if parent.startswith("model.") and not parent.startswith("model.language_model."):
-                    cand_parents.append("model.language_model." + parent[len("model.") :])
-                for cp in cand_parents:
-                    sib_keys = [f"{cp}.q_proj.weight", f"{cp}.k_proj.weight", f"{cp}.v_proj.weight"]
-                    if all(sk in frk1_objs for sk in sib_keys):
-                        tups = [_extract_frk1_packed_tuple(frk1_objs[sk]) for sk in sib_keys]
-                        if all(t is not None for t in tups) and _attach_preloaded_frk1_to_layer(mod, tups):  # type: ignore[arg-type]
-                            attached_keys.update(sib_keys)
-                            break
-                continue
-
-            # 3. vLLM fused MergedColumnParallelLinear (`*.gate_up_proj`) -> bit-exact concat of (gate, up)
-            if leaf == "gate_up_proj" and parent:
-                cand_parents = [parent]
-                if parent.startswith("model.") and not parent.startswith("model.language_model."):
-                    cand_parents.append("model.language_model." + parent[len("model.") :])
-                for cp in cand_parents:
-                    sib_keys = [f"{cp}.gate_proj.weight", f"{cp}.up_proj.weight"]
-                    if all(sk in frk1_objs for sk in sib_keys):
-                        tups = [_extract_frk1_packed_tuple(frk1_objs[sk]) for sk in sib_keys]
-                        if all(t is not None for t in tups) and _attach_preloaded_frk1_to_layer(mod, tups):  # type: ignore[arg-type]
-                            attached_keys.update(sib_keys)
-                            break
-                continue
-
-        from .hf_quantize import _is_vision_tensor
-
-        model_has_vision = bool(getattr(model, "has_vision", False) or hasattr(model, "vision_encoder") or hasattr(model, "vision_tower"))
-
-        def _remaining_weights():
-            for tname, obj in frk1_objs.items():
-                if tname in attached_keys:
                     continue
-                if not model_has_vision and _is_vision_tensor(tname):
-                    continue
-                yield from self._yield_weight_from_obj(tname, obj, target_dtype, tied_src, embed_name, lm_head_name)
 
-        model.load_weights(_remaining_weights())
+                # 2. vLLM fused QKVParallelLinear (`*.qkv_proj`) -> bit-exact concat of (q, k, v)
+                parent, _, leaf = mod_name.rpartition(".")
+                if leaf == "qkv_proj" and parent:
+                    cand_parents = [parent]
+                    if parent.startswith("model.") and not parent.startswith("model.language_model."):
+                        cand_parents.append("model.language_model." + parent[len("model.") :])
+                    for cp in cand_parents:
+                        sib_keys = [f"{cp}.q_proj.weight", f"{cp}.k_proj.weight", f"{cp}.v_proj.weight"]
+                        if all(sk in tm_by_name for sk in sib_keys):
+                            tups = [_extract_frk1_packed_tuple(_read_one(sk)) for sk in sib_keys]
+                            if all(t is not None for t in tups) and _attach_preloaded_frk1_to_layer(mod, tups):  # type: ignore[arg-type]
+                                attached_keys.update(sib_keys)
+                                break
+                    continue
+
+                # 3. vLLM fused MergedColumnParallelLinear (`*.gate_up_proj`) -> bit-exact concat of (gate, up)
+                if leaf == "gate_up_proj" and parent:
+                    cand_parents = [parent]
+                    if parent.startswith("model.") and not parent.startswith("model.language_model."):
+                        cand_parents.append("model.language_model." + parent[len("model.") :])
+                    for cp in cand_parents:
+                        sib_keys = [f"{cp}.gate_proj.weight", f"{cp}.up_proj.weight"]
+                        if all(sk in tm_by_name for sk in sib_keys):
+                            tups = [_extract_frk1_packed_tuple(_read_one(sk)) for sk in sib_keys]
+                            if all(t is not None for t in tups) and _attach_preloaded_frk1_to_layer(mod, tups):  # type: ignore[arg-type]
+                                attached_keys.update(sib_keys)
+                                break
+                    continue
+
+            from .hf_quantize import _is_vision_tensor
+
+            model_has_vision = bool(getattr(model, "has_vision", False) or hasattr(model, "vision_encoder") or hasattr(model, "vision_tower"))
+
+            def _remaining_weights():
+                for tname in tm_by_name:
+                    if tname in attached_keys:
+                        continue
+                    if not model_has_vision and _is_vision_tensor(tname):
+                        continue
+                    obj = _read_one(tname)
+                    yield from self._yield_weight_from_obj(tname, obj, target_dtype, tied_src, embed_name, lm_head_name)
+
+            model.load_weights(_remaining_weights())
 
 
 @dataclass(frozen=True)

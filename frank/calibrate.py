@@ -1077,6 +1077,7 @@ def forward_kl_zero_byte_polish(
     top_k: int = 16,
     damping: float = 0.6,
     assistant_mask: Optional[torch.Tensor] = None,
+    allow_negative: bool = False,
 ) -> ForwardKLPolishResult:
     """+0 B Forward-KL polish optimizing ONLY continuous scales/RMSNorm parameters.
 
@@ -1176,9 +1177,10 @@ def forward_kl_zero_byte_polish(
         loss, _, _, _, _ = _eval_terms(opt_params)
         loss.backward()
         optimizer.step()
-        with torch.no_grad():
-            for p in opt_params:
-                p.clamp_(min=1e-6)
+        if not allow_negative:
+            with torch.no_grad():
+                for p in opt_params:
+                    p.clamp_(min=1e-6)
         lv = float(loss.item())
         if lv < best_loss:
             best_loss = lv
@@ -1187,7 +1189,7 @@ def forward_kl_zero_byte_polish(
     # EXLR8 50-70% damped scale blending: p_out = p_init + damping * (p_best - p_init)
     damp_f = float(damping)
     damped_params = [
-        (p0 + damp_f * (pb - p0)).clamp(min=1e-6)
+        (p0 + damp_f * (pb - p0)) if allow_negative else (p0 + damp_f * (pb - p0)).clamp(min=1e-6)
         for p0, pb in zip(init_params, best_params)
     ]
     with torch.no_grad():
