@@ -1228,6 +1228,15 @@ def load_frank_model(
                 if attr_name in mod._parameters:
                     mod._parameters[attr_name] = nn.Parameter(t_dev, requires_grad=False)
                 else:
+                    existing_buf = mod._buffers.get(attr_name)
+                    # Retroactive guard: older FRK1 files saved integer PLE hash buffers as BF16.
+                    # Never overwrite an integer buffer (or known PLE hash buffer) with a float tensor;
+                    # _reinit_nonpersistent_meta_buffers reconstructs exact int64 values from config.
+                    if t_dev.is_floating_point() and (
+                        (existing_buf is not None and not existing_buf.is_floating_point())
+                        or attr_name in ("layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes")
+                    ):
+                        continue
                     mod.register_buffer(attr_name, t_dev)
 
     # Flush any remaining pending biases for unquantized linears (e.g. FP32 routers)

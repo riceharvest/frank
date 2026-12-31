@@ -1757,6 +1757,13 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                 yield tname, w
             else:
                 raw = obj.blobs[0].tensor
+                # Retroactive guard: older FRK1 files saved integer PLE hash buffers as BF16.
+                # Skip yielding corrupted float hash buffers so vLLM keeps exact int64 config buffers.
+                if raw.is_floating_point() and any(
+                    tname.endswith(sfx)
+                    for sfx in (".layer_multipliers", ".ngram_heads_offsets", ".ngram_heads_vocab_sizes")
+                ):
+                    return
                 if role in ("fp32_router", "fp32_k_bias"):
                     yield tname, raw.to(torch.float32)
                 elif raw.is_floating_point():

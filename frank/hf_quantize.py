@@ -2484,9 +2484,13 @@ def quantize_hf_model(
             )
             return rec_nv
 
-        # 8. All other parameters (norms, biases, untied embeddings, non-32-div linears) -> raw protected
+        # 8. All other parameters (norms, biases, untied embeddings, non-32-div linears, int buffers) -> raw protected
         role = "norm" if "norm" in pname.lower() else ("bias" if pname.endswith(".bias") else "raw_protected")
-        save_dtype = torch.float32 if role == "bias" else (w.dtype if w.dtype in (torch.float16, torch.bfloat16, torch.float32) else dtype)
+        save_dtype = (
+            w.dtype
+            if not w.is_floating_point()
+            else (torch.float32 if role == "bias" else (w.dtype if w.dtype in (torch.float16, torch.bfloat16, torch.float32) else dtype))
+        )
         frk1_tensors[pname] = make_raw_frk1_record(pname, w.to(save_dtype), role=role)
 
     # -------------------------------------------------------------------------
@@ -4479,12 +4483,16 @@ def quantize_hf_model_streaming(
             )
             return rec_nv
 
-        # 8. All other parameters (norms, biases, untied embeddings, non-32-div linears)
+        # 8. All other parameters (norms, biases, untied embeddings, non-32-div linears, int buffers)
         role = "norm" if "norm" in pname.lower() else ("bias" if pname.endswith(".bias") else "raw_protected")
         save_dtype = (
-            torch.float32
-            if role == "bias"
-            else (w.dtype if w.dtype in (torch.float16, torch.bfloat16, torch.float32) else dtype)
+            w.dtype
+            if not w.is_floating_point()
+            else (
+                torch.float32
+                if role == "bias"
+                else (w.dtype if w.dtype in (torch.float16, torch.bfloat16, torch.float32) else dtype)
+            )
         )
         return make_raw_frk1_record(pname, w.to(save_dtype), role=role)
 
