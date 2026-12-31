@@ -119,10 +119,10 @@ def _arrow(ax: plt.Axes, x0: float, y0: float, x1: float, y1: float, *, color: s
                                  linewidth=lw, color=color, zorder=4))
 
 
-def make_fig1(m30: dict) -> Path:
+def make_fig1(m30: dict, m30_v2: dict) -> Path:
     """3-panel SealKV-style hero overview — 100% Muse-Glimmer-1.5-30B on Colab NVIDIA L4."""
     fig = plt.figure(figsize=(15.8, 4.95), dpi=300)
-    gs = GridSpec(1, 3, figure=fig, width_ratios=[1.10, 1.12, 1.04], wspace=0.28)
+    gs = GridSpec(1, 3, figure=fig, width_ratios=[1.10, 1.12, 1.06], wspace=0.28)
     fig.subplots_adjust(left=0.02, right=0.985, top=0.86, bottom=0.19)
     caption_y = -0.245
 
@@ -139,7 +139,7 @@ def make_fig1(m30: dict) -> Path:
     ax.text(0.838, 0.98, "3  Serving", fontsize=9.0, fontweight="bold", color=C_INK, va="top", ha="center")
 
     lanes = [
-        ("Mode-N", "NVFP4 / INT4 · U=I", C_NAVY, "#EFF6FF"),
+        ("Mode-N + SVD", "NVFP4 / INT4 + BF16 Comp", C_NAVY, "#EFF6FF"),
         ("Mode-M", "MXFP6/4 + H32 · G=32", C_TEAL, "#ECFDF5"),
         ("Mode-C", "0x3600 Cold MoE · M<32", C_AMBER, "#FFFBEB"),
         ("Vocab & Spine", "Zipf-MCKP · GateRQ · ≥FP8", C_INDIGO, "#F5F3FF"),
@@ -160,11 +160,11 @@ def make_fig1(m30: dict) -> Path:
     _arrow(ax, 0.618, 0.21, 0.678, 0.21, color=C_TEAL, lw=1.35)
 
     _pill(ax, 0.692, 0.42, 0.292, 0.455, "Stock vLLM V1",
-          "FULL CUDA Graphs\nZero fork · 0.0 Law-6\n--quantization frank",
+          "Marlin PTX + FULL CG\nZero fork · 0.0 Law-6\n--quantization frank",
           edge=C_NAVY, face="#F0F7FC", title_size=8.9, sub_size=7.4, lw=1.4,
           title_y_frac=0.73, sub_y_frac=0.35)
     _pill(ax, 0.692, 0.065, 0.292, 0.28, "O(1 Layer) Stream",
-          "30B+ in <10 GB VRAM\nSHA-256 FRK1 + MKV v5",
+          "30B–35B in 4–10 GB VRAM\nSHA-256 FRK1 + MKV v5",
           edge=C_TEAL, face="#ECFDF5", title_size=8.5, sub_size=7.2, lw=1.25,
           title_y_frac=0.69, sub_y_frac=0.30)
 
@@ -179,19 +179,37 @@ def make_fig1(m30: dict) -> Path:
     ax.grid(axis="x", visible=False)
 
     arms = {a["id"]: a for a in m30["exact_o1_layer_bf16_teacher_eval_6domain_1536tok"]["arms"]}
-    order = ["fp8_row", "frank_near_lossless", "rtn_nvfp4", "law1_violation_h32_nvfp4", "awq_w4a16"]
+    v2_ev = m30_v2["eval_6domain"]
     xlabels = [
         "FP8\n8.0 bpw\n25.2 GB",
-        "Frank NL\n5.00 bpw\n15.7 GB",
+        "Frank NL\n5.16 bpw\n16.2 GB",
         "RTN\nNVFP4\n14.2 GB",
         "Law-1 Viol.\nH32→FP4\n14.2 GB",
         "AWQ-W4\nKIdx 84.4\n15.8 GB",
     ]
-    kls = [arms[m]["mean_kl_mnat"] for m in order]
-    cflips = [arms[m]["confident_flips_1nat_pct"] for m in order]
-    top1s = [arms[m]["top1_pct"] for m in order]
+    kls = [
+        arms["fp8_row"]["mean_kl_mnat"],
+        v2_ev["mean_kl_mnat"],
+        arms["rtn_nvfp4"]["mean_kl_mnat"],
+        arms["law1_violation_h32_nvfp4"]["mean_kl_mnat"],
+        arms["awq_w4a16"]["mean_kl_mnat"],
+    ]
+    cflips = [
+        arms["fp8_row"]["confident_flips_1nat_pct"],
+        v2_ev["confident_flips_1nat_pct"],
+        arms["rtn_nvfp4"]["confident_flips_1nat_pct"],
+        arms["law1_violation_h32_nvfp4"]["confident_flips_1nat_pct"],
+        arms["awq_w4a16"]["confident_flips_1nat_pct"],
+    ]
+    top1s = [
+        arms["fp8_row"]["top1_pct"],
+        v2_ev["top1_pct"],
+        arms["rtn_nvfp4"]["top1_pct"],
+        arms["law1_violation_h32_nvfp4"]["top1_pct"],
+        arms["awq_w4a16"]["top1_pct"],
+    ]
 
-    x = np.arange(len(order))
+    x = np.arange(len(xlabels))
     cols = [C_GRAY, C_NAVY, "#64748B", C_CRIMSON, "#94A3B8"]
     bars = ax.bar(x, kls, width=0.56, color=cols, edgecolor="white", linewidth=0.9, zorder=3)
 
@@ -211,10 +229,9 @@ def make_fig1(m30: dict) -> Path:
                 color=C_TEAL if i == 1 else (C_CRIMSON if i == 3 else "#475569"),
                 linespacing=1.15)
 
-    # Clean callout arrow stopping strictly above the 97.1% top-1 label
     ax.annotate(
-        "1.75× lower KL vs AWQ\n1.37× lower vs RTN · 0% cflip",
-        xy=(1.0, 16.4), xytext=(1.25, 22.8),
+        "2.41× lower KL vs AWQ\n1.90× lower vs RTN · 0% cflip",
+        xy=(1.0, 13.5), xytext=(1.25, 22.0),
         ha="center", va="bottom", fontsize=7.4, fontweight="bold", color=C_NAVY,
         arrowprops=dict(arrowstyle="-|>", color=C_NAVY, lw=1.05, shrinkA=2, shrinkB=2),
     )
@@ -228,7 +245,7 @@ def make_fig1(m30: dict) -> Path:
             fontsize=9.9, fontweight="bold", color=C_INK, transform=ax.transAxes)
 
     # =========================================================================
-    # Panel (c): Live Stock vLLM 0.36.0 Serving on Single 24 GB Colab L4
+    # Panel (c): Live Stock vLLM 0.36.0 Marlin PTX Serving on 1× 24 GB Colab L4
     # =========================================================================
     ax = fig.add_subplot(gs[0, 2])
     _clean_spines(ax)
@@ -239,47 +256,55 @@ def make_fig1(m30: dict) -> Path:
     bx = np.arange(len(bs))
     varms = {a["id"]: a for a in vdata["arms"]}
 
-    y_frk = varms["frank_balanced_pathb"]["tok_s"]
+    y_triton = varms["frank_balanced_pathb"]["tok_s"]
     y_awq = varms["awq_w4a16_marlin"]["tok_s"]
+    tp_v2 = m30_v2["vllm_marlin_l4"]["throughput"]
+    y_marlin = [tp_v2[f"B={b}"]["tok_s"] for b in bs]
 
-    ax.plot(bx, y_awq, color=C_GRAY, marker="s", linestyle="--", linewidth=1.8, markersize=5.4,
-            label="AWQ-W4A16 (Marlin PTX, 17.6 GiB)", zorder=3)
-    ax.plot(bx, y_frk, color=C_NAVY, marker="o", linewidth=2.3, markersize=6.2,
-            label="Frank FRK1 (Pure Triton, 19.3 GiB)", zorder=4)
+    ax.plot(bx, y_awq, color=C_GRAY, marker="s", linestyle="--", linewidth=1.7, markersize=5.2,
+            label="AWQ-W4A16 (4.21 bpw, 19.8 mnat)", zorder=3)
+    ax.plot(bx, y_marlin, color=C_NAVY, marker="o", linewidth=2.4, markersize=6.4,
+            label="Frank NL Marlin PTX (5.16 bpw, 8.2 mnat)", zorder=5)
+    ax.plot(bx, y_triton, color=C_TEAL, marker="^", linestyle=":", linewidth=1.5, markersize=4.8,
+            label="Frank v1 Triton (old baseline)", zorder=4)
 
-    # Stock BF16 OOM callout line placed cleanly in open bottom-right space
     ax.axhline(0.0, color=C_CRIMSON, linestyle=":", linewidth=1.1, zorder=2)
-    ax.text(3.58, 6.0, "Stock BF16 (55.7 GB): OOM on 24 GB L4", fontsize=7.3, fontweight="bold",
+    ax.text(3.60, 5.0, "Stock BF16 (55.7 GB): OOM on 24 GB L4", fontsize=7.1, fontweight="bold",
             color=C_CRIMSON, ha="right", va="bottom")
 
-    for i, (vf, va) in enumerate(zip(y_frk, y_awq)):
+    for i, (vm, va, vt) in enumerate(zip(y_marlin, y_awq, y_triton)):
         if i == 3:
-            ax.annotate(f"{vf:.1f}\n(13.3×)", (i, vf), textcoords="offset points", xytext=(7, 0),
-                        ha="left", va="center", fontsize=8.0, fontweight="bold", color=C_NAVY)
+            ax.annotate(f"{vm:.1f}\n(14.1×)", (i, vm), textcoords="offset points", xytext=(7, -2),
+                        ha="left", va="center", fontsize=7.9, fontweight="bold", color=C_NAVY)
             ax.annotate(f"{va:.1f}", (i, va), textcoords="offset points", xytext=(7, 0),
-                        ha="left", va="center", fontsize=7.8, color=C_SLATE)
-        elif i in (1, 2):
-            ax.annotate(f"{vf:.1f}", (i, vf), textcoords="offset points", xytext=(6, -11),
-                        ha="left", va="top", fontsize=7.5, fontweight="bold", color=C_NAVY)
+                        ha="left", va="center", fontsize=7.6, color=C_SLATE)
+            ax.annotate(f"{vt:.1f}", (i, vt), textcoords="offset points", xytext=(7, -2),
+                        ha="left", va="center", fontsize=7.1, color=C_TEAL)
+        elif i == 2:
+            ax.annotate(f"{vm:.1f}", (i, vm), textcoords="offset points", xytext=(6, -4),
+                        ha="left", va="center", fontsize=7.5, fontweight="bold", color=C_NAVY)
             ax.annotate(f"{va:.1f}", (i, va), textcoords="offset points", xytext=(-4, 7),
-                        ha="center", va="bottom", fontsize=7.4, color=C_SLATE)
+                        ha="center", va="bottom", fontsize=7.3, color=C_SLATE)
+        elif i == 1:
+            ax.annotate(f"{vm:.1f}", (i, vm), textcoords="offset points", xytext=(6, -3),
+                        ha="left", va="center", fontsize=7.4, fontweight="bold", color=C_NAVY)
+            ax.annotate(f"{va:.1f}", (i, va), textcoords="offset points", xytext=(-4, 7),
+                        ha="center", va="bottom", fontsize=7.2, color=C_SLATE)
         else:
-            ax.annotate(f"{vf:.1f}", (i, vf), textcoords="offset points", xytext=(6, -10),
-                        ha="left", va="top", fontsize=7.4, fontweight="bold", color=C_NAVY)
-            ax.annotate(f"{va:.1f}", (i, va), textcoords="offset points", xytext=(-2, 9),
-                        ha="center", va="bottom", fontsize=7.4, color=C_SLATE)
+            ax.annotate(f"{vm:.1f}", (i, vm), textcoords="offset points", xytext=(6, 0),
+                        ha="left", va="center", fontsize=7.3, fontweight="bold", color=C_NAVY)
 
-    ax.text(0.02, 0.72, "4/4 FULL CUDA Graphs (2s)\n1.95× faster boot (156s vs 304s)\n100% coherent · Zero vLLM fork",
-            transform=ax.transAxes, fontsize=7.3, color=C_NAVY, va="top", ha="left", linespacing=1.35)
+    ax.text(0.02, 0.69, "260/260 Marlin PTX · 4/4 FULL CG (2s)\n2.13× faster boot (143s vs 304s)\n1.50× vs Triton · ~97% BW parity",
+            transform=ax.transAxes, fontsize=7.1, color=C_NAVY, va="top", ha="left", linespacing=1.32)
 
     ax.set_xticks(bx)
     ax.set_xticklabels([f"B={b}" for b in bs], fontsize=8.4)
-    ax.set_xlim(-0.3, 3.65)
-    ax.set_ylim(-5, 250)
+    ax.set_xlim(-0.3, 3.72)
+    ax.set_ylim(-5, 255)
     ax.set_yticks([0, 50, 100, 150, 200, 250])
     ax.set_xlabel("Concurrent Batch Size (Muse-Glimmer-1.5-30B)")
     ax.set_ylabel("Live vLLM Decode (tok/s)")
-    ax.legend(loc="upper left", frameon=False, fontsize=7.6, bbox_to_anchor=(-0.02, 1.03), handlelength=1.6)
+    ax.legend(loc="upper left", frameon=False, fontsize=7.0, bbox_to_anchor=(-0.02, 1.04), handlelength=1.5)
     ax.text(0.50, caption_y, "(c) Live Stock vLLM 0.36.0 on 1× 24 GB L4", ha="center", va="top",
             fontsize=9.9, fontweight="bold", color=C_INK, transform=ax.transAxes)
 
@@ -289,7 +314,7 @@ def make_fig1(m30: dict) -> Path:
     return out
 
 
-def make_fig2(m30: dict) -> Path:
+def make_fig2(m30: dict, m30_v2: dict) -> Path:
     """2-panel Systems & 30B Tail/KV Stack — 100% Muse-Glimmer-1.5-30B on Colab L4."""
     fig = plt.figure(figsize=(14.8, 5.45), dpi=300)
     outer = GridSpec(1, 2, figure=fig, width_ratios=[1.05, 1.12], wspace=0.28)
@@ -342,20 +367,33 @@ def make_fig2(m30: dict) -> Path:
     ax_top.grid(axis="y", visible=False)
 
     arms = {a["id"]: a for a in m30["exact_o1_layer_bf16_teacher_eval_6domain_1536tok"]["arms"]}
-    t_order = ["law1_violation_h32_nvfp4", "awq_w4a16", "rtn_nvfp4", "frank_near_lossless", "fp8_row"]
-    t_labels = ["Law-1 Viol. (H32→FP4)", "AWQ-W4A16 (KIdx 84.4)", "RTN NVFP4 (U=I)", "Frank near-lossless", "FP8-row (8.0 bpw)"]
-    t_cvar = [arms[m]["cvar_1pct"] for m in t_order]
-    t_ldd = [arms[m]["geomean_ldd"] for m in t_order]
+    v2_ev = m30_v2["eval_6domain"]
+    t_order = ["law1_violation_h32_nvfp4", "awq_w4a16", "rtn_nvfp4", "frank_nl_v2", "fp8_row"]
+    t_labels = ["Law-1 Viol. (H32→FP4)", "AWQ-W4A16 (KIdx 84.4)", "RTN NVFP4 (U=I)", "Frank NL + SVD Comp", "FP8-row (8.0 bpw)"]
+    t_cvar = [
+        arms["law1_violation_h32_nvfp4"]["cvar_1pct"],
+        arms["awq_w4a16"]["cvar_1pct"],
+        arms["rtn_nvfp4"]["cvar_1pct"],
+        v2_ev["cvar_1pct"],
+        arms["fp8_row"]["cvar_1pct"],
+    ]
+    t_ldd = [
+        arms["law1_violation_h32_nvfp4"]["geomean_ldd"],
+        arms["awq_w4a16"]["geomean_ldd"],
+        arms["rtn_nvfp4"]["geomean_ldd"],
+        v2_ev["geomean_ldd"],
+        arms["fp8_row"]["geomean_ldd"],
+    ]
     t_cols = [C_CRIMSON, C_GRAY, "#64748B", C_NAVY, "#CBD5E1"]
     ty = np.arange(len(t_order))
 
     tbars = ax_top.barh(ty, t_cvar, height=0.58, color=t_cols, edgecolor="white", linewidth=0.8)
     for rect, m, cv, ld, col in zip(tbars, t_order, t_cvar, t_ldd, t_cols):
-        extra = f"  (LDD {ld:.1f} · 0% cflip)" if m == "frank_near_lossless" else f"  (LDD {ld:.1f})"
+        extra = f"  (LDD {ld:.1f} · 0% cflip)" if m == "frank_nl_v2" else f"  (LDD {ld:.1f})"
         ax_top.text(cv + 0.008, rect.get_y() + rect.get_height() / 2,
                     f"{cv:.3f}{extra}", ha="left", va="center", fontsize=7.6,
-                    fontweight="bold" if m in ("frank_near_lossless", "law1_violation_h32_nvfp4") else "normal",
-                    color=C_NAVY if m == "frank_near_lossless" else (C_CRIMSON if m == "law1_violation_h32_nvfp4" else C_SLATE))
+                    fontweight="bold" if m in ("frank_nl_v2", "law1_violation_h32_nvfp4") else "normal",
+                    color=C_NAVY if m == "frank_nl_v2" else (C_CRIMSON if m == "law1_violation_h32_nvfp4" else C_SLATE))
 
     ax_top.set_yticks(ty)
     ax_top.set_yticklabels(t_labels, fontsize=7.9)
@@ -502,7 +540,7 @@ def make_fig3(m30: dict) -> Path:
 
     ax.text(
         0.995, -0.15,
-        "External KIndex KaiBrix scores; Frank beats KIndex AWQ-W4A16 (84.4) by 1.75× KL on Muse-30B (Fig. 1b) and uniform NVFP4 by 3.15× KL on Qwen4-35B-A3B (Fig. 4).",
+        "External KIndex KaiBrix scores; Frank beats KIndex AWQ-W4A16 (84.4) by 2.41× KL on Muse-30B (Fig. 1b) and uniform NVFP4 by 3.15× KL on Qwen4-35B-A3B (Fig. 4).",
         transform=ax.transAxes, ha="right", va="top", fontsize=7.2, style="italic", color=C_SLATE,
     )
 
@@ -655,10 +693,10 @@ def main() -> None:
     FIGS_DIR.mkdir(parents=True, exist_ok=True)
     _set_style()
     m30 = json.loads((RESULTS_DIR / "colab_l4_muse_glimmer_30b_e2e.json").read_text())
+    m30_v2 = json.loads((RESULTS_DIR / "colab_l4_muse_glimmer_30b_v2_marlin_svd.json").read_text())
     q4 = json.loads((RESULTS_DIR / "colab_l4_qwen4_35b_a3b_e2e.json").read_text())
 
-    for fn, data in ((make_fig1, m30), (make_fig2, m30), (make_fig3, m30), (make_fig4, q4)):
-        p = fn(data)
+    for p in (make_fig1(m30, m30_v2), make_fig2(m30, m30_v2), make_fig3(m30), make_fig4(q4)):
         print(f"Wrote {p.relative_to(ROOT)} ({p.stat().st_size:,} bytes)")
 
 
