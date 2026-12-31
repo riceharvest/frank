@@ -2004,6 +2004,190 @@ class TestMarlinPTXAndLinearSVDCompensator:
             ref_g = meth.apply(layer, x_g, bias=bias)
             assert (y_g - ref_g).abs().max().item() == 0.0, f"Marlin CUDAGraph mismatch for {mode}"
 
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for vLLM FusedMoE Marlin test")
+    def test_vllm_fused_moe_3d_nvfp4_marlin_and_qwen4_ple_loader(self, tmp_path: Path):
+        """End-to-end stock vLLM RoutedExperts 3D NVFP4 Marlin MoE, Layer-0 FP8, MXFP4 fallback, and Qwen4 PLE."""
+        import socket
+        import types
+
+        try:
+            from vllm.config import VllmConfig, set_current_vllm_config
+            from vllm.distributed import init_distributed_environment, initialize_model_parallel
+            from vllm.forward_context import set_forward_context
+            from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
+            from vllm.v1.worker.workspace import init_workspace_manager
+        except Exception:
+            pytest.skip("vLLM RoutedExperts/FusedMoEFactory unavailable in this venv")
+
+        from frank.container import FRK1BlobSpec, FRK1TensorRecord, save_frk1, to_frk1_record
+        from frank.mode_m import quantize_mxfp4
+        from frank.mode_n import quantize_nvfp4
+        from frank.vllm_quant import FrankFusedMoEMethod, FrankModelLoader, FrankQuantizationConfig
+        from frank.zipf_mckp import _quantize_signed_e4m3_rows
+
+        def _mk_rec(name: str, qt: Any, em: dict) -> FRK1TensorRecord:
+            rec = to_frk1_record(name, qt)
+            rec.extra_meta.update(em)
+            return rec
+
+        dev = torch.device("cuda:0")
+        e_cnt, h_dim, i_dim, topk = 8, 256, 128, 2
+        qcfg = FrankQuantizationConfig(preset="near-lossless", mode="MODE_N_NVFP4", is_prequantized=True)
+        vcfg = VllmConfig()
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            free_port = sock.getsockname()[1]
+
+        with set_current_vllm_config(vcfg):
+            try:
+                init_distributed_environment(1, 0, f"tcp://127.0.0.1:{free_port}", 0)
+                initialize_model_parallel(1, 1)
+            except AssertionError:
+                pass
+            try:
+                init_workspace_manager(dev)
+            except Exception:
+                pass
+
+            with torch.device(dev):
+                class _MiniQwen4VLM(nn.Module):
+                    def __init__(self) -> None:
+                        super().__init__()
+                        self.language_model = nn.Module()
+                        self.language_model.model = nn.Module()
+                        self.language_model.model.layers = nn.ModuleList()
+                        for li in range(3):
+                            blk = nn.Module()
+                            blk.mlp = nn.Module()
+                            blk.mlp.experts = FusedMoEFactory(
+                                num_experts=e_cnt,
+                                top_k=topk,
+                                hidden_size=h_dim,
+                                intermediate_size=i_dim,
+                                params_dtype=torch.bfloat16,
+                                quant_config=qcfg,
+                                prefix=f"language_model.model.layers.{li}.mlp.experts",
+                            )
+                            self.language_model.model.layers.append(blk)
+                        self.language_model.model.ngram_emb_0 = nn.Embedding(64, h_dim)
+                        self.loaded_remaining: dict[str, tuple[int, ...]] = {}
+
+                    def load_weights(self, weights) -> None:
+                        for name, tensor in weights:
+                            self.loaded_remaining[name] = tuple(tensor.shape)
+                            if name == "model.language_model.ngram_embedding.shard_0.weight":
+                                self.language_model.model.ngram_emb_0.weight.data.copy_(tensor.to(dev))
+                            elif name.startswith("model.language_model.layers.0.mlp.experts."):
+                                sub = name.split("mlp.experts.")[1]
+                                list(self.language_model.model.layers[0].mlp.experts.load_weights([(sub, tensor)]))
+                            elif name.startswith("model.language_model.layers.2.mlp.experts."):
+                                sub = name.split("mlp.experts.")[1]
+                                list(self.language_model.model.layers[2].mlp.experts.load_weights([(sub, tensor)]))
+
+                m = _MiniQwen4VLM()
+
+            assert not isinstance(m.language_model.model.layers[0].mlp.experts.routed_experts.quant_method, FrankFusedMoEMethod)
+            assert isinstance(m.language_model.model.layers[1].mlp.experts.routed_experts.quant_method, FrankFusedMoEMethod)
+            assert m.language_model.model.layers[1].mlp.experts.routed_experts.w13_weight.numel() == 0
+
+            torch.manual_seed(0)
+            w13_l0 = torch.randn(e_cnt, 2 * i_dim, h_dim) * 0.05
+            w2_l0 = torch.randn(e_cnt, h_dim, i_dim) * 0.05
+            c13_l0, s13_l0 = _quantize_signed_e4m3_rows(w13_l0.reshape(e_cnt * 2 * i_dim, h_dim))
+            rec_l0_13 = FRK1TensorRecord(
+                name="model.language_model.layers.0.mlp.experts.gate_up_proj",
+                mode=FrankMode.FP8_BLK128,
+                logical_shape=(e_cnt * 2 * i_dim, h_dim),
+                blobs=[FRK1BlobSpec("w_fp8", c13_l0, "weights", 128), FRK1BlobSpec("w_scales", s13_l0, "scales", 128)],
+                extra_meta={"storage": "fp8_row", "packed_3d_shape": [e_cnt, 2 * i_dim, h_dim]},
+            )
+            q2_l0 = quantize_nvfp4(w2_l0.reshape(e_cnt * h_dim, i_dim))
+            rec_l0_2 = _mk_rec("model.language_model.layers.0.mlp.experts.down_proj", q2_l0, {"packed_3d_shape": [e_cnt, h_dim, i_dim]})
+
+            w13_l1 = torch.randn(e_cnt, 2 * i_dim, h_dim) * 0.05
+            w2_l1 = torch.randn(e_cnt, h_dim, i_dim) * 0.05
+            q13_l1 = quantize_nvfp4(w13_l1.reshape(e_cnt * 2 * i_dim, h_dim))
+            q2_l1 = quantize_nvfp4(w2_l1.reshape(e_cnt * h_dim, i_dim))
+            rec_l1_13 = _mk_rec("model.language_model.layers.1.mlp.experts.gate_up_proj", q13_l1, {"packed_3d_shape": [e_cnt, 2 * i_dim, h_dim]})
+            rec_l1_2 = _mk_rec("model.language_model.layers.1.mlp.experts.down_proj", q2_l1, {"packed_3d_shape": [e_cnt, h_dim, i_dim]})
+
+            w13_l2 = torch.randn(e_cnt, 2 * i_dim, h_dim) * 0.05
+            w2_l2 = torch.randn(e_cnt, h_dim, i_dim) * 0.05
+            q13_l2 = quantize_mxfp4(w13_l2.reshape(e_cnt * 2 * i_dim, h_dim))
+            q2_l2 = quantize_mxfp4(w2_l2.reshape(e_cnt * h_dim, i_dim))
+            rec_l2_13 = _mk_rec("model.language_model.layers.2.mlp.experts.gate_up_proj", q13_l2, {"packed_3d_shape": [e_cnt, 2 * i_dim, h_dim]})
+            rec_l2_2 = _mk_rec("model.language_model.layers.2.mlp.experts.down_proj", q2_l2, {"packed_3d_shape": [e_cnt, h_dim, i_dim]})
+
+            ple_w = torch.randn(64, h_dim) * 0.05
+            rec_ple = _mk_rec("model.language_model.ngram_embedding.shard_0.weight", quantize_nvfp4(ple_w), {"role": "engram_ple_4bit_mmap"})
+
+            save_frk1(
+                tmp_path / "model.frk1",
+                {
+                    rec_l0_13.name: rec_l0_13,
+                    rec_l0_2.name: rec_l0_2,
+                    rec_l1_13.name: rec_l1_13,
+                    rec_l1_2.name: rec_l1_2,
+                    rec_l2_13.name: rec_l2_13,
+                    rec_l2_2.name: rec_l2_2,
+                    rec_ple.name: rec_ple,
+                },
+            )
+            loader = FrankModelLoader(load_config=None)
+            loader.load_weights(m, types.SimpleNamespace(model=str(tmp_path), dtype=torch.bfloat16))
+            for mod in m.modules():
+                qm = getattr(mod, "quant_method", None)
+                if qm is not None and hasattr(qm, "process_weights_after_loading"):
+                    qm.process_weights_after_loading(mod)
+
+            assert "model.language_model.layers.1.mlp.experts.gate_up_proj" not in m.loaded_remaining
+            assert "model.language_model.layers.1.mlp.experts.down_proj" not in m.loaded_remaining
+            assert m.loaded_remaining["model.language_model.layers.0.mlp.experts.gate_up_proj"] == (e_cnt, 2 * i_dim, h_dim)
+            assert m.loaded_remaining["model.language_model.ngram_embedding.shard_0.weight"] == (64, h_dim)
+            assert m.language_model.model.layers[1].mlp.experts.routed_experts._frank_moe_preloaded is True
+
+            runner_l1 = m.language_model.model.layers[1].mlp.experts
+            w13_ref = q13_l1.dequantize(torch.bfloat16).to(dev).view(e_cnt, 2 * i_dim, h_dim)
+            w2_ref = q2_l1.dequantize(torch.bfloat16).to(dev).view(e_cnt, h_dim, i_dim)
+
+            with set_forward_context(None, vcfg):
+                for m_sz in (1, 4, 16):
+                    x = torch.randn(m_sz, h_dim, device=dev, dtype=torch.bfloat16) * 0.5
+                    rl = torch.randn(m_sz, e_cnt, device=dev, dtype=torch.bfloat16)
+                    with torch.no_grad():
+                        out1 = runner_l1(x, rl)
+                        out0 = m.language_model.model.layers[0].mlp.experts(x, rl)
+                        out2 = m.language_model.model.layers[2].mlp.experts(x, rl)
+                        assert torch.isfinite(out0).all() and torch.isfinite(out2).all()
+                        tw, tids = runner_l1.router.select_experts(x, rl)
+                        ref = torch.zeros_like(x)
+                        for t in range(m_sz):
+                            for k_i in range(topk):
+                                eid = int(tids[t, k_i].item())
+                                gu = torch.nn.functional.linear(x[t : t + 1], w13_ref[eid])
+                                g_p, u_p = gu.chunk(2, dim=-1)
+                                act = torch.nn.functional.silu(g_p.float()) * u_p.float()
+                                y = torch.nn.functional.linear(act.to(torch.bfloat16), w2_ref[eid])
+                                ref[t : t + 1] += (y.float() * tw[t, k_i].float()).to(torch.bfloat16)
+                        rel_l2 = (out1.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6)
+                        assert rel_l2.item() < 0.02
+
+                x_cg = torch.randn(4, h_dim, device=dev, dtype=torch.bfloat16) * 0.5
+                rl_cg = torch.randn(4, e_cnt, device=dev, dtype=torch.bfloat16)
+                with torch.no_grad():
+                    eager = runner_l1(x_cg, rl_cg).clone()
+                    for _ in range(3):
+                        _ = runner_l1(x_cg, rl_cg)
+                    torch.cuda.synchronize()
+                    cg = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(cg):
+                        cg_out = runner_l1(x_cg, rl_cg)
+                    cg.replay()
+                    torch.cuda.synchronize()
+                    assert (cg_out.float() - eager.float()).abs().max().item() == 0.0
+
+
 
 
 

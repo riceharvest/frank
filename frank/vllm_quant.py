@@ -79,6 +79,9 @@ _VLLM_LINEAR_BASE: Any = nn.Linear
 _VLLM_SET_WEIGHT_ATTRS: Any = None
 _VLLM_BASE_MODEL_LOADER: Any = object
 _VLLM_REGISTER_MODEL_LOADER: Any = None
+_VLLM_ROUTED_EXPERTS: Any = ()
+_VLLM_FUSED_MOE_METHOD_BASE: Any = object
+_VLLM_UNQUANTIZED_FUSED_MOE_METHOD: Any = None
 _HAVE_VLLM_RUNTIME = False
 
 if have_vllm():
@@ -99,6 +102,20 @@ if have_vllm():
         _VLLM_LINEAR_BASE = _RealLinearBase
         _VLLM_SET_WEIGHT_ATTRS = _real_set_weight_attrs
         _HAVE_VLLM_RUNTIME = True
+        try:
+            from vllm.model_executor.layers.fused_moe import (
+                FusedMoEMethodBase as _RealFusedMoEMethodBase,
+                UnquantizedFusedMoEMethod as _RealUnquantizedFusedMoEMethod,
+            )
+            from vllm.model_executor.layers.fused_moe.routed_experts import (
+                RoutedExperts as _RealRoutedExperts,
+            )
+
+            _VLLM_ROUTED_EXPERTS = _RealRoutedExperts
+            _VLLM_FUSED_MOE_METHOD_BASE = _RealFusedMoEMethodBase
+            _VLLM_UNQUANTIZED_FUSED_MOE_METHOD = _RealUnquantizedFusedMoEMethod
+        except Exception:  # pragma: no cover
+            pass
         try:
             from vllm.model_executor.model_loader import (
                 register_model_loader as _real_register_model_loader,
@@ -691,11 +708,31 @@ class FrankLinearMethod(_VLLM_LINEAR_METHOD_BASE):
         layer._frank_input_size = int(input_size_per_partition)
         layer._frank_output_size = total_out
         layer._frank_params_dtype = params_dtype
+        layer._frank_extra_weight_attrs = dict(extra_weight_attrs)
         layer._frank_qtensor = None
         layer._frank_preloaded_frk1 = False
         layer._frank_use_marlin = False
         layer.register_buffer("frank_comp_a", None)
         layer.register_buffer("frank_comp_b", None)
+
+    def _materialize_fallback_weight(self, layer: nn.Module) -> None:
+        """Lazily allocate BF16 weight only if a pre-quantized linear could not direct-attach."""
+        w = getattr(layer, "weight", None)
+        if w is None or w.numel() > 0 or getattr(layer, "_frank_preloaded_frk1", False):
+            return
+        weight = nn.Parameter(
+            torch.empty(
+                int(layer._frank_output_size),
+                int(layer._frank_input_size),
+                device=w.device,
+                dtype=getattr(layer, "_frank_params_dtype", torch.bfloat16),
+            ),
+            requires_grad=False,
+        )
+        if _VLLM_SET_WEIGHT_ATTRS is not None:
+            extra = getattr(layer, "_frank_extra_weight_attrs", {})
+            _VLLM_SET_WEIGHT_ATTRS(weight, {"input_dim": 1, "output_dim": 0, **extra})
+        layer.register_parameter("weight", weight)
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
         """Finalize pre-loaded FRK1 payloads (zero double-quant!) or Path-A quantize BF16 weights."""
@@ -899,6 +936,243 @@ class FrankLinearMethod(_VLLM_LINEAR_METHOD_BASE):
         return y
 
 
+class FrankFusedMoEMethod(_VLLM_FUSED_MOE_METHOD_BASE):
+    """vLLM FusedMoE method executing Frank 3D packed NVFP4 experts via stock vLLM Marlin/FP4 MoE."""
+
+    def __init__(
+        self,
+        quant_config: "FrankQuantizationConfig",
+        moe_config: Any,
+        prefix: str = "",
+    ) -> None:
+        if _VLLM_FUSED_MOE_METHOD_BASE is not object:
+            super().__init__(moe_config)
+        self.quant_config = quant_config
+        self.moe = moe_config
+        self.prefix = prefix
+        self.use_a16 = True
+        self.uses_input_scales = False
+        self.per_token_activation = False
+        self.moe_kernel: Any = None
+        self.nvfp4_backend: Any = None
+        self.experts_cls: Any = None
+        if _HAVE_VLLM_RUNTIME:
+            from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
+                select_nvfp4_moe_backend,
+            )
+            from vllm.model_executor.layers.quantization.utils.quant_utils import (
+                kNvfp4Static,
+            )
+
+            self.nvfp4_backend, self.experts_cls = select_nvfp4_moe_backend(
+                config=self.moe,
+                weight_key=kNvfp4Static,
+                activation_key=None,
+            )
+
+    def create_weights(
+        self,
+        layer: nn.Module,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs: Any,
+    ) -> None:
+        layer.num_experts = int(num_experts)
+        layer.hidden_size = int(hidden_size)
+        layer.intermediate_size_per_partition = int(intermediate_size_per_partition)
+        layer.params_dtype = params_dtype
+        layer.quant_config = self.quant_config
+        layer._frank_moe_preloaded = False
+        w13_num_shards = 2 if getattr(self.moe, "is_act_and_mul", True) else 1
+        layer._frank_moe_extra_weight_attrs = dict(extra_weight_attrs)
+
+        if getattr(self.quant_config, "is_prequantized", False):
+            # 0-byte device-bearing placeholders so 256-expert MoEs never OOM before FRK1 attach!
+            w13 = nn.Parameter(torch.empty((0,), dtype=params_dtype), requires_grad=False)
+            w2 = nn.Parameter(torch.empty((0,), dtype=params_dtype), requires_grad=False)
+        else:
+            w13 = nn.Parameter(
+                torch.empty(num_experts, w13_num_shards * intermediate_size_per_partition, hidden_size, dtype=params_dtype),
+                requires_grad=False,
+            )
+            w2 = nn.Parameter(
+                torch.empty(num_experts, hidden_size, intermediate_size_per_partition, dtype=params_dtype),
+                requires_grad=False,
+            )
+            if _VLLM_SET_WEIGHT_ATTRS is not None:
+                _VLLM_SET_WEIGHT_ATTRS(w13, extra_weight_attrs)
+                _VLLM_SET_WEIGHT_ATTRS(w2, extra_weight_attrs)
+        layer.register_parameter("w13_weight", w13)
+        layer.register_parameter("w2_weight", w2)
+
+    def _materialize_fallback_weights(self, layer: nn.Module) -> None:
+        """Lazily allocate BF16 expert weights only if a layer could not direct-attach from FRK1."""
+        if layer.w13_weight.numel() > 0:
+            return
+        dev = layer.w13_weight.device
+        dt = getattr(layer, "params_dtype", torch.bfloat16)
+        w13_shards = 2 if getattr(self.moe, "is_act_and_mul", True) else 1
+        extra = getattr(layer, "_frank_moe_extra_weight_attrs", {})
+        w13 = nn.Parameter(
+            torch.empty(layer.num_experts, w13_shards * layer.intermediate_size_per_partition, layer.hidden_size, device=dev, dtype=dt),
+            requires_grad=False,
+        )
+        w2 = nn.Parameter(
+            torch.empty(layer.num_experts, layer.hidden_size, layer.intermediate_size_per_partition, device=dev, dtype=dt),
+            requires_grad=False,
+        )
+        if _VLLM_SET_WEIGHT_ATTRS is not None and extra:
+            _VLLM_SET_WEIGHT_ATTRS(w13, extra)
+            _VLLM_SET_WEIGHT_ATTRS(w2, extra)
+        layer.register_parameter("w13_weight", w13)
+        layer.register_parameter("w2_weight", w2)
+
+    def get_fused_moe_quant_config(self, layer: nn.Module) -> Any:
+        from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
+            make_nvfp4_moe_quant_config,
+        )
+
+        return make_nvfp4_moe_quant_config(
+            backend=self.nvfp4_backend,
+            w13_scale=layer.w13_weight_scale,
+            w2_scale=layer.w2_weight_scale,
+            w13_scale_2=layer.w13_weight_scale_2,
+            w2_scale_2=layer.w2_weight_scale_2,
+            a13_scale=None,
+            a2_scale=None,
+            swiglu_limit=getattr(layer, "swiglu_limit", None),
+            swiglu_alpha=getattr(layer, "swiglu_alpha", None),
+            swiglu_beta=getattr(layer, "swiglu_beta", None),
+            layer=layer,
+            use_a16=True,
+        )
+
+    def _build_moe_kernel(self, layer: nn.Module) -> None:
+        from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
+            make_nvfp4_moe_kernel,
+        )
+
+        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+        assert self.experts_cls is not None
+        self.moe_kernel = make_nvfp4_moe_kernel(
+            moe_quant_config=self.moe_quant_config,
+            moe_config=self.moe,
+            experts_cls=self.experts_cls,
+            backend=self.nvfp4_backend,
+            routing_tables=layer._expert_routing_tables(),
+            per_token_activation=False,
+        )
+        self.moe_kernel.fused_experts.keep_constants(layer)
+        self.moe_kernel.fused_experts.process_weights_after_loading(layer)
+
+    def attach_frk1_experts(
+        self,
+        layer: nn.Module,
+        w13_nv: NVFP4Tensor,
+        w2_nv: NVFP4Tensor,
+    ) -> bool:
+        """Directly attach pre-quantized 3D NVFP4 MoE tensors and repack to Marlin/FP4 MoE per-layer."""
+        from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
+            convert_to_nvfp4_moe_kernel_format,
+        )
+        from vllm.model_executor.utils import replace_parameter
+
+        e_cnt = int(layer.num_experts)
+        h_dim = int(layer.hidden_size)
+        n_inter = int(layer.intermediate_size_per_partition)
+        w13_shards = 2 if getattr(self.moe, "is_act_and_mul", True) else 1
+        if w13_nv.shape != (e_cnt * w13_shards * n_inter, h_dim) or w2_nv.shape != (e_cnt * h_dim, n_inter):
+            return False
+
+        dev = layer.w13_weight.device
+        if dev.type == "meta":
+            dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+        w13_p = w13_nv.w_packed.view(e_cnt, w13_shards * n_inter, h_dim // 2).to(dev).contiguous()
+        w13_s = w13_nv.w_scales.view(torch.float8_e4m3fn).view(e_cnt, w13_shards * n_inter, h_dim // 16).to(dev).contiguous()
+        w13_s2 = torch.full((e_cnt,), float(w13_nv.s_global), device=dev, dtype=torch.float32)
+
+        w2_p = w2_nv.w_packed.view(e_cnt, h_dim, n_inter // 2).to(dev).contiguous()
+        w2_s = w2_nv.w_scales.view(torch.float8_e4m3fn).view(e_cnt, h_dim, n_inter // 16).to(dev).contiguous()
+        w2_s2 = torch.full((e_cnt,), float(w2_nv.s_global), device=dev, dtype=torch.float32)
+
+        (
+            w13_k,
+            w13_sk,
+            w13_s2k,
+            _a13,
+            w2_k,
+            w2_sk,
+            w2_s2k,
+            _a2,
+        ) = convert_to_nvfp4_moe_kernel_format(
+            nvfp4_backend=self.nvfp4_backend,
+            layer=layer,
+            w13=w13_p,
+            w13_scale=w13_s,
+            w13_scale_2=w13_s2,
+            a13_scale=None,
+            w2=w2_p,
+            w2_scale=w2_s,
+            w2_scale_2=w2_s2,
+            a2_scale=None,
+            is_act_and_mul=getattr(self.moe, "is_act_and_mul", True),
+            use_a16=True,
+        )
+        replace_parameter(layer, "w13_weight", w13_k)
+        layer.register_parameter("w13_weight_scale", nn.Parameter(w13_sk, requires_grad=False))
+        layer.register_parameter("w13_weight_scale_2", nn.Parameter(w13_s2k, requires_grad=False))
+        replace_parameter(layer, "w2_weight", w2_k)
+        layer.register_parameter("w2_weight_scale", nn.Parameter(w2_sk, requires_grad=False))
+        layer.register_parameter("w2_weight_scale_2", nn.Parameter(w2_s2k, requires_grad=False))
+        layer._frank_moe_preloaded = True
+        self._build_moe_kernel(layer)
+        return True
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        if getattr(layer, "_frank_moe_preloaded", False):
+            if self.moe_kernel is None:
+                self._build_moe_kernel(layer)
+            return
+        # Online quantization path from BF16 w13_weight / w2_weight
+        e_cnt = int(layer.num_experts)
+        h_dim = int(layer.hidden_size)
+        n_inter = int(layer.intermediate_size_per_partition)
+        w13_shards = 2 if getattr(self.moe, "is_act_and_mul", True) else 1
+        w13_f = layer.w13_weight.detach().reshape(e_cnt * w13_shards * n_inter, h_dim).to(torch.float32)
+        w2_f = layer.w2_weight.detach().reshape(e_cnt * h_dim, n_inter).to(torch.float32)
+        q13 = quantize_nvfp4(w13_f)
+        q2 = quantize_nvfp4(w2_f)
+        del w13_f, w2_f
+        self.attach_frk1_experts(layer, q13, q2)
+
+    def apply(
+        self,
+        layer: nn.Module,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts: Any = None,
+        shared_experts_input: Any = None,
+    ) -> Any:
+        assert self.moe_kernel is not None
+        return self.moe_kernel.apply(
+            x,
+            layer.w13_weight,
+            layer.w2_weight,
+            topk_weights,
+            topk_ids,
+            activation=layer.activation,
+            global_num_experts=layer.global_num_experts,
+            expert_map=layer.expert_map,
+            apply_router_weight_on_input=layer.apply_router_weight_on_input,
+            shared_experts=shared_experts,
+            shared_experts_input=shared_experts_input,
+        )
+
+
 class FrankQuantizationConfig(_VLLM_QUANT_BASE):
     """vLLM `QuantizationConfig` for `--quantization frank` (FRK1)."""
 
@@ -1022,6 +1296,18 @@ class FrankQuantizationConfig(_VLLM_QUANT_BASE):
         return self.mode
 
     def get_quant_method(self, layer: nn.Module, prefix: str) -> Optional[Any]:
+        if _VLLM_ROUTED_EXPERTS and isinstance(layer, _VLLM_ROUTED_EXPERTS):
+            from .hf_quantize import _extract_layer_index
+
+            lidx = _extract_layer_index(prefix)
+            protect_spine = self.preset in ("lossless-max", "near-lossless")
+            # Layer-0 MoE gate_up_proj is FP8-protected under near-lossless/lossless-max (Law 5);
+            # serve Layer 0 via UnquantizedFusedMoEMethod and Layers 1..L-1 via Marlin NVFP4 FusedMoE!
+            if self._is_layer_protected(prefix) or (protect_spine and lidx == 0):
+                if _VLLM_UNQUANTIZED_FUSED_MOE_METHOD is not None:
+                    return _VLLM_UNQUANTIZED_FUSED_MOE_METHOD(layer.moe_config)
+                return None
+            return FrankFusedMoEMethod(self, moe_config=layer.moe_config, prefix=prefix)
         is_linear = isinstance(layer, _VLLM_LINEAR_BASE) or isinstance(layer, nn.Linear)
         if not is_linear:
             return None
@@ -1155,10 +1441,12 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
         tied_src: Any,
         embed_name: Optional[str],
         lm_head_name: Optional[str],
+        extra_meta: Optional[Dict[str, Any]] = None,
     ):
         from .container import FRK1TensorRecord
         from .zipf_mckp import ZipfMCKPVocab, _dequantize_signed_e4m3_rows
 
+        p3d = (extra_meta or {}).get("packed_3d_shape")
         if isinstance(obj, ZipfMCKPVocab):
             w = obj.dequantize(dtype=target_dtype)
             key = tname if tname.endswith(".weight") else f"{tname}.weight"
@@ -1168,12 +1456,12 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
         elif isinstance(obj, FRK1TensorRecord):
             storage = obj.extra_meta.get("storage", "raw")
             role = obj.extra_meta.get("role", "raw")
+            p3d = obj.extra_meta.get("packed_3d_shape") or p3d
             if storage in ("linear_compensator", "nonlinear_compensator"):
                 return
             if storage == "fp8_row":
                 bmap = {b.name: b.tensor for b in obj.blobs}
                 w = _dequantize_signed_e4m3_rows(bmap["w_fp8"], bmap["w_scales"]).to(target_dtype)
-                p3d = obj.extra_meta.get("packed_3d_shape")
                 if p3d and len(p3d) == 3:
                     w = w.reshape(int(p3d[0]), int(p3d[1]), int(p3d[2]))
                 yield tname, w
@@ -1200,7 +1488,10 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                 else:
                     yield tname, raw
         elif hasattr(obj, "dequantize"):
-            yield tname, obj.dequantize(dtype=target_dtype)
+            w = obj.dequantize(dtype=target_dtype)
+            if p3d and len(p3d) == 3:
+                w = w.reshape(int(p3d[0]), int(p3d[1]), int(p3d[2]))
+            yield tname, w
 
     def get_all_weights(self, model_config: Any, model: nn.Module):
         from pathlib import Path
@@ -1275,17 +1566,54 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                 )
                 return from_frk1_record(rec)
 
+            def _candidate_prefixes(mod_name: str, strip_routed_experts: bool = False) -> List[str]:
+                base = mod_name
+                if strip_routed_experts and base.endswith(".routed_experts"):
+                    base = base[: -len(".routed_experts")]
+                cands = [base]
+                if base.startswith("language_model.model."):
+                    tail = base[len("language_model.model.") :]
+                    cands.append("model.language_model." + tail)
+                    cands.append("model." + tail)
+                elif base.startswith("model.language_model."):
+                    tail = base[len("model.language_model.") :]
+                    cands.append("model." + tail)
+                elif base.startswith("model."):
+                    cands.append("model.language_model." + base[len("model.") :])
+                return cands
+
             for mod_name, mod in model.named_modules():
                 qm = getattr(mod, "quant_method", None)
+                # 0. Direct 3D packed NVFP4 MoE expert attach (e.g. Qwen4-35B-A3B / Qwen3.5 RoutedExperts)
+                if isinstance(qm, FrankFusedMoEMethod):
+                    cand_names = _candidate_prefixes(mod_name, strip_routed_experts=True)
+                    for cname in cand_names:
+                        w13_key = next(
+                            (k for k in (f"{cname}.gate_up_proj", f"{cname}.gate_up_proj.weight", f"{cname}.w13_weight") if k in tm_by_name),
+                            None,
+                        )
+                        w2_key = next(
+                            (k for k in (f"{cname}.down_proj", f"{cname}.down_proj.weight", f"{cname}.w2_weight") if k in tm_by_name),
+                            None,
+                        )
+                        if w13_key and w2_key:
+                            o13 = _read_one(w13_key)
+                            o2 = _read_one(w2_key)
+                            if isinstance(o13, NVFP4Tensor) and isinstance(o2, NVFP4Tensor):
+                                if qm.attach_frk1_experts(mod, o13, o2):
+                                    attached_keys.update((w13_key, w2_key))
+                                    break
+                    if not getattr(mod, "_frank_moe_preloaded", False):
+                        qm._materialize_fallback_weights(mod)
+                    continue
+
                 is_frank_target = isinstance(qm, FrankLinearMethod) or hasattr(mod, "_frank_preloaded_frk1")
                 if not is_frank_target:
                     continue
 
-                # Candidate module names covering both CausalLM (`model.layers.*`) and
-                # multimodal VLM checkpoints (`model.language_model.layers.*`, e.g. MuseGlimmer).
-                cand_names = [mod_name]
-                if mod_name.startswith("model.") and not mod_name.startswith("model.language_model."):
-                    cand_names.append("model.language_model." + mod_name[len("model.") :])
+                # Candidate module names covering CausalLM (`model.layers.*`) and
+                # VLM checkpoints (`model.language_model.layers.*` / `language_model.model.layers.*`).
+                cand_names = _candidate_prefixes(mod_name)
 
                 # 1. Exact 1-to-1 match (plus MuseGlimmer `.self_attn.output_gate_proj` -> `.self_attn.gate_proj`)
                 matched = False
@@ -1316,10 +1644,7 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                 # 2. vLLM fused QKVParallelLinear (`*.qkv_proj`) -> bit-exact concat of (q, k, v)
                 parent, _, leaf = mod_name.rpartition(".")
                 if leaf == "qkv_proj" and parent:
-                    cand_parents = [parent]
-                    if parent.startswith("model.") and not parent.startswith("model.language_model."):
-                        cand_parents.append("model.language_model." + parent[len("model.") :])
-                    for cp in cand_parents:
+                    for cp in _candidate_prefixes(parent):
                         sib_keys = [f"{cp}.q_proj.weight", f"{cp}.k_proj.weight", f"{cp}.v_proj.weight"]
                         if all(sk in tm_by_name for sk in sib_keys):
                             tups = [_extract_frk1_packed_tuple(_read_one(sk)) for sk in sib_keys]
@@ -1337,14 +1662,16 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                                     comp_items.append((tp[7][0], None))  # type: ignore[index]
                                 _attach_compensators_to_layer(mod, comp_items, target_dtype)
                                 break
+                    if not getattr(mod, "_frank_preloaded_frk1", False) and isinstance(qm, FrankLinearMethod):
+                        qm._materialize_fallback_weight(mod)
                     continue
+
+                if not getattr(mod, "_frank_preloaded_frk1", False) and isinstance(qm, FrankLinearMethod):
+                    qm._materialize_fallback_weight(mod)
 
                 # 3. vLLM fused MergedColumnParallelLinear (`*.gate_up_proj`) -> bit-exact concat of (gate, up)
                 if leaf == "gate_up_proj" and parent:
-                    cand_parents = [parent]
-                    if parent.startswith("model.") and not parent.startswith("model.language_model."):
-                        cand_parents.append("model.language_model." + parent[len("model.") :])
-                    for cp in cand_parents:
+                    for cp in _candidate_prefixes(parent):
                         sib_keys = [f"{cp}.gate_proj.weight", f"{cp}.up_proj.weight"]
                         if all(sk in tm_by_name for sk in sib_keys):
                             tups = [_extract_frk1_packed_tuple(_read_one(sk)) for sk in sib_keys]
@@ -1362,7 +1689,12 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                                     comp_items.append((tp[7][0], None))  # type: ignore[index]
                                 _attach_compensators_to_layer(mod, comp_items, target_dtype)
                                 break
+                    if not getattr(mod, "_frank_preloaded_frk1", False) and isinstance(qm, FrankLinearMethod):
+                        qm._materialize_fallback_weight(mod)
                     continue
+
+                if not getattr(mod, "_frank_preloaded_frk1", False) and isinstance(qm, FrankLinearMethod):
+                    qm._materialize_fallback_weight(mod)
 
             from .hf_quantize import _is_vision_tensor
 
@@ -1379,7 +1711,10 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                     if not model_has_vision and _is_vision_tensor(tname):
                         continue
                     obj = _read_one(tname)
-                    yield from self._yield_weight_from_obj(tname, obj, target_dtype, tied_src, embed_name, lm_head_name)
+                    em = dict(tm_by_name[tname].get("extra_meta", {}))
+                    yield from self._yield_weight_from_obj(
+                        tname, obj, target_dtype, tied_src, embed_name, lm_head_name, extra_meta=em
+                    )
 
             model.load_weights(_remaining_weights())
 
