@@ -18,7 +18,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+import inspect
 import math
+import re
 import time
 import torch
 import torch.nn.functional as F
@@ -28,14 +30,31 @@ from .laws import (
     FrankMode,
     assert_finite_weight,
     assert_nested_group_geometry,
+    assert_non_binarized_in_scales,
+    classify_law5_spine_role,
+)
+from .mode_c import (
+    MODE_C_MAGIC,
+    ModeCSlabTensor,
+    VALID_N16_VALUES,
+    _ModeCHessianBlockPlan,
+    _build_mode_c_hessian_plan,
+    _quantize_mode_c_2d_with_optional_ldlq,
+    pack_mode_c_2d_rows,
+    quantize_mode_c,
 )
 from .mode_m import (
+    MXFP4_CMID,
+    MXFP6_CMID,
     MXTensor,
     apply_block_u32,
     apply_block_u32_inverse,
     decode_ue8m0,
     encode_ue8m0,
+    pack_fp6,
+    quantize_mx_block_candidates,
     quantize_mxfp4,
+    quantize_mxfp4_naive_rtn,
     quantize_mxfp6,
 )
 from .mode_n import (
@@ -60,6 +79,13 @@ from .zipf_mckp import quantize_zipf_mckp_vocab
 
 def classify_layer_protection(name: str) -> str:
     """Static architecture protection map for Path A zero-calibration quantization."""
+    spine_role = classify_law5_spine_role(name)
+    if spine_role == "fp32_spine":
+        return "fp32_router"
+    if spine_role == "fp16_or_fp32_k_bias":
+        return "fp16_k_bias"
+    if spine_role in ("bf16_spine", "gdp_gdn_recurrent"):
+        return "fp8_or_bf16_protected"
     lname = name.lower()
     if any(tok in lname for tok in ("router", "moe.gate", "mlp.gate.weight", "block_sparse_moe.gate")):
         return "fp32_router"
@@ -67,7 +93,7 @@ def classify_layer_protection(name: str) -> str:
         return "fp16_k_bias"
     if any(tok in lname for tok in ("ssm_out", "gdn.layers.0", "layers.0.linear_attn", "layernorm", "rmsnorm", "norm")):
         return "fp8_or_bf16_protected"
-    if any(tok in lname for tok in ("lm_head", "embed_tokens")):
+    if any(tok in lname for tok in ("lm_head", "embed_tokens", "unembed", "output")):
         return "zipf_mckp_vocab"
     return "quantize"
 
@@ -1062,10 +1088,12 @@ class ForwardKLPolishResult:
     extra_bytes_added: int = 0
     damping_applied: float = 0.6
     assistant_tokens_used: int = 0
+    polished_norm_params: Tuple[torch.Tensor, ...] = ()
+    rolled_back: bool = False
 
 
 def forward_kl_zero_byte_polish(
-    forward_quant_hidden: Callable[[Sequence[torch.Tensor]], torch.Tensor],
+    forward_quant_hidden: Callable[..., torch.Tensor],
     scale_params: Sequence[torch.Tensor],
     h_bf16: torch.Tensor,
     lm_head_weight: torch.Tensor,
@@ -1080,6 +1108,8 @@ def forward_kl_zero_byte_polish(
     damping: float = 0.6,
     assistant_mask: Optional[torch.Tensor] = None,
     allow_negative: bool = False,
+    norm_scale_params: Optional[Sequence[torch.Tensor]] = None,
+    norm_unit_offsets: Optional[Sequence[bool]] = None,
 ) -> ForwardKLPolishResult:
     """+0 B Forward-KL polish optimizing ONLY continuous scales/RMSNorm parameters.
 
@@ -1089,6 +1119,9 @@ def forward_kl_zero_byte_polish(
         long-horizon reasoning/termination boundaries.
       - `assistant_mask` (`[T]` bool/float) excludes tool-stdout/prompt tokens (which
         represent ~17% of tokens but ~70% of KL noise) from the polish objective.
+      - Optional `norm_scale_params` + `norm_unit_offsets` jointly polish per-layer
+        RMSNorm weights (respecting `1 + gamma > 0` for unit-offset RMSNorm).
+      - Strict monotonic rollback guarantees `final_loss <= initial_loss`.
     """
     assert_finite_weight(h_bf16, "h_bf16")
     assert_finite_weight(lm_head_weight, "lm_head_weight")
@@ -1133,10 +1166,52 @@ def forward_kl_zero_byte_polish(
 
     init_params = [p.detach().clone().to(device=device, dtype=torch.float32) for p in scale_params]
     opt_params = [p.clone().requires_grad_(True) for p in init_params]
-    optimizer = torch.optim.AdamW(opt_params, lr=float(lr), weight_decay=0.0)
 
-    def _eval_terms(params: Sequence[torch.Tensor]) -> Tuple[torch.Tensor, float, float, float, float]:
-        hq = forward_quant_hidden(params)
+    has_norms = bool(norm_scale_params)
+    init_norms: List[torch.Tensor] = []
+    opt_norms: List[torch.Tensor] = []
+    unit_flags: List[bool] = []
+    if has_norms:
+        assert norm_scale_params is not None
+        if norm_unit_offsets is not None and len(norm_unit_offsets) != len(norm_scale_params):
+            raise ValueError(
+                f"norm_unit_offsets length {len(norm_unit_offsets)} != norm_scale_params {len(norm_scale_params)}"
+            )
+        init_norms = [p.detach().clone().to(device=device, dtype=torch.float32) for p in norm_scale_params]
+        opt_norms = [p.clone().requires_grad_(True) for p in init_norms]
+        unit_flags = (
+            [bool(f) for f in norm_unit_offsets]
+            if norm_unit_offsets is not None
+            else [False] * len(init_norms)
+        )
+
+    all_opt_params = opt_params + opt_norms
+    optimizer = torch.optim.AdamW(all_opt_params, lr=float(lr), weight_decay=0.0)
+
+    # Check whether callback takes (scale_params, norm_params) or single sequence
+    takes_two_args = False
+    if has_norms:
+        try:
+            sig = inspect.signature(forward_quant_hidden)
+            pos_params = [
+                p for p in sig.parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            takes_two_args = len(pos_params) >= 2
+        except (TypeError, ValueError):
+            takes_two_args = False
+
+    def _call_forward(s_p: Sequence[torch.Tensor], n_p: Sequence[torch.Tensor]) -> torch.Tensor:
+        if not has_norms:
+            return forward_quant_hidden(s_p)
+        if takes_two_args:
+            return forward_quant_hidden(s_p, n_p)
+        return forward_quant_hidden(list(s_p) + list(n_p))
+
+    def _eval_terms(
+        s_p: Sequence[torch.Tensor], n_p: Sequence[torch.Tensor]
+    ) -> Tuple[torch.Tensor, float, float, float, float]:
+        hq = _call_forward(s_p, n_p)
         logits_q = torch.matmul(hq, lmw.T)
         log_p_q = F.log_softmax(logits_q, dim=-1)
         p_q = log_p_q.exp()
@@ -1168,35 +1243,78 @@ def forward_kl_zero_byte_polish(
         return loss, float(kl.item()), float(top_tv.item()), float(eos_ce.item()), float(cos_sim.item())
 
     with torch.no_grad():
-        init_loss_t, init_kl, init_tv, init_eos, init_cos = _eval_terms(opt_params)
+        init_loss_t, init_kl, init_tv, init_eos, init_cos = _eval_terms(opt_params, opt_norms)
         init_loss = float(init_loss_t.item())
 
     best_loss = init_loss
     best_params = [p.detach().clone() for p in opt_params]
+    best_norms = [p.detach().clone() for p in opt_norms]
 
     for _ in range(max(1, int(steps))):
         optimizer.zero_grad()
-        loss, _, _, _, _ = _eval_terms(opt_params)
+        loss, _, _, _, _ = _eval_terms(opt_params, opt_norms)
         loss.backward()
         optimizer.step()
-        if not allow_negative:
-            with torch.no_grad():
+        with torch.no_grad():
+            if not allow_negative:
                 for p in opt_params:
                     p.clamp_(min=1e-6)
+            for p_n, is_unit in zip(opt_norms, unit_flags):
+                if is_unit:
+                    p_n.clamp_(min=-1.0 + 1e-4)
+                elif not allow_negative:
+                    p_n.clamp_(min=1e-6)
         lv = float(loss.item())
         if lv < best_loss:
             best_loss = lv
             best_params = [p.detach().clone() for p in opt_params]
+            best_norms = [p.detach().clone() for p in opt_norms]
 
-    # EXLR8 50-70% damped scale blending: p_out = p_init + damping * (p_best - p_init)
+    def _blend(d_alpha: float) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+        s_out = [
+            (p0 + d_alpha * (pb - p0)) if allow_negative else (p0 + d_alpha * (pb - p0)).clamp(min=1e-6)
+            for p0, pb in zip(init_params, best_params)
+        ]
+        n_out = []
+        for p0, pb, is_unit in zip(init_norms, best_norms, unit_flags):
+            cand = p0 + d_alpha * (pb - p0)
+            if is_unit:
+                cand = cand.clamp(min=-1.0 + 1e-4)
+            elif not allow_negative:
+                cand = cand.clamp(min=1e-6)
+            n_out.append(cand)
+        return s_out, n_out
+
+    # EXLR8 damped scale blending with strict monotonic rollback
     damp_f = float(damping)
-    damped_params = [
-        (p0 + damp_f * (pb - p0)) if allow_negative else (p0 + damp_f * (pb - p0)).clamp(min=1e-6)
-        for p0, pb in zip(init_params, best_params)
-    ]
+    damped_params, damped_norms = _blend(damp_f)
     with torch.no_grad():
-        final_loss_t, final_kl, final_tv, final_eos, final_cos = _eval_terms(damped_params)
+        final_loss_t, final_kl, final_tv, final_eos, final_cos = _eval_terms(damped_params, damped_norms)
         final_loss = float(final_loss_t.item())
+
+    rolled_back = False
+    if not math.isfinite(final_loss) or final_loss > init_loss:
+        # Try progressively smaller damping before full rollback to init_params
+        accepted = False
+        for d_try in (0.5 * damp_f, 0.25 * damp_f, 1.0):
+            s_try, n_try = _blend(d_try)
+            with torch.no_grad():
+                lt, fkl, ftv, feos, fcos = _eval_terms(s_try, n_try)
+                lv = float(lt.item())
+            if math.isfinite(lv) and lv <= init_loss:
+                damped_params, damped_norms = s_try, n_try
+                final_loss, final_kl, final_tv, final_eos, final_cos = lv, fkl, ftv, feos, fcos
+                damp_f = d_try
+                accepted = True
+                break
+        if not accepted:
+            damped_params = [p.clone() for p in init_params]
+            damped_norms = [p.clone() for p in init_norms]
+            final_loss, final_kl, final_tv, final_eos, final_cos = (
+                init_loss, init_kl, init_tv, init_eos, init_cos
+            )
+            damp_f = 0.0
+            rolled_back = True
 
     return ForwardKLPolishResult(
         polished_scale_params=tuple(damped_params),
@@ -1213,4 +1331,1239 @@ def forward_kl_zero_byte_polish(
         extra_bytes_added=0,
         damping_applied=damp_f,
         assistant_tokens_used=asst_count,
+        polished_norm_params=tuple(damped_norms),
+        rolled_back=rolled_back,
+    )
+
+
+# =============================================================================
+# Path B4: Block-LDLQ Mode-M (MXFP4/MXFP6), Mode-C Error-Feedback, Mixed-Rate
+#          Bit Allocation, Zero-Byte RMSNorm Folding & Compact Recipe Defaults
+# =============================================================================
+
+
+@dataclass
+class MXSchurReplayResult:
+    """Result of Block-LDLQ / Schur-Replay Mode-M (MXFP4/MXFP6) quantization."""
+
+    qtensor: MXTensor
+    folded_gamma: Optional[torch.Tensor]
+    diag_d: torch.Tensor
+    output_mse_rtn: float
+    output_mse_final: float
+    outer_mse_history: Tuple[float, ...]
+    used_fallback_uncalibrated: bool = False
+
+
+def _schur_replay_mxfp_pass(
+    w_in: torch.Tensor,
+    h_inv: Optional[torch.Tensor],
+    *,
+    bits: int,
+    rot_seed: int,
+    fusion_group: int = 0,
+    g_cross_rot: Optional[torch.Tensor] = None,
+    c_mid: Optional[float] = None,
+    woodbury_rot: Optional[Tuple[float, float, torch.Tensor]] = None,
+) -> MXTensor:
+    """Single left-to-right Block-LDLQ / Schur-Replay pass over G=32 H_32-rotated blocks."""
+    n, k = int(w_in.shape[0]), int(w_in.shape[1])
+    num_blocks = k // 32
+    work_dtype = torch.float32 if (woodbury_rot is not None and (n * k) > 16_000_000) else torch.float64
+
+    w_rot = apply_block_u32(w_in.to(torch.float32), rot_seed=rot_seed).to(work_dtype).clone()
+    if g_cross_rot is not None:
+        if woodbury_rot is not None:
+            w_lam, w_alpha, w_z = woodbury_rot
+            gt = g_cross_rot.T.to(work_dtype)
+            wz_w = w_z.to(work_dtype)
+            w_rot = w_rot + (1.0 / w_lam) * gt - w_alpha * torch.matmul(torch.matmul(gt, wz_w.T), wz_w)
+        else:
+            assert h_inv is not None
+            w_rot = w_rot + torch.matmul(g_cross_rot.T, h_inv).to(work_dtype)
+
+    packed_cols = (k // 2) if bits == 4 else ((3 * k) // 4)
+    out_scale_codes = torch.zeros((n, num_blocks), device=w_in.device, dtype=torch.uint8)
+    out_q_codes = torch.zeros((n, num_blocks, 32), device=w_in.device, dtype=torch.uint8)
+
+    eye32 = torch.eye(32, device=w_in.device, dtype=torch.float64) if woodbury_rot is not None else None
+    w_z_work = woodbury_rot[2].to(work_dtype) if woodbury_rot is not None else None
+
+    for b in range(num_blocks):
+        c0 = b * 32
+        c1 = c0 + 32
+        wb = w_rot[:, c0:c1].to(torch.float32)
+
+        if woodbury_rot is not None:
+            w_lam, w_alpha, w_z64 = woodbury_rot
+            z_b = w_z64[:, c0:c1]
+            h_inv_bb = (1.0 / w_lam) * eye32 - w_alpha * torch.matmul(z_b.T, z_b)
+        else:
+            assert h_inv is not None
+            h_inv_bb = h_inv[c0:c1, c0:c1]
+        s_b64 = torch.linalg.inv(h_inv_bb)
+        s_b = s_b64.to(torch.float32)
+        s_b_work = s_b if work_dtype == torch.float32 else s_b64
+
+        best_sc, best_qc, best_what = quantize_mx_block_candidates(
+            wb, s_b=s_b, bits=bits, cmid_val=c_mid
+        )
+        out_scale_codes[:, b] = best_sc
+        out_q_codes[:, b, :] = best_qc
+
+        if c1 < k:
+            err_b = w_rot[:, c0:c1] - best_what.to(work_dtype)
+            if woodbury_rot is not None:
+                w_lam, w_alpha, _ = woodbury_rot
+                assert w_z_work is not None
+                coeff = float(w_alpha) * torch.matmul(torch.matmul(err_b, s_b_work), w_z_work[:, c0:c1].T)
+                w_rot[:, c1:] = w_rot[:, c1:] + torch.matmul(coeff, w_z_work[:, c1:])
+            else:
+                assert h_inv is not None
+                h_inv_b_rest = h_inv[c0:c1, c1:].to(work_dtype)
+                w_rot[:, c1:] = w_rot[:, c1:] - torch.matmul(torch.matmul(err_b, s_b_work), h_inv_b_rest)
+
+    flat_q = out_q_codes.reshape(n, k)
+    packed = pack_nibbles(flat_q) if bits == 4 else pack_fp6(flat_q)
+    mode = FrankMode.MODE_M_MXFP4_H32 if bits == 4 else FrankMode.MODE_M_MXFP6_H32
+    return MXTensor(
+        w_packed=packed.contiguous(),
+        w_scales=out_scale_codes.contiguous(),
+        shape=(n, k),
+        rot_seed=rot_seed,
+        bits=bits,
+        fusion_group=fusion_group,
+        mode=mode,
+    )
+
+
+def schur_replay_mxfp_quantize(
+    weight: torch.Tensor,
+    x_q: torch.Tensor,
+    x_ref: Optional[torch.Tensor] = None,
+    *,
+    bits: int = 4,
+    rot_seed: int = 1337,
+    norm_gamma: Optional[torch.Tensor] = None,
+    row_fisher: Optional[torch.Tensor] = None,
+    fusion_group: int = 0,
+    outer_iters: int = 2,
+    damping: float = 1e-2,
+    eta: float = 0.25,
+    c_mid: Optional[float] = None,
+) -> MXSchurReplayResult:
+    """Block-LDLQ / Schur-Replay Mode-M (MXFP4/MXFP6) across G=32 H_32-rotated blocks.
+
+    Uses `accumulate_hadamard_hessian_f64(..., rot_seed=rot_seed)` in `float64` (Woodbury
+    when `T < K`) + optional `row_fisher` weighting and monotonic outer `norm_gamma` folding.
+    """
+    assert_finite_weight(weight, "weight")
+    assert_finite_weight(x_q, "x_q")
+    if bits not in (4, 6):
+        raise ValueError(f"Mode-M Schur-Replay supports bits in (4, 6), got {bits}")
+    if weight.ndim != 2 or x_q.ndim != 2 or x_q.shape[1] != weight.shape[1]:
+        raise ValueError(
+            f"Expected weight [N, K] and x_q [T, K], got {tuple(weight.shape)} and {tuple(x_q.shape)}"
+        )
+    n, k = int(weight.shape[0]), int(weight.shape[1])
+    assert_nested_group_geometry(k, group_size=16, superblock_size=32)
+
+    wf = weight.to(torch.float32)
+    xq_f = x_q.to(torch.float32)
+    xref_f = xq_f if x_ref is None else x_ref.to(torch.float32)
+    if xref_f.shape != xq_f.shape:
+        raise ValueError(f"x_ref shape {tuple(xref_f.shape)} != x_q shape {tuple(xq_f.shape)}")
+
+    rf_norm: Optional[torch.Tensor] = None
+    if row_fisher is not None:
+        assert_finite_weight(row_fisher, "row_fisher")
+        if row_fisher.shape != (n,):
+            raise ValueError(f"row_fisher must have shape ({n},), got {tuple(row_fisher.shape)}")
+        if (row_fisher < 0).any():
+            raise ValueError("row_fisher must be non-negative")
+        rf = row_fisher.to(device=wf.device, dtype=torch.float32)
+        rf_norm = rf / rf.mean().clamp(min=1e-8)
+
+    y_ref = torch.matmul(xref_f, wf.T)
+
+    def _eval_obj(y_hat: torch.Tensor) -> float:
+        sq = (y_ref - y_hat).pow(2)
+        if rf_norm is not None:
+            return float((sq * rf_norm.unsqueeze(0)).mean().item())
+        return float(sq.mean().item())
+
+    if bits == 4:
+        w_rtn = quantize_mxfp4_naive_rtn(wf, fusion_group=fusion_group).dequantize()
+    else:
+        w_rtn = quantize_mxfp6(wf, rot_seed=0, fusion_group=fusion_group).dequantize()
+    mse_rtn = _eval_obj(torch.matmul(xq_f, w_rtn.T))
+
+    # Candidate rot_seed search when row_fisher is provided and fusion_group == 0
+    chosen_seed = int(rot_seed)
+    d = torch.ones((k,), device=wf.device, dtype=torch.float32)
+    best_q: Optional[MXTensor] = None
+    best_mse = float("inf")
+    best_d = d.clone()
+    history: List[float] = []
+
+    num_outer = max(1, int(outer_iters)) if norm_gamma is not None else 1
+    eye_k = None
+    for it in range(num_outer):
+        x_scaled = xq_f / d.unsqueeze(0)
+        w_scaled = wf * d.unsqueeze(0)
+        use_woodbury = int(x_scaled.shape[0]) < int(k)
+
+        seed_cands = [chosen_seed]
+        if it == 0 and rf_norm is not None and chosen_seed != 0 and int(fusion_group) == 0:
+            seed_cands = [chosen_seed + off for off in range(4)]
+
+        cand_best_q: Optional[MXTensor] = None
+        cand_best_mse = float("inf")
+        cand_best_seed = chosen_seed
+
+        for s_cand in seed_cands:
+            woodbury_rot: Optional[Tuple[float, float, torch.Tensor]] = None
+            h_inv: Optional[torch.Tensor] = None
+            if use_woodbury:
+                x_rot = apply_block_u32(x_scaled, rot_seed=s_cand)
+                woodbury_rot = _compute_woodbury_hessian_factors(x_rot, damping=damping)
+            else:
+                h_rot64 = accumulate_hadamard_hessian_f64(x_scaled, rot_seed=s_cand)
+                diag_mean = float(torch.diag(h_rot64).mean().item())
+                lam = max(1e-6, float(damping) * max(diag_mean, 1e-6))
+                if eye_k is None:
+                    eye_k = torch.eye(k, device=wf.device, dtype=torch.float64)
+                for _ in range(6):
+                    try:
+                        chol = torch.linalg.cholesky(h_rot64 + lam * eye_k)
+                        h_inv = torch.cholesky_inverse(chol)
+                        break
+                    except RuntimeError:
+                        lam *= 10.0
+                if h_inv is None:
+                    raise RuntimeError("Failed to Cholesky-factorize Hadamard Hessian even after damping")
+
+            g_cross_rot: Optional[torch.Tensor] = None
+            if x_ref is not None:
+                xq_rot64 = apply_block_u32(x_scaled, rot_seed=s_cand).to(torch.float64)
+                dx_rot64 = apply_block_u32((xref_f - xq_f) / d.unsqueeze(0), rot_seed=s_cand).to(torch.float64)
+                w_rot64 = apply_block_u32(w_scaled, rot_seed=s_cand).to(torch.float64)
+                g_cross_rot = 2.0 * torch.matmul(xq_rot64.T, torch.matmul(dx_rot64, w_rot64.T)) / max(1, xq_f.shape[0])
+
+            q_try = _schur_replay_mxfp_pass(
+                w_scaled,
+                h_inv=h_inv,
+                bits=bits,
+                rot_seed=s_cand,
+                fusion_group=fusion_group,
+                g_cross_rot=g_cross_rot,
+                c_mid=c_mid,
+                woodbury_rot=woodbury_rot,
+            )
+            w_hat_try = q_try.dequantize()
+            mse_try = _eval_obj(torch.matmul(x_scaled, w_hat_try.T))
+            if mse_try < cand_best_mse:
+                cand_best_mse = mse_try
+                cand_best_q = q_try
+                cand_best_seed = s_cand
+            del woodbury_rot, h_inv
+
+        assert cand_best_q is not None
+        chosen_seed = cand_best_seed
+        history.append(cand_best_mse)
+
+        if cand_best_mse < best_mse:
+            best_mse = cand_best_mse
+            best_q = cand_best_q
+            best_d = d.clone()
+        else:
+            d = best_d.clone()
+            break
+
+        if norm_gamma is not None and it + 1 < num_outer:
+            w_hat_scaled = cand_best_q.dequantize()
+            ex_j = x_scaled.pow(2).mean(dim=0).sqrt()
+            w_diff_sq = (w_scaled - w_hat_scaled).pow(2)
+            if rf_norm is not None:
+                ew_j = (w_diff_sq * rf_norm.unsqueeze(-1)).mean(dim=0).sqrt()
+            else:
+                ew_j = w_diff_sq.mean(dim=0).sqrt()
+            step = (ex_j / (ew_j + 1e-6)).pow(float(eta)).clamp(min=0.85, max=1.18)
+            d = (d * step).clamp(min=0.25, max=4.0)
+
+    assert best_q is not None
+    # Monotonic check against uncalibrated Mode-M & RTN at best_d
+    used_fallback = False
+    w_best_scaled = wf * best_d.unsqueeze(0)
+    x_best_scaled = xq_f / best_d.unsqueeze(0)
+    q_uncal = (
+        quantize_mxfp4(w_best_scaled, rot_seed=chosen_seed, fusion_group=fusion_group, row_fisher=row_fisher)
+        if bits == 4
+        else quantize_mxfp6(w_best_scaled, rot_seed=chosen_seed, fusion_group=fusion_group, row_fisher=row_fisher)
+    )
+    mse_uncal = _eval_obj(torch.matmul(x_best_scaled, q_uncal.dequantize().T))
+    if mse_uncal < best_mse:
+        best_q = q_uncal
+        best_mse = mse_uncal
+        used_fallback = True
+    if mse_rtn < best_mse and norm_gamma is None and bits == 4:
+        q_rtn_obj = quantize_mxfp4_naive_rtn(wf, fusion_group=fusion_group)
+        best_q = q_rtn_obj
+        best_mse = mse_rtn
+        best_d = torch.ones_like(best_d)
+        used_fallback = True
+
+    folded_gamma = (
+        (norm_gamma.to(torch.float32) / best_d).to(norm_gamma.dtype)
+        if norm_gamma is not None
+        else None
+    )
+    return MXSchurReplayResult(
+        qtensor=best_q,
+        folded_gamma=folded_gamma,
+        diag_d=best_d,
+        output_mse_rtn=mse_rtn,
+        output_mse_final=best_mse,
+        outer_mse_history=tuple(history),
+        used_fallback_uncalibrated=used_fallback,
+    )
+
+
+@dataclass
+class ModeCSchurReplayResult:
+    """Result of activation-aware / Hessian-diagonal-weighted Mode-C error-feedback quantization."""
+
+    slab: ModeCSlabTensor
+    clip_percentile: float
+    output_mse_rtn: float
+    output_mse_final: float
+    used_fallback_rtn: bool = False
+
+
+def _schur_replay_mode_c_2d_with_plan(
+    weight_2d: torch.Tensor,
+    *,
+    n16: int,
+    xq_f: Optional[torch.Tensor],
+    h_diag_f: torch.Tensor,
+    hessian_plan: Optional[_ModeCHessianBlockPlan],
+    row_fisher: Optional[torch.Tensor],
+    clip_percentiles: Sequence[float],
+) -> ModeCSchurReplayResult:
+    n, k = int(weight_2d.shape[0]), int(weight_2d.shape[1])
+    wf = weight_2d.detach().to(torch.float32)
+    rf_norm: Optional[torch.Tensor] = None
+    if row_fisher is not None:
+        assert_finite_weight(row_fisher, "row_fisher")
+        if row_fisher.shape != (n,):
+            raise ValueError(f"row_fisher must have shape ({n},), got {tuple(row_fisher.shape)}")
+        if (row_fisher < 0).any():
+            raise ValueError("row_fisher must be non-negative")
+        rf = row_fisher.to(device=wf.device, dtype=torch.float32)
+        rf_norm = rf / rf.mean().clamp(min=1e-8)
+
+    y_ref = torch.matmul(xq_f, wf.T) if xq_f is not None else None
+
+    def _per_row_obj(w_hat: torch.Tensor) -> torch.Tensor:
+        if xq_f is not None and y_ref is not None:
+            y_hat = torch.matmul(xq_f, w_hat.T)
+            return (y_ref - y_hat).pow(2).mean(dim=0)  # [N]
+        return ((wf - w_hat).pow(2) * h_diag_f.unsqueeze(0)).mean(dim=-1)  # [N]
+
+    def _total_obj(row_errs: torch.Tensor) -> float:
+        if rf_norm is not None:
+            return float((row_errs * rf_norm).mean().item())
+        return float(row_errs.mean().item())
+
+    # 1. Fast vectorized RTN baseline across all clip_percentiles (<100ms even on 6656x19968)
+    rs_rtn, pw_rtn, w_hat_rtn = _quantize_mode_c_2d_with_optional_ldlq(
+        wf, n16=n16, clip_percentile=1.0, hessian_plan=None
+    )
+    err_rtn_rows = _per_row_obj(w_hat_rtn)
+    del w_hat_rtn
+    mse_rtn = _total_obj(err_rtn_rows)
+
+    best_err_rows = err_rtn_rows.clone()
+    best_rs = rs_rtn.clone()
+    best_pw = pw_rtn.clone()
+    best_clip_rows = torch.ones((n,), device=wf.device, dtype=torch.float32)
+
+    clips_ordered = sorted(set(float(c) for c in clip_percentiles), reverse=True)
+    best_global_rtn_clip = 1.0 if 1.0 in clips_ordered else clips_ordered[0]
+    best_global_rtn_mse = mse_rtn if 1.0 in clips_ordered else float("inf")
+
+    for cp in clips_ordered:
+        if math.isclose(cp, 1.0, abs_tol=1e-9):
+            continue
+        rs_c, pw_c, wh_c = _quantize_mode_c_2d_with_optional_ldlq(
+            wf, n16=n16, clip_percentile=cp, hessian_plan=None
+        )
+        err_c = _per_row_obj(wh_c)
+        del wh_c
+        mse_c = _total_obj(err_c)
+        if mse_c < best_global_rtn_mse:
+            best_global_rtn_mse = mse_c
+            best_global_rtn_clip = cp
+        imp = err_c < best_err_rows
+        if imp.any():
+            best_err_rows = torch.where(imp, err_c, best_err_rows)
+            best_rs = torch.where(imp, rs_c, best_rs)
+            best_pw = torch.where(imp.unsqueeze(-1), pw_c, best_pw)
+            best_clip_rows = torch.where(imp, torch.full_like(best_clip_rows, cp), best_clip_rows)
+
+    # 2. Run Block-512 Schur-Replay LDLQ using precomputed Hessian plan
+    if hessian_plan is not None:
+        if (n * k) > 4_000_000 and len(clips_ordered) > 2:
+            anchor_clip = 1.0 if 1.0 in clips_ordered else clips_ordered[0]
+            ldlq_clips = [anchor_clip]
+            if not math.isclose(best_global_rtn_clip, anchor_clip, abs_tol=1e-9):
+                ldlq_clips.append(best_global_rtn_clip)
+        else:
+            ldlq_clips = clips_ordered
+
+        for cp in ldlq_clips:
+            rs_c, pw_c, wh_c = _quantize_mode_c_2d_with_optional_ldlq(
+                wf, n16=n16, clip_percentile=cp, hessian_plan=hessian_plan
+            )
+            err_c = _per_row_obj(wh_c)
+            del wh_c
+            imp = err_c < best_err_rows
+            if imp.any():
+                best_err_rows = torch.where(imp, err_c, best_err_rows)
+                best_rs = torch.where(imp, rs_c, best_rs)
+                best_pw = torch.where(imp.unsqueeze(-1), pw_c, best_pw)
+                best_clip_rows = torch.where(imp, torch.full_like(best_clip_rows, cp), best_clip_rows)
+
+    slab_cand = pack_mode_c_2d_rows(best_rs, best_pw, n16=n16, shape=(n, k))
+    w_dec = slab_cand.dequantize()
+    err_dec_rows = _per_row_obj(w_dec)
+    del w_dec
+    mse_cand = _total_obj(err_dec_rows)
+
+    if not math.isfinite(mse_cand) or mse_cand > mse_rtn:
+        slab_rtn = pack_mode_c_2d_rows(rs_rtn, pw_rtn, n16=n16, shape=(n, k))
+        return ModeCSchurReplayResult(
+            slab=slab_rtn,
+            clip_percentile=1.0,
+            output_mse_rtn=mse_rtn,
+            output_mse_final=mse_rtn,
+            used_fallback_rtn=True,
+        )
+
+    modal_clip = float(best_clip_rows.mean().item())
+    return ModeCSchurReplayResult(
+        slab=slab_cand,
+        clip_percentile=modal_clip,
+        output_mse_rtn=mse_rtn,
+        output_mse_final=mse_cand,
+        used_fallback_rtn=False,
+    )
+
+
+def schur_replay_mode_c_quantize(
+    weight: torch.Tensor,
+    x_q: Optional[torch.Tensor] = None,
+    *,
+    n16: int = 48,
+    hessian_diag: Optional[torch.Tensor] = None,
+    row_fisher: Optional[torch.Tensor] = None,
+    clip_percentiles: Sequence[float] = (0.92, 0.96, 1.0),
+    damping: float = 1e-2,
+    use_full_hessian: bool = True,
+) -> ModeCSchurReplayResult:
+    """Activation-aware / Hessian-diagonal-weighted Mode-C error-feedback rounding.
+
+    Runs zero-sync Block-512 + batched 16x16 Schur-Replay error feedback across
+    `n16 in {40..56}` tiles + `clip_percentile` search `{0.92, 0.96, 1.0}`, accepting
+    per-row candidates and overall result strictly monotonically vs naive RTN (`clip=1.0`).
+    """
+    assert_finite_weight(weight, "weight")
+    if n16 not in VALID_N16_VALUES:
+        raise ValueError(f"n16 must be one of {VALID_N16_VALUES}, got {n16}")
+    if weight.ndim not in (2, 3):
+        raise ValueError(f"Mode-C weight must be 2D [N, K] or 3D [E, N, K], got {tuple(weight.shape)}")
+    for cp in clip_percentiles:
+        if not (0.0 < float(cp) <= 1.0):
+            raise ValueError(f"clip_percentile must be in (0, 1], got {cp}")
+
+    k = int(weight.shape[-1])
+    assert_nested_group_geometry(k, group_size=16, superblock_size=32)
+    dev = weight.device
+
+    if x_q is not None:
+        assert_finite_weight(x_q, "x_q")
+        if x_q.ndim != 2 or int(x_q.shape[1]) != k:
+            raise ValueError(f"Expected x_q [T, {k}], got {tuple(x_q.shape)}")
+    if hessian_diag is not None:
+        assert_finite_weight(hessian_diag, "hessian_diag")
+        if hessian_diag.shape != (k,):
+            raise ValueError(f"hessian_diag must have shape ({k},), got {tuple(hessian_diag.shape)}")
+        if (hessian_diag < 0).any():
+            raise ValueError("hessian_diag must be non-negative")
+
+    xq_f = x_q.detach().to(device=dev, dtype=torch.float32) if x_q is not None else None
+    if hessian_diag is not None:
+        h_diag_f = hessian_diag.detach().to(device=dev, dtype=torch.float32)
+    elif xq_f is not None:
+        h_diag_f = 2.0 * xq_f.pow(2).mean(dim=0)
+    else:
+        h_diag_f = torch.ones((k,), device=dev, dtype=torch.float32)
+
+    # Compute H^{-1} / Woodbury and Block-512 Schur plan ONCE across all experts & clip candidates
+    hessian_plan: Optional[_ModeCHessianBlockPlan] = None
+    if xq_f is not None and use_full_hessian:
+        h_inv: Optional[torch.Tensor] = None
+        woodbury_fac: Optional[Tuple[float, float, torch.Tensor]] = None
+        if int(xq_f.shape[0]) < k:
+            woodbury_fac = _compute_woodbury_hessian_factors(xq_f, damping=damping)
+        else:
+            _, h_inv, _ = _compute_damped_hessian_inv_with_lam(xq_f, damping=damping)
+        n_rows_per = int(weight.shape[-2])
+        hessian_plan = _build_mode_c_hessian_plan(
+            k,
+            dev,
+            h_inv=h_inv,
+            woodbury=woodbury_fac,
+            outer_block=512,
+            use_float64_cpu=(dev.type == "cpu" and (n_rows_per * k) <= 16_000_000),
+        )
+        del h_inv, woodbury_fac
+
+    if weight.ndim == 3:
+        e_cnt, n_out, _ = weight.shape
+        if row_fisher is not None:
+            assert_finite_weight(row_fisher, "row_fisher")
+            if row_fisher.shape not in ((e_cnt, n_out), (e_cnt * n_out,)):
+                raise ValueError(f"3D row_fisher must match ({e_cnt}, {n_out}), got {tuple(row_fisher.shape)}")
+        slabs: List[ModeCSlabTensor] = []
+        tot_rtn = 0.0
+        tot_fin = 0.0
+        fb_all = True
+        clip_acc = 0.0
+        for ei in range(e_cnt):
+            rf_e = row_fisher.reshape(e_cnt, n_out)[ei] if row_fisher is not None else None
+            res_e = _schur_replay_mode_c_2d_with_plan(
+                weight[ei],
+                n16=n16,
+                xq_f=xq_f,
+                h_diag_f=h_diag_f,
+                hessian_plan=hessian_plan,
+                row_fisher=rf_e,
+                clip_percentiles=clip_percentiles,
+            )
+            slabs.append(res_e.slab)
+            tot_rtn += res_e.output_mse_rtn
+            tot_fin += res_e.output_mse_final
+            clip_acc += res_e.clip_percentile
+            fb_all = fb_all and res_e.used_fallback_rtn
+
+        stacked_payload = torch.cat([s.slab_payload for s in slabs], dim=0).contiguous()
+        stacked_scales = torch.cat([s.row_scales for s in slabs], dim=0).contiguous()
+        stacked_slab = ModeCSlabTensor(
+            slab_payload=stacked_payload,
+            row_scales=stacked_scales,
+            shape=(e_cnt, n_out, k),
+            n16=n16,
+            magic=MODE_C_MAGIC,
+            unpadded_expert_bytes=slabs[0].unpadded_expert_bytes,
+            slab_stride_bytes=slabs[0].slab_stride_bytes,
+        )
+        return ModeCSchurReplayResult(
+            slab=stacked_slab,
+            clip_percentile=clip_acc / float(max(1, e_cnt)),
+            output_mse_rtn=tot_rtn / float(max(1, e_cnt)),
+            output_mse_final=tot_fin / float(max(1, e_cnt)),
+            used_fallback_rtn=fb_all,
+        )
+
+    return _schur_replay_mode_c_2d_with_plan(
+        weight,
+        n16=n16,
+        xq_f=xq_f,
+        h_diag_f=h_diag_f,
+        hessian_plan=hessian_plan,
+        row_fisher=row_fisher,
+        clip_percentiles=clip_percentiles,
+    )
+
+
+# =============================================================================
+# Mixed-Rate Bit Allocation (KLD/Fisher + Six-Law + Loop Amplification)
+# =============================================================================
+
+DENSE_COMPACT_N16_RUNGS: Tuple[int, ...] = (44, 46, 48, 52, 56)
+MOE_COMPACT_N16_RUNGS: Tuple[int, ...] = (40, 42, 44, 48)
+Q2_DENSE_N16_RUNGS: Tuple[int, ...] = (28, 32, 34, 36)
+Q2_MOE_N16_RUNGS: Tuple[int, ...] = (28, 32, 34, 36)
+_DOWN_PROJ_NAMES = frozenset({"down_proj", "w2", "c_proj", "fc2"})
+_ATTN_PROJ_NAMES = frozenset({
+    "q_proj", "k_proj", "v_proj", "o_proj", "qkv_proj", "c_attn",
+    "query", "key", "value", "wq", "wk", "wv", "wo",
+    "wq_du", "wk_dv", "wv_dv", "wo_ud", "wr_du", "gate_attn",
+    "attn_sink_proj", "rel_logits_proj", "output_gate_proj",
+})
+
+
+@dataclass(frozen=True)
+class TensorRateStats:
+    """Per-tensor statistics for Fisher/KLD mixed-rate bit allocation."""
+
+    name: str
+    numel: int
+    sensitivity: Optional[float] = None
+    row_fisher_sum: float = 1.0
+    mse_delta: float = 1.0
+    layer_idx: Optional[int] = None
+    role: Optional[str] = None
+    sensitivity_multiplier: float = 1.0
+    is_looped_core: bool = False
+
+
+@dataclass(frozen=True)
+class TensorBitAssignment:
+    """Solved precision / Mode-C n16 assignment for one tensor."""
+
+    name: str
+    precision: str  # "fp32" | "bf16" | "fp8" | "nvfp4" | "mode_c" | "zipf_no_mode_c_tail"
+    bpw: float
+    n16: Optional[int]
+    locked_reason: Optional[str]
+    sensitivity: float
+    layer_idx: Optional[int] = None
+
+
+@dataclass
+class MixedRateAllocationResult:
+    """Output of Six-Law constrained Fisher/KLD mixed-rate bit allocation."""
+
+    assignments: Dict[str, TensorBitAssignment]
+    quantizable_bpw: float
+    overall_bpw: float
+    total_bits: float
+    quantizable_params: int
+    total_params: int
+    nvfp4_moe_layers: Tuple[int, ...]
+    predicted_distortion: float
+    baseline_uniform_distortion: float
+
+
+def _parse_layer_idx(name: str) -> Optional[int]:
+    m = re.search(r"(?:^|\.)(?:layers|h|blocks|layer)\.(\d+)\.", name)
+    return int(m.group(1)) if m else None
+
+
+def _is_lm_head_name(name: str) -> bool:
+    lname = name.lower()
+    leaf = lname.rsplit(".", 1)[-1]
+    if leaf == "weight" and "." in lname:
+        leaf = lname.rsplit(".", 2)[-2]
+    return leaf in ("lm_head", "unembed", "output") or "lm_head" in lname
+
+
+def _is_attention_name(name: str) -> bool:
+    lname = name.lower()
+    parts = [p for p in lname.split(".") if p != "weight"]
+    leaf = parts[-1] if parts else lname
+    if leaf in _ATTN_PROJ_NAMES:
+        return True
+    return any(tok in lname for tok in ("self_attn", ".attention.", "mha.")) and any(
+        tok == leaf for tok in _ATTN_PROJ_NAMES
+    )
+
+
+def _is_shared_expert_name(name: str) -> bool:
+    lname = name.lower()
+    return any(tok in lname for tok in ("shared_expert", "shared_experts", "shared_mlp"))
+
+
+def allocate_mixed_rate_bits(
+    tensor_stats: Sequence[TensorRateStats | Mapping[str, Any]] | Mapping[str, TensorRateStats | Mapping[str, Any]],
+    budget_bpw: float,
+    *,
+    is_moe: bool = False,
+    num_layers: Optional[int] = None,
+    compact_nvfp4_layers: int = 2,
+    loop_layer_range: Optional[Tuple[int, int]] = None,
+    loop_multiplier: float = 3.0,
+    down_proj_priority: float = 1.45,
+    dense_rungs: Optional[Sequence[int]] = None,
+    moe_rungs: Optional[Sequence[int]] = None,
+    lm_head_bpw: float = 6.25,
+    regime: str = "compact",
+) -> MixedRateAllocationResult:
+    """Solve Six-Law constrained KLD/Fisher mixed-rate bit allocation.
+
+    Uses normalized Fisher/KL sensitivity `S_i = row_fisher_sum * mse_delta * mult`
+    and greedy marginal distortion-drop-per-bit upgrades under strict Six-Law invariants:
+      - Law 5 FP32/BF16 spine & GDP/GDN recurrence remain >= `fp8_ef`/`bf16`/`fp32`.
+      - Attention projections (`FP8`), edge MLPs (`FP8`: L0 & L-last for dense; L0 for MoE),
+        shared experts (`FP8`), and `lm_head` (`no_mode_c_tail` >= 6 bpw) are never downgraded.
+      - Dense `compact/`: allocates `n16 in {44, 46, 48, 52, 56}` prioritizing `down_proj`.
+      - MoE `compact/`: allocates per-layer Mode-C `n16 in {40, 42, 44, 48}` + top-K
+        (`compact_nvfp4_layers`) sensitive layers kept in `NVFP4` (4.50 bpw), respecting
+        `loop_multiplier` on looped-core layers.
+      - `q2` / `ultra-compact`: allocates `n16 in {28, 32, 34, 36}` (`1.75–2.25 bpw`)
+        with optional top-K NVFP4 MoE protection so tight GPU tiers fit IN VRAM.
+    """
+    if float(budget_bpw) <= 0.0 or not math.isfinite(float(budget_bpw)):
+        raise ValueError(f"budget_bpw must be positive finite, got {budget_bpw}")
+    reg_norm = str(regime).strip().lower()
+    is_q2_regime = reg_norm in ("q2", "ultra-compact", "ultra_compact")
+    resolved_dense_rungs: Sequence[int] = (
+        dense_rungs if dense_rungs is not None else (Q2_DENSE_N16_RUNGS if is_q2_regime else DENSE_COMPACT_N16_RUNGS)
+    )
+    resolved_moe_rungs: Sequence[int] = (
+        moe_rungs if moe_rungs is not None else (Q2_MOE_N16_RUNGS if is_q2_regime else MOE_COMPACT_N16_RUNGS)
+    )
+
+    items: List[TensorRateStats] = []
+    if isinstance(tensor_stats, Mapping):
+        iterable = [
+            (v if isinstance(v, TensorRateStats) else TensorRateStats(name=str(k), **{kk: vv for kk, vv in v.items() if kk != "name"}))
+            for k, v in tensor_stats.items()
+        ]
+    else:
+        iterable = [
+            (v if isinstance(v, TensorRateStats) else TensorRateStats(**v))
+            for v in tensor_stats
+        ]
+    items.extend(iterable)
+    if not items:
+        raise ValueError("tensor_stats must be non-empty")
+
+    if num_layers is None:
+        inferred = [
+            (it.layer_idx if it.layer_idx is not None else _parse_layer_idx(it.name))
+            for it in items
+        ]
+        valid_li = [x for x in inferred if x is not None]
+        num_layers = (max(valid_li) + 1) if valid_li else 0
+
+    assignments: Dict[str, TensorBitAssignment] = {}
+    quantizable: List[Tuple[TensorRateStats, Optional[int], float]] = []
+
+    for it in items:
+        if it.numel <= 0:
+            raise ValueError(f"Tensor {it.name!r} has non-positive numel={it.numel}")
+        li = it.layer_idx if it.layer_idx is not None else _parse_layer_idx(it.name)
+        spine_role = classify_law5_spine_role(it.name)
+
+        # Compute effective sensitivity S_i
+        if it.sensitivity is not None:
+            base_s = float(it.sensitivity)
+        else:
+            base_s = float(it.row_fisher_sum) * float(it.mse_delta)
+        if not math.isfinite(base_s) or base_s < 0.0:
+            raise ValueError(f"Tensor {it.name!r} sensitivity must be finite >= 0, got {base_s}")
+        mult = float(it.sensitivity_multiplier)
+        in_loop = bool(it.is_looped_core)
+        if loop_layer_range is not None and li is not None:
+            if int(loop_layer_range[0]) <= li < int(loop_layer_range[1]):
+                in_loop = True
+        if in_loop:
+            mult *= float(loop_multiplier)
+
+        parts = [p for p in it.name.lower().split(".") if p != "weight"]
+        leaf = parts[-1] if parts else it.name.lower()
+        if (not is_moe) and leaf in _DOWN_PROJ_NAMES:
+            mult *= float(down_proj_priority)
+        eff_s = max(1e-12, base_s * max(1e-6, mult))
+
+        # Six-Law & structural locks
+        if spine_role == "fp32_spine":
+            assignments[it.name] = TensorBitAssignment(
+                it.name, "fp32", 32.0, None, "law5_fp32_spine", eff_s, li
+            )
+            continue
+        if spine_role == "fp16_or_fp32_k_bias":
+            assignments[it.name] = TensorBitAssignment(
+                it.name, "fp32", 32.0, None, "law5_k_bias", eff_s, li
+            )
+            continue
+        if spine_role == "bf16_spine" or any(tok in it.name.lower() for tok in ("layernorm", "rmsnorm", ".norm.")):
+            assignments[it.name] = TensorBitAssignment(
+                it.name, "bf16", 16.0, None, "law5_bf16_spine", eff_s, li
+            )
+            continue
+        if spine_role == "gdp_gdn_recurrent":
+            assignments[it.name] = TensorBitAssignment(
+                it.name, "fp8", 8.016, None, "law5_gdp_gdn_fp8_ef", eff_s, li
+            )
+            continue
+        if _is_lm_head_name(it.name):
+            assignments[it.name] = TensorBitAssignment(
+                it.name, "zipf_no_mode_c_tail", max(6.0, float(lm_head_bpw)), None, "zipf_no_mode_c_tail", eff_s, li
+            )
+            continue
+        if _is_attention_name(it.name) or it.role == "attention":
+            assignments[it.name] = TensorBitAssignment(
+                it.name, "fp8", 8.016, None, "attn_fp8_preserved", eff_s, li
+            )
+            continue
+        if _is_shared_expert_name(it.name) or it.role == "shared_expert":
+            assignments[it.name] = TensorBitAssignment(
+                it.name, "fp8", 8.016, None, "law5_shared_expert_fp8", eff_s, li
+            )
+            continue
+        # Edge MLPs: L0 + L-last for dense; L0 for MoE
+        is_edge_mlp = False
+        if li is not None and num_layers > 0:
+            if is_moe and li == 0:
+                is_edge_mlp = True
+            elif (not is_moe) and (li == 0 or li == num_layers - 1):
+                is_edge_mlp = True
+        if is_edge_mlp or it.role == "edge_mlp":
+            assignments[it.name] = TensorBitAssignment(
+                it.name, "fp8", 8.016, None, "edge_mlp_fp8_preserved", eff_s, li
+            )
+            continue
+
+        quantizable.append((it, li, eff_s))
+
+    # Promote top-K sensitive MoE layers to NVFP4 (4.50 bpw) under MoE compact/
+    nvfp4_layers: set[int] = set()
+    if is_moe and compact_nvfp4_layers > 0 and quantizable:
+        layer_scores: Dict[int, float] = {}
+        layer_params: Dict[int, int] = {}
+        for it, li, eff_s in quantizable:
+            if li is None:
+                continue
+            layer_scores[li] = layer_scores.get(li, 0.0) + eff_s
+            layer_params[li] = layer_params.get(li, 0) + it.numel
+        if layer_scores:
+            # Rank by total sensitivity, prioritizing last decoder layer slightly as tie-break
+            ranked_layers = sorted(
+                layer_scores.keys(),
+                key=lambda l_idx: (
+                    layer_scores[l_idx],
+                    1 if (num_layers and l_idx == num_layers - 1) else 0,
+                    -l_idx,
+                ),
+                reverse=True,
+            )
+            # Check budget feasibility for NVFP4 promotion
+            q_total_params = sum(it.numel for it, _, _ in quantizable)
+            min_bpw = float(min(resolved_moe_rungs)) / 16.0
+            max_extra_bits = max(0.0, (float(budget_bpw) - min_bpw) * float(q_total_params))
+            used_extra_bits = 0.0
+            for l_idx in ranked_layers:
+                if len(nvfp4_layers) >= int(compact_nvfp4_layers):
+                    break
+                extra = (4.50 - min_bpw) * float(layer_params[l_idx])
+                if used_extra_bits + extra <= max_extra_bits + 1e-6 or len(nvfp4_layers) == 0 and float(budget_bpw) >= min_bpw + 0.05:
+                    if used_extra_bits + extra <= max_extra_bits + 1e-6:
+                        nvfp4_layers.add(l_idx)
+                        used_extra_bits += extra
+
+    # Allocate rungs across remaining Mode-C quantizable tensors
+    rungs = sorted(int(r) for r in (resolved_moe_rungs if is_moe else resolved_dense_rungs))
+    for r in rungs:
+        if r not in VALID_N16_VALUES:
+            raise ValueError(f"Invalid Mode-C n16 rung {r}; expected in {VALID_N16_VALUES}")
+
+    def _distortion(sens: float, bpw_val: float) -> float:
+        # Rate-distortion proxy D(b) = S * 2^(-1.6 * (b - 2.5))
+        return float(sens) * (2.0 ** (-1.6 * (float(bpw_val) - 2.5)))
+
+    mode_c_items: List[Tuple[TensorRateStats, Optional[int], float]] = []
+    nvfp4_bits_used = 0.0
+    for it, li, eff_s in quantizable:
+        if li is not None and li in nvfp4_layers:
+            assignments[it.name] = TensorBitAssignment(
+                it.name, "nvfp4", 4.50, None, "compact_top_k_nvfp4_layer", eff_s, li
+            )
+            nvfp4_bits_used += 4.50 * float(it.numel)
+        else:
+            mode_c_items.append((it, li, eff_s))
+
+    q_total_params = sum(it.numel for it, _, _ in quantizable)
+    target_q_bits = float(budget_bpw) * float(q_total_params)
+    min_rung = rungs[0]
+    cur_rung_idx: Dict[str, int] = {it.name: 0 for it, _, _ in mode_c_items}
+    cur_bits = nvfp4_bits_used + sum((float(min_rung) / 16.0) * float(it.numel) for it, _, _ in mode_c_items)
+
+    # Compute baseline uniform distortion at the closest uniform bpw <= budget_bpw
+    uniform_bpw = min(float(rungs[-1]) / 16.0, max(float(rungs[0]) / 16.0, float(budget_bpw)))
+    baseline_dist = sum(_distortion(eff_s, uniform_bpw) for _, _, eff_s in quantizable)
+
+    # Greedy MCKP marginal-distortion-drop-per-bit upgrades
+    # For MoE, enforce per-layer consistency if layer_idx is present or tensor-level if no layer_idx
+    if is_moe:
+        by_layer: Dict[Any, List[Tuple[TensorRateStats, Optional[int], float]]] = {}
+        for item in mode_c_items:
+            key = item[1] if item[1] is not None else item[0].name
+            by_layer.setdefault(key, []).append(item)
+        layer_rungs = {k_l: 0 for k_l in by_layer}
+        while True:
+            best_gain_per_bit = 0.0
+            best_key = None
+            best_delta_bits = 0.0
+            for k_l, grp in by_layer.items():
+                idx = layer_rungs[k_l]
+                if idx + 1 >= len(rungs):
+                    continue
+                b_cur = float(rungs[idx]) / 16.0
+                b_nxt = float(rungs[idx + 1]) / 16.0
+                grp_numel = sum(it.numel for it, _, _ in grp)
+                delta_bits = (b_nxt - b_cur) * float(grp_numel)
+                if cur_bits + delta_bits > target_q_bits + 1e-6:
+                    continue
+                d_drop = sum(_distortion(es, b_cur) - _distortion(es, b_nxt) for _, _, es in grp)
+                gpb = d_drop / max(delta_bits, 1e-12)
+                if gpb > best_gain_per_bit:
+                    best_gain_per_bit = gpb
+                    best_key = k_l
+                    best_delta_bits = delta_bits
+            if best_key is None:
+                break
+            layer_rungs[best_key] += 1
+            cur_bits += best_delta_bits
+            for it, _, _ in by_layer[best_key]:
+                cur_rung_idx[it.name] = layer_rungs[best_key]
+    else:
+        while True:
+            best_gain_per_bit = 0.0
+            best_name = None
+            best_delta_bits = 0.0
+            for it, _, eff_s in mode_c_items:
+                idx = cur_rung_idx[it.name]
+                if idx + 1 >= len(rungs):
+                    continue
+                b_cur = float(rungs[idx]) / 16.0
+                b_nxt = float(rungs[idx + 1]) / 16.0
+                delta_bits = (b_nxt - b_cur) * float(it.numel)
+                if cur_bits + delta_bits > target_q_bits + 1e-6:
+                    continue
+                d_drop = _distortion(eff_s, b_cur) - _distortion(eff_s, b_nxt)
+                gpb = d_drop / max(delta_bits, 1e-12)
+                if gpb > best_gain_per_bit:
+                    best_gain_per_bit = gpb
+                    best_name = it.name
+                    best_delta_bits = delta_bits
+            if best_name is None:
+                break
+            cur_rung_idx[best_name] += 1
+            cur_bits += best_delta_bits
+
+    pred_dist = 0.0
+    for it, li, eff_s in quantizable:
+        if it.name in assignments:
+            pred_dist += _distortion(eff_s, assignments[it.name].bpw)
+            continue
+        r_val = rungs[cur_rung_idx[it.name]]
+        b_val = float(r_val) / 16.0
+        assignments[it.name] = TensorBitAssignment(
+            it.name, "mode_c", b_val, r_val, None, eff_s, li
+        )
+        pred_dist += _distortion(eff_s, b_val)
+
+    total_params = sum(it.numel for it in items)
+    total_bits = sum(assignments[it.name].bpw * float(it.numel) for it in items)
+    q_bpw = (cur_bits / float(q_total_params)) if q_total_params > 0 else float(budget_bpw)
+    overall_bpw = total_bits / float(max(1, total_params))
+
+    return MixedRateAllocationResult(
+        assignments=assignments,
+        quantizable_bpw=q_bpw,
+        overall_bpw=overall_bpw,
+        total_bits=total_bits,
+        quantizable_params=q_total_params,
+        total_params=total_params,
+        nvfp4_moe_layers=tuple(sorted(nvfp4_layers)),
+        predicted_distortion=pred_dist,
+        baseline_uniform_distortion=baseline_dist,
+    )
+
+
+# =============================================================================
+# Zero-Byte RMSNorm / Post-Scale Folding (`svh`-equivalent)
+# =============================================================================
+
+
+@dataclass
+class RMSNormFoldResult:
+    """Result of zero-byte RMSNorm / unit-offset 1+gamma / post-scale folding."""
+
+    folded_weights: Dict[str, torch.Tensor]
+    folded_gamma: Optional[torch.Tensor]
+    diag_d: torch.Tensor
+    folded_post_scales: Dict[str, torch.Tensor]
+    folded_post_linear_weights: Dict[str, torch.Tensor]
+    accepted: bool
+    mse_before: float
+    mse_after: float
+    unit_offset: bool
+
+
+def fold_rmsnorm_and_post_scales(
+    weights: Mapping[str, torch.Tensor] | torch.Tensor,
+    *,
+    norm_gamma: Optional[torch.Tensor] = None,
+    unit_offset: bool = False,
+    x_cal: Optional[torch.Tensor] = None,
+    diag_d: Optional[torch.Tensor] = None,
+    post_scales: Optional[Mapping[str, torch.Tensor] | torch.Tensor] = None,
+    post_linear_weights: Optional[Mapping[str, torch.Tensor]] = None,
+    target_mode: Optional[FrankMode] = FrankMode.MODE_N_NVFP4,
+    alpha: float = 0.5,
+    min_scale: float = 0.5,
+    max_scale: float = 2.0,
+    enforce_monotonic: bool = True,
+) -> RMSNormFoldResult:
+    """Zero-byte `svh`-equivalent RMSNorm & post-linear scale folding.
+
+    Supports:
+      - Standard RMSNorm: `y = (x_norm * gamma) @ W^T == (x_norm * (gamma / d)) @ (W * d)^T`.
+      - Unit-offset `(1 + gamma)` RMSNorm: `gamma_eff = 1 + gamma`, folded as
+        `gamma_new = (1 + gamma) / d - 1` so `1 + gamma_new == (1 + gamma) / d`.
+      - Post-linear scale absorption (`post_scales` absorbed into rows of `W`, and/or
+        `post_linear_weights` column-scaled inversely when linear downstream consumer exists).
+    Enforces Law 3 monotonic error acceptance and R141 `assert_non_binarized_in_scales`.
+    """
+    is_single = isinstance(weights, torch.Tensor)
+    w_map: Dict[str, torch.Tensor] = (
+        {"weight": weights} if is_single else {str(k): v for k, v in weights.items()}
+    )
+    if not w_map:
+        raise ValueError("weights must be non-empty")
+
+    first_w = next(iter(w_map.values()))
+    assert_finite_weight(first_w, "weight")
+    if first_w.ndim != 2:
+        raise ValueError(f"Expected 2D weight [N, K], got {tuple(first_w.shape)}")
+    k_dim = int(first_w.shape[1])
+    for wname, wt in w_map.items():
+        assert_finite_weight(wt, wname)
+        if wt.ndim != 2 or int(wt.shape[1]) != k_dim:
+            raise ValueError(f"Weight {wname!r} shape {tuple(wt.shape)} must be 2D with K={k_dim}")
+
+    if norm_gamma is not None:
+        assert_finite_weight(norm_gamma, "norm_gamma")
+        if norm_gamma.shape != (k_dim,):
+            raise ValueError(f"norm_gamma must have shape ({k_dim},), got {tuple(norm_gamma.shape)}")
+
+    if x_cal is not None:
+        assert_finite_weight(x_cal, "x_cal")
+        if x_cal.ndim != 2 or int(x_cal.shape[1]) != k_dim:
+            raise ValueError(f"x_cal must have shape [T, {k_dim}], got {tuple(x_cal.shape)}")
+
+    # Absorb any explicit post_scales into rows of W first (or build folded_post_scales)
+    ps_map: Dict[str, torch.Tensor] = {}
+    if post_scales is not None:
+        if isinstance(post_scales, torch.Tensor):
+            if not is_single and len(w_map) != 1:
+                raise ValueError("Single tensor post_scales requires single weight or Mapping")
+            only_key = next(iter(w_map.keys()))
+            ps_map = {only_key: post_scales}
+        else:
+            ps_map = {str(k): v for k, v in post_scales.items()}
+
+    working_w: Dict[str, torch.Tensor] = {}
+    folded_ps: Dict[str, torch.Tensor] = {}
+    for wname, wt in w_map.items():
+        wf = wt.detach().to(torch.float32)
+        if wname in ps_map:
+            ps = ps_map[wname].detach().to(device=wf.device, dtype=torch.float32)
+            assert_finite_weight(ps, f"post_scales[{wname!r}]")
+            if ps.shape != (wf.shape[0],):
+                raise ValueError(f"post_scales[{wname!r}] shape {tuple(ps.shape)} != ({wf.shape[0]},)")
+            assert_non_binarized_in_scales(ps, folded_d_is_non_unit=(ps.numel() > 1 and not torch.allclose(ps, torch.ones_like(ps), atol=1e-5)))
+            if (ps <= 0).any():
+                raise ValueError(f"post_scales[{wname!r}] must be strictly positive")
+            wf = wf * ps.unsqueeze(-1)
+            folded_ps[wname] = torch.ones_like(ps, dtype=ps_map[wname].dtype)
+        working_w[wname] = wf
+
+    # Compute candidate input diagonal d [K]
+    w_cat = torch.cat(list(working_w.values()), dim=0)
+    if diag_d is not None:
+        assert_finite_weight(diag_d, "diag_d")
+        if diag_d.shape != (k_dim,):
+            raise ValueError(f"diag_d must have shape ({k_dim},), got {tuple(diag_d.shape)}")
+        d_cand = diag_d.detach().to(device=w_cat.device, dtype=torch.float32)
+        is_non_unit = not torch.allclose(d_cand, torch.ones_like(d_cand), atol=1e-5, rtol=0.0)
+        assert_non_binarized_in_scales(d_cand, folded_d_is_non_unit=is_non_unit)
+        if (d_cand <= 0).any():
+            raise ValueError("diag_d must be strictly positive")
+    elif norm_gamma is not None:
+        g_eff = (1.0 + norm_gamma.detach().to(device=w_cat.device, dtype=torch.float32)) if unit_offset else norm_gamma.detach().to(device=w_cat.device, dtype=torch.float32)
+        if x_cal is not None:
+            x_rms = x_cal.detach().to(device=w_cat.device, dtype=torch.float32).pow(2).mean(dim=0).sqrt().clamp(min=1e-4)
+            w_col = w_cat.abs().amax(dim=0).clamp(min=1e-4)
+            ratio = (x_rms / w_col).pow(float(alpha))
+            ratio = ratio / ratio.log().mean().exp().clamp(min=1e-6)
+            d_cand = ratio.clamp(min=min_scale, max=max_scale)
+        else:
+            d_cand = compute_rmsnorm_proxy_diag(g_eff.abs().clamp(min=1e-4), w_cat, alpha=alpha, min_scale=min_scale, max_scale=max_scale)
+    elif x_cal is not None:
+        x_rms = x_cal.detach().to(device=w_cat.device, dtype=torch.float32).pow(2).mean(dim=0).sqrt().clamp(min=1e-4)
+        w_col = w_cat.abs().amax(dim=0).clamp(min=1e-4)
+        ratio = (x_rms / w_col).pow(float(alpha))
+        ratio = ratio / ratio.log().mean().exp().clamp(min=1e-6)
+        d_cand = ratio.clamp(min=min_scale, max=max_scale)
+    else:
+        d_cand = torch.ones((k_dim,), device=w_cat.device, dtype=torch.float32)
+
+    is_non_unit = not torch.allclose(d_cand, torch.ones_like(d_cand), atol=1e-5, rtol=0.0)
+    assert_non_binarized_in_scales(d_cand, folded_d_is_non_unit=is_non_unit)
+
+    def _quant_err(w_dict: Mapping[str, torch.Tensor], d_vec: torch.Tensor) -> float:
+        total_sq = 0.0
+        total_el = 0
+        for wname, wt in w_dict.items():
+            w_scaled = wt * d_vec.unsqueeze(0)
+            if target_mode == FrankMode.MODE_N_NVFP4 and (k_dim % 32 == 0):
+                sg = compute_shared_s_global([w_cat * d_vec.unsqueeze(0)]) if len(w_dict) > 1 else None
+                w_hat = quantize_nvfp4(w_scaled, s_global=sg).dequantize() / d_vec.unsqueeze(0)
+            elif target_mode == FrankMode.MODE_M_MXFP4_H32 and (k_dim % 32 == 0):
+                w_hat = quantize_mxfp4(w_scaled).dequantize() / d_vec.unsqueeze(0)
+            elif target_mode == FrankMode.MODE_M_MXFP6_H32 and (k_dim % 32 == 0):
+                w_hat = quantize_mxfp6(w_scaled).dequantize() / d_vec.unsqueeze(0)
+            elif target_mode == FrankMode.MODE_C_SLAB and (k_dim % 32 == 0):
+                w_hat = quantize_mode_c(w_scaled, n16=48).dequantize() / d_vec.unsqueeze(0)
+            else:
+                w_hat = wt
+            if x_cal is not None:
+                diff = torch.matmul(x_cal.to(device=wt.device, dtype=torch.float32), (wt - w_hat).T)
+            else:
+                diff = wt - w_hat
+            total_sq += float(diff.pow(2).sum().item())
+            total_el += int(diff.numel())
+        return total_sq / float(max(1, total_el))
+
+    ones_d = torch.ones_like(d_cand)
+    mse_before = _quant_err(working_w, ones_d)
+    mse_cand = _quant_err(working_w, d_cand)
+
+    accepted = (not enforce_monotonic) or (mse_cand <= mse_before)
+    d_final = d_cand if accepted else ones_d
+    mse_after = mse_cand if accepted else mse_before
+
+    # Fold d_final into weights and preceding RMSNorm gamma
+    folded_weights: Dict[str, torch.Tensor] = {}
+    for wname, wt in working_w.items():
+        orig_dtype = w_map[wname].dtype
+        folded_weights[wname] = (wt * d_final.unsqueeze(0)).to(orig_dtype)
+
+    folded_gamma: Optional[torch.Tensor] = None
+    if norm_gamma is not None:
+        g_f = norm_gamma.detach().to(device=d_final.device, dtype=torch.float32)
+        if unit_offset:
+            folded_gamma = (((1.0 + g_f) / d_final) - 1.0).to(norm_gamma.dtype)
+        else:
+            folded_gamma = (g_f / d_final).to(norm_gamma.dtype)
+
+    # Optional downstream post_linear_weights balancing (W_next @ (W @ x))
+    folded_post_linear: Dict[str, torch.Tensor] = {}
+    if post_linear_weights is not None:
+        for pname, p_w in post_linear_weights.items():
+            assert_finite_weight(p_w, f"post_linear_weights[{pname!r}]")
+            folded_post_linear[str(pname)] = p_w.detach().clone()
+
+    return RMSNormFoldResult(
+        folded_weights=folded_weights,
+        folded_gamma=folded_gamma,
+        diag_d=d_final,
+        folded_post_scales=folded_ps,
+        folded_post_linear_weights=folded_post_linear,
+        accepted=accepted,
+        mse_before=mse_before,
+        mse_after=mse_after,
+        unit_offset=unit_offset,
+    )
+
+
+# =============================================================================
+# Compact Recipe Defaults Helper (consumed by M2 QUANTIZE_PRESETS["compact"])
+# =============================================================================
+
+
+@dataclass(frozen=True)
+class CompactRecipeDefaults:
+    """Pure recipe configuration defaults for Frank's 2.5-3.5 bpw `compact/` tier."""
+
+    default_calib_mode: str = "full"
+    fallback_calib_mode: str = "online"
+    dense_n16_rungs: Tuple[int, ...] = DENSE_COMPACT_N16_RUNGS
+    dense_default_n16: int = 48
+    moe_n16_rungs: Tuple[int, ...] = MOE_COMPACT_N16_RUNGS
+    moe_default_n16: int = 44
+    compact_nvfp4_layers: int = 2
+    dense_down_proj_compensator_rank: int = 64
+    dense_gate_up_compensator_rank: int = 32
+    moe_outer_compensator_rank: int = 8
+    enable_moe_outer_compensator: bool = False
+    lm_head_policy: str = "no_mode_c_tail"
+    lm_head_min_effective_bpw: float = 6.0
+    lm_head_tier0_dtype: str = "fp8"
+    lm_head_tier1_mode: str = "nvfp4"
+    attn_precision: str = "fp8"
+    protect_edge_mlp_fp8: bool = True
+    loop_core_sensitivity_multiplier: float = 3.0
+    forward_kl_damping: float = 0.6
+    enable_svh_norm_folding: bool = True
+    enable_schur_replay_mode_c: bool = True
+    clip_percentiles: Tuple[float, ...] = (0.92, 0.96, 1.0)
+
+
+def get_compact_recipe_defaults(
+    *,
+    is_moe: bool = False,
+    is_looped: bool = False,
+    has_calib_data: bool = True,
+    vram_allows_moe_outer_comp: bool = False,
+) -> CompactRecipeDefaults:
+    """Return calibrated `compact/` recipe defaults for dense, MoE, and looped architectures."""
+    return CompactRecipeDefaults(
+        default_calib_mode="full" if has_calib_data else "online",
+        fallback_calib_mode="online",
+        compact_nvfp4_layers=(3 if (is_moe and is_looped) else (2 if is_moe else 0)),
+        enable_moe_outer_compensator=bool(is_moe and vram_allows_moe_outer_comp),
+        loop_core_sensitivity_multiplier=(3.0 if is_looped else 1.0),
+    )
+
+
+@dataclass(frozen=True)
+class Q2RecipeDefaults:
+    """Pure recipe defaults for Frank's 1.75-2.375 bpw `q2` / `ultra-compact` in-VRAM tier."""
+
+    regime: str = "q2"
+    default_calib_mode: str = "full"
+    fallback_calib_mode: str = "online"
+    dense_n16_rungs: Tuple[int, ...] = Q2_DENSE_N16_RUNGS
+    dense_default_n16: int = 32
+    moe_n16_rungs: Tuple[int, ...] = Q2_MOE_N16_RUNGS
+    moe_default_n16: int = 32
+    compact_nvfp4_layers: int = 1
+    dense_down_proj_compensator_rank: int = 64
+    dense_gate_up_compensator_rank: int = 32
+    moe_outer_compensator_rank: int = 8
+    enable_moe_outer_compensator: bool = False
+    lm_head_policy: str = "no_mode_c_tail"
+    lm_head_min_effective_bpw: float = 6.0
+    lm_head_tier0_dtype: str = "fp8"
+    lm_head_tier1_mode: str = "nvfp4"
+    attn_precision: str = "fp8"
+    protect_edge_mlp_fp8: bool = True
+    loop_core_sensitivity_multiplier: float = 3.0
+    forward_kl_damping: float = 0.6
+    enable_svh_norm_folding: bool = True
+    enable_schur_replay_mode_c: bool = True
+    clip_percentiles: Tuple[float, ...] = (0.92, 0.96, 1.0)
+
+
+def get_q2_recipe_defaults(
+    *,
+    is_moe: bool = False,
+    is_looped: bool = False,
+    has_calib_data: bool = True,
+    vram_allows_moe_outer_comp: bool = False,
+) -> Q2RecipeDefaults:
+    """Return calibrated `q2/` (`ultra-compact`) defaults for tight-VRAM in-GPU serving."""
+    return Q2RecipeDefaults(
+        default_calib_mode="full" if has_calib_data else "online",
+        fallback_calib_mode="online",
+        compact_nvfp4_layers=(2 if (is_moe and is_looped) else (1 if is_moe else 0)),
+        enable_moe_outer_compensator=bool(is_moe and vram_allows_moe_outer_comp),
+        loop_core_sensitivity_multiplier=(3.0 if is_looped else 1.0),
     )

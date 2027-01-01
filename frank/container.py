@@ -248,38 +248,41 @@ def to_frk1_record(name: str, obj: Any) -> FRK1TensorRecord:
 
 def from_frk1_record(rec: FRK1TensorRecord) -> Any:
     """Reconstruct typed Frank tensor object from a FRK1TensorRecord."""
-    if rec.extra_meta.get("storage") == "nonlinear_compensator":
+    storage = rec.extra_meta.get("storage")
+    if storage == "linear_compensator":
+        from .compensator import FrankLinearCompensator
+
+        return FrankLinearCompensator.from_frk1_record(rec)
+    if storage == "moe_outer_compensator":
+        from .compensator import FrankMoEOuterCompensator
+
+        return FrankMoEOuterCompensator.from_frk1_record(rec)
+    if storage == "nonlinear_compensator":
         from .compensator import FrankNonlinearCompensator
 
         return FrankNonlinearCompensator.from_frk1_record(rec)
+
     blob_map = {b.name: b.tensor for b in rec.blobs}
+    rows_2d = 1
+    for d in rec.logical_shape[:-1]:
+        rows_2d *= int(d)
+    cols_2d = int(rec.logical_shape[-1]) if rec.logical_shape else 0
+
     if rec.mode == FrankMode.MODE_N_NVFP4:
         return NVFP4Tensor(
             w_packed=blob_map["w_packed"],
             w_scales=blob_map["w_scales"],
             s_global=float(rec.s_global),
-            shape=(int(rec.logical_shape[0]), int(rec.logical_shape[1])),
+            shape=(rows_2d, cols_2d),
             fusion_group=int(rec.fusion_group),
             group_size=int(rec.group_size),
             superblock_size=int(rec.superblock_size),
         )
-    if rec.extra_meta.get("storage") == "linear_compensator":
-        from .compensator import FrankLinearCompensator
-
-        return FrankLinearCompensator.from_frk1_record(rec)
-    if rec.extra_meta.get("storage") == "moe_outer_compensator":
-        from .compensator import FrankMoEOuterCompensator
-
-        return FrankMoEOuterCompensator.from_frk1_record(rec)
-    if rec.extra_meta.get("storage") == "nonlinear_compensator":
-        from .compensator import FrankNonlinearCompensator
-
-        return FrankNonlinearCompensator.from_frk1_record(rec)
     if rec.mode == FrankMode.MODE_N_INT4_G128:
         return INT4Uint4b8Tensor(
             w_packed=blob_map["w_packed"],
             w_scales=blob_map["w_scales"],
-            shape=(int(rec.logical_shape[0]), int(rec.logical_shape[1])),
+            shape=(rows_2d, cols_2d),
             group_size=int(rec.group_size),
             fusion_group=int(rec.fusion_group),
         )
@@ -288,7 +291,7 @@ def from_frk1_record(rec: FRK1TensorRecord) -> Any:
         return MXTensor(
             w_packed=blob_map["w_packed"],
             w_scales=blob_map["w_scales"],
-            shape=(int(rec.logical_shape[0]), int(rec.logical_shape[1])),
+            shape=(rows_2d, cols_2d),
             rot_seed=int(rec.rot_seed),
             bits=bits,
             group_size=int(rec.group_size),

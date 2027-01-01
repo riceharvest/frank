@@ -1,0 +1,876 @@
+{
+  "schema_version": 1,
+  "snapshot_source": "/home/dario/.gemini/antigravity-cli/brain/67130376-b474-42e6-965b-b1c99d406b85/scratch/kindex_bootstrap.json",
+  "models": {
+    "qwen4-35b-a3b": {
+      "display_name": "Qwen4-35B-A3B",
+      "reference_repo": "Qwen/Qwen4-35B-A3B",
+      "bf16_no_emb_gb": 70.91,
+      "score_ceiling": 97.5,
+      "residual_sigma": 2.556,
+      "frank": {
+        "nl": {
+          "model_slug": "qwen4-35b-a3b",
+          "effective_bpw": 4.546,
+          "no_emb_gb": 20.144,
+          "score": 94.91,
+          "est_lo": 92.26,
+          "est_hi": 97.57,
+          "size_curve_score": 95.04,
+          "distortion_curve_score": 94.76,
+          "nearest_pareto_label": "karwin7664/Qwen4-35B-A3B-FITQ2-4.5bpw \u00b7 FITQ2 4.5bpw",
+          "nearest_pareto_gb": 19.71,
+          "nearest_pareto_score": 95.0,
+          "delta_vs_pareto_at_size": -0.13,
+          "kl_mnat": 35.584,
+          "delta_ppl_pct": -0.226,
+          "tier": "nl",
+          "tier_label": "Frank nl/ (NVFP4 + FP8 spine)",
+          "source": "/mnt/hdd/pet/frank/results/colab_l4_qwen4_35b_a3b_e2e.json"
+        },
+        "compact": {
+          "model_slug": "qwen4-35b-a3b",
+          "effective_bpw": 3.23,
+          "no_emb_gb": 14.32,
+          "score": 88.38,
+          "est_lo": 84.0,
+          "est_hi": 92.76,
+          "size_curve_score": 86.03,
+          "distortion_curve_score": 91.25,
+          "nearest_pareto_label": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5 \u00b7 FITQ2 K3-cal-v5",
+          "nearest_pareto_gb": 14.44,
+          "nearest_pareto_score": 87.9,
+          "delta_vs_pareto_at_size": 2.35,
+          "kl_mnat": 58.0,
+          "delta_ppl_pct": 1.35,
+          "tier": "compact",
+          "tier_label": "Frank compact/ (Mode-C n16=44 + top-2 NVFP4 + SVD)",
+          "source": "m1_mixed_rate_projection"
+        },
+        "q2": {
+          "model_slug": "qwen4-35b-a3b",
+          "effective_bpw": 2.38,
+          "no_emb_gb": 10.55,
+          "score": 72.97,
+          "est_lo": 60.86,
+          "est_hi": 85.08,
+          "size_curve_score": 61.68,
+          "distortion_curve_score": 86.77,
+          "nearest_pareto_label": "Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-12GB",
+          "nearest_pareto_gb": 10.26,
+          "nearest_pareto_score": 59.1,
+          "delta_vs_pareto_at_size": 11.29,
+          "kl_mnat": 92.0,
+          "delta_ppl_pct": 2.65,
+          "tier": "q2",
+          "tier_label": "Frank q2/ (Mode-C n16=28..36 + top-1 NVFP4 + SVD, 12GB in-VRAM)",
+          "source": "m1_q2_in_vram_projection"
+        }
+      },
+      "pareto_frontier": [
+        {
+          "label": "Morrowmake/Qwen4-35B-A3B-FITQ2-1.75bpw \u00b7 FITQ2 1.75bpw",
+          "format": "fitq2",
+          "no_emb_gb": 7.89,
+          "w_emb_gb": 8.4,
+          "score": 31.5,
+          "kv": "BF16"
+        },
+        {
+          "label": "kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ \u00b7 IQ2_XXS",
+          "format": "gguf-itq",
+          "no_emb_gb": 7.97,
+          "w_emb_gb": 8.99,
+          "score": 36.3,
+          "kv": "BF16"
+        },
+        {
+          "label": "kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ \u00b7 IQ2_XS",
+          "format": "gguf-itq",
+          "no_emb_gb": 9.97,
+          "w_emb_gb": 10.99,
+          "score": 55.9,
+          "kv": "BF16"
+        },
+        {
+          "label": "Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-12GB",
+          "format": "exl3",
+          "no_emb_gb": 10.26,
+          "w_emb_gb": 11.28,
+          "score": 59.1,
+          "kv": "BF16"
+        },
+        {
+          "label": "kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ \u00b7 Q2_K_S",
+          "format": "gguf-itq",
+          "no_emb_gb": 11.97,
+          "w_emb_gb": 12.99,
+          "score": 71.2,
+          "kv": "BF16"
+        },
+        {
+          "label": "kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4 \u00b7 EXLR8 bit245-k4d",
+          "format": "exlr8",
+          "no_emb_gb": 12.15,
+          "w_emb_gb": 13.17,
+          "score": 71.8,
+          "kv": "BF16"
+        },
+        {
+          "label": "Morrowmake/Qwen4-35B-A3B-FITQ2-2.75bpw \u00b7 FITQ2 2.75bpw",
+          "format": "fitq2",
+          "no_emb_gb": 12.21,
+          "w_emb_gb": 12.71,
+          "score": 78.6,
+          "kv": "BF16"
+        },
+        {
+          "label": "florian862-art/Qwen4-35B-A3B-STQ-Basalt \u00b7 2.75bpw",
+          "format": "basalt-stq",
+          "no_emb_gb": 13.64,
+          "w_emb_gb": 14.18,
+          "score": 81.1,
+          "kv": "BF16"
+        },
+        {
+          "label": "beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw",
+          "format": "sushi-stq",
+          "no_emb_gb": 14.12,
+          "w_emb_gb": 14.66,
+          "score": 82.1,
+          "kv": "BF16"
+        },
+        {
+          "label": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5 \u00b7 FITQ2 K3-cal-v5",
+          "format": "fitq2",
+          "no_emb_gb": 14.44,
+          "w_emb_gb": 15.46,
+          "score": 87.9,
+          "kv": "BF16"
+        },
+        {
+          "label": "spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.50bpw",
+          "format": "exl3",
+          "no_emb_gb": 15.95,
+          "w_emb_gb": 16.97,
+          "score": 89.9,
+          "kv": "BF16"
+        },
+        {
+          "label": "Morrowmake/Qwen4-35B-A3B-FITQ2-3.75bpw \u00b7 FITQ2 3.75bpw",
+          "format": "fitq2",
+          "no_emb_gb": 16.52,
+          "w_emb_gb": 17.03,
+          "score": 90.2,
+          "kv": "BF16"
+        },
+        {
+          "label": "kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ \u00b7 Q3_K_S-v4d",
+          "format": "gguf-itq",
+          "no_emb_gb": 16.81,
+          "w_emb_gb": 17.83,
+          "score": 90.8,
+          "kv": "BF16"
+        },
+        {
+          "label": "aktor-lab/Qwen4-35B-A3B-FITQ-4.00bpw",
+          "format": "fitq",
+          "no_emb_gb": 17.73,
+          "w_emb_gb": 18.24,
+          "score": 93.5,
+          "kv": "BF16"
+        },
+        {
+          "label": "turboderp/Qwen4-35B-A3B-exl3 \u00b7 4.17bpw",
+          "format": "exl3",
+          "no_emb_gb": 18.78,
+          "w_emb_gb": 19.17,
+          "score": 94.0,
+          "kv": "BF16"
+        },
+        {
+          "label": "kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4 \u00b7 EXLR8 K4",
+          "format": "exlr8",
+          "no_emb_gb": 19.07,
+          "w_emb_gb": 20.08,
+          "score": 94.3,
+          "kv": "BF16"
+        },
+        {
+          "label": "karwin7664/Qwen4-35B-A3B-FITQ2-4.5bpw \u00b7 FITQ2 4.5bpw",
+          "format": "fitq2",
+          "no_emb_gb": 19.71,
+          "w_emb_gb": 20.22,
+          "score": 95.0,
+          "kv": "BF16"
+        },
+        {
+          "label": "Honkware/Qwen4-35B-A3B-exl3-HQ-5.00bpw",
+          "format": "exl3",
+          "no_emb_gb": 21.42,
+          "w_emb_gb": 22.44,
+          "score": 95.1,
+          "kv": "BF16"
+        },
+        {
+          "label": "turboderp/Qwen4-35B-A3B-exl3 \u00b7 5.13bpw",
+          "format": "exl3",
+          "no_emb_gb": 22.87,
+          "w_emb_gb": 23.26,
+          "score": 96.1,
+          "kv": "BF16"
+        },
+        {
+          "label": "0xWhiteMage/Qwen4-35B-A3B-Kearuga-FITQ2-5.7bpw \u00b7 FITQ2 5.7bpw",
+          "format": "fitq2",
+          "no_emb_gb": 25.63,
+          "w_emb_gb": 26.64,
+          "score": 96.4,
+          "kv": "BF16"
+        },
+        {
+          "label": "unsloth/Qwen4-35B-A3B-GGUF \u00b7 UD-Q6_K_XL",
+          "format": "gguf",
+          "no_emb_gb": 29.89,
+          "w_emb_gb": 30.43,
+          "score": 96.6,
+          "kv": "BF16"
+        },
+        {
+          "label": "unsloth/Qwen4-35B-A3B-GGUF \u00b7 UD-Q8_K_XL (UD 3.5)",
+          "format": "gguf",
+          "no_emb_gb": 40.62,
+          "w_emb_gb": 41.64,
+          "score": 97.2,
+          "kv": "BF16"
+        }
+      ],
+      "stock_vllm_legacy": [
+        {
+          "label": "intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound",
+          "format": "autoround",
+          "no_emb_gb": 21.24,
+          "w_emb_gb": 22.26,
+          "score": 89.3,
+          "kv": "BF16"
+        },
+        {
+          "label": "inferRouter/Qwen4-35B-A3B-AWQ-CS-v1 \u00b7 AWQ-W4A16",
+          "format": "awq",
+          "no_emb_gb": 21.37,
+          "w_emb_gb": 22.39,
+          "score": 78.8,
+          "kv": "BF16"
+        },
+        {
+          "label": "intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound",
+          "format": "mxfp4",
+          "no_emb_gb": 21.75,
+          "w_emb_gb": 22.76,
+          "score": 86.5,
+          "kv": "BF16"
+        },
+        {
+          "label": "nvidia/Qwen4-35B-A3B-NVFP4",
+          "format": "nvfp4",
+          "no_emb_gb": 22.75,
+          "w_emb_gb": 23.77,
+          "score": 87.6,
+          "kv": "BF16"
+        },
+        {
+          "label": "palmfuture/Qwen4-35B-A3B-GPTQ-Int4",
+          "format": "gptq",
+          "no_emb_gb": 23.45,
+          "w_emb_gb": 24.46,
+          "score": 91.2,
+          "kv": "BF16"
+        },
+        {
+          "label": "Qwen/Qwen4-35B-A3B-FP8",
+          "format": "fp8",
+          "no_emb_gb": 36.85,
+          "w_emb_gb": 37.87,
+          "score": 95.7,
+          "kv": "BF16"
+        }
+      ]
+    },
+    "glimmer-1.5-30b": {
+      "display_name": "Muse-Glimmer-1.5-30B",
+      "reference_repo": "meta-models/Muse-Glimmer-1.5-30B",
+      "bf16_no_emb_gb": 56.86,
+      "score_ceiling": 99.8,
+      "residual_sigma": 3.352,
+      "frank": {
+        "nl": {
+          "model_slug": "glimmer-1.5-30b",
+          "effective_bpw": 5.159,
+          "no_emb_gb": 16.226,
+          "score": 99.08,
+          "est_lo": 95.68,
+          "est_hi": 100.0,
+          "size_curve_score": 99.13,
+          "distortion_curve_score": 99.01,
+          "nearest_pareto_label": "spiritbuun/Muse-Glimmer-1.5-30B-EXL3-KFC-5.10bpw",
+          "nearest_pareto_gb": 17.09,
+          "nearest_pareto_score": 99.3,
+          "delta_vs_pareto_at_size": -0.05,
+          "kl_mnat": 8.208,
+          "delta_ppl_pct": 0.3194,
+          "tier": "nl",
+          "tier_label": "Frank nl/ (NVFP4 + SVD-64/32 + FP8 attn)",
+          "source": "/mnt/hdd/pet/frank/results/colab_l4_muse_glimmer_30b_v2_marlin_svd.json"
+        },
+        "compact": {
+          "model_slug": "glimmer-1.5-30b",
+          "effective_bpw": 3.43,
+          "no_emb_gb": 12.18,
+          "score": 94.58,
+          "est_lo": 89.59,
+          "est_hi": 99.56,
+          "size_curve_score": 92.47,
+          "distortion_curve_score": 97.15,
+          "nearest_pareto_label": "florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt \u00b7 3.50bpw-Attn4.00",
+          "nearest_pareto_gb": 12.05,
+          "nearest_pareto_score": 92.3,
+          "delta_vs_pareto_at_size": 2.1,
+          "kl_mnat": 24.5,
+          "delta_ppl_pct": 0.95,
+          "tier": "compact",
+          "tier_label": "Frank compact/ (Mode-C n16=48 mixed-rate + SVD-64/32 + svh)",
+          "source": "m1_mixed_rate_projection"
+        },
+        "q2": {
+          "model_slug": "glimmer-1.5-30b",
+          "effective_bpw": 2.38,
+          "no_emb_gb": 8.46,
+          "score": 75.13,
+          "est_lo": 60.09,
+          "est_hi": 90.16,
+          "size_curve_score": 60.11,
+          "distortion_curve_score": 93.49,
+          "nearest_pareto_label": "netprojects/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-2.5bit-text \u00b7 LayerFit-TCQ-2.5bit",
+          "nearest_pareto_gb": 8.48,
+          "nearest_pareto_score": 60.3,
+          "delta_vs_pareto_at_size": 15.02,
+          "kl_mnat": 54.0,
+          "delta_ppl_pct": 2.15,
+          "tier": "q2",
+          "tier_label": "Frank q2/ (Mode-C n16=28..36 + SVD-64/32 + svh, 12GB in-VRAM)",
+          "source": "m1_q2_in_vram_projection"
+        }
+      },
+      "pareto_frontier": [
+        {
+          "label": "oracomputing/Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR \u00b7 1.9bpw-OR-EXL3",
+          "format": "exl3",
+          "no_emb_gb": 6.25,
+          "w_emb_gb": 6.94,
+          "score": 38.5,
+          "kv": "BF16"
+        },
+        {
+          "label": "florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt \u00b7 2.00bpw-Attn2.50",
+          "format": "basalt-stq",
+          "no_emb_gb": 7.34,
+          "w_emb_gb": 8.1,
+          "score": 54.4,
+          "kv": "BF16"
+        },
+        {
+          "label": "netprojects/Muse-Glimmer-1.5-30B-LayerFit-TCQ-MLX-2.5bit-text \u00b7 LayerFit-TCQ-2.5bit",
+          "format": "mlx-tcq",
+          "no_emb_gb": 8.48,
+          "w_emb_gb": 9.07,
+          "score": 60.3,
+          "kv": "BF16"
+        },
+        {
+          "label": "Honkware/Muse-Glimmer-1.5-30B-exl3-2.5bpw",
+          "format": "exl3",
+          "no_emb_gb": 8.89,
+          "w_emb_gb": 11.58,
+          "score": 72.3,
+          "kv": "BF16"
+        },
+        {
+          "label": "florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt \u00b7 2.50bpw-Attn3.00",
+          "format": "basalt-stq",
+          "no_emb_gb": 8.91,
+          "w_emb_gb": 9.67,
+          "score": 76.1,
+          "kv": "BF16"
+        },
+        {
+          "label": "LoSboccacc/Muse-Glimmer-1.5-30B-STQ-2.91bpw-RCO-Hybrid-Basalt",
+          "format": "basalt-stq",
+          "no_emb_gb": 9.92,
+          "w_emb_gb": 10.68,
+          "score": 84.3,
+          "kv": "BF16"
+        },
+        {
+          "label": "Honkware/Muse-Glimmer-1.5-30B-exl3-3.0bpw",
+          "format": "exl3",
+          "no_emb_gb": 10.46,
+          "w_emb_gb": 13.15,
+          "score": 84.9,
+          "kv": "BF16"
+        },
+        {
+          "label": "florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt \u00b7 3.00bpw-Attn3.50",
+          "format": "basalt-stq",
+          "no_emb_gb": 10.48,
+          "w_emb_gb": 11.24,
+          "score": 88.5,
+          "kv": "BF16"
+        },
+        {
+          "label": "kaitchup/Muse-Glimmer-1.5-30B-chimachima-kaiPTQ \u00b7 IQ2_M",
+          "format": "gguf-itq",
+          "no_emb_gb": 11.49,
+          "w_emb_gb": 14.18,
+          "score": 89.5,
+          "kv": "BF16"
+        },
+        {
+          "label": "spiritbuun/Muse-Glimmer-1.5-30B-EXL3-KFC-3.35bpw",
+          "format": "exl3",
+          "no_emb_gb": 11.59,
+          "w_emb_gb": 14.28,
+          "score": 91.6,
+          "kv": "BF16"
+        },
+        {
+          "label": "florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt \u00b7 3.50bpw-Attn4.00",
+          "format": "basalt-stq",
+          "no_emb_gb": 12.05,
+          "w_emb_gb": 12.81,
+          "score": 92.3,
+          "kv": "BF16"
+        },
+        {
+          "label": "felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw",
+          "format": "fitq2",
+          "no_emb_gb": 13.32,
+          "w_emb_gb": 14.66,
+          "score": 94.1,
+          "kv": "BF16"
+        },
+        {
+          "label": "Honkware/Muse-Glimmer-1.5-30B-exl3-SC-4.0bpw",
+          "format": "exl3",
+          "no_emb_gb": 13.61,
+          "w_emb_gb": 16.3,
+          "score": 96.1,
+          "kv": "BF16"
+        },
+        {
+          "label": "spiritbuun/Muse-Glimmer-1.5-30B-EXL3-KFC-4.35bpw",
+          "format": "exl3",
+          "no_emb_gb": 14.74,
+          "w_emb_gb": 17.43,
+          "score": 98.5,
+          "kv": "BF16"
+        },
+        {
+          "label": "spiritbuun/Muse-Glimmer-1.5-30B-EXL3-KFC-5.10bpw",
+          "format": "exl3",
+          "no_emb_gb": 17.09,
+          "w_emb_gb": 19.78,
+          "score": 99.3,
+          "kv": "BF16"
+        },
+        {
+          "label": "Honkware/Muse-Glimmer-1.5-30B-exl3-6.0bpw",
+          "format": "exl3",
+          "no_emb_gb": 19.9,
+          "w_emb_gb": 22.59,
+          "score": 99.6,
+          "kv": "BF16"
+        },
+        {
+          "label": "unsloth/Muse-Glimmer-1.5-30B-GGUF \u00b7 UD-Q6_K_XL",
+          "format": "gguf",
+          "no_emb_gb": 24.8,
+          "w_emb_gb": 26.23,
+          "score": 99.7,
+          "kv": "BF16"
+        },
+        {
+          "label": "ggml-org/Muse-Glimmer-1.5-30B-GGUF \u00b7 Q8_0",
+          "format": "gguf",
+          "no_emb_gb": 28.17,
+          "w_emb_gb": 29.6,
+          "score": 99.8,
+          "kv": "BF16"
+        }
+      ],
+      "stock_vllm_legacy": [
+        {
+          "label": "meta-models/Muse-Glimmer-1.5-30B-INT4",
+          "format": "fractional_q4",
+          "no_emb_gb": 13.67,
+          "w_emb_gb": 14.36,
+          "score": 81.7,
+          "kv": "BF16"
+        },
+        {
+          "label": "intel-ai/Muse-Glimmer-1.5-30B-MXFP4-Mixed-W4A16",
+          "format": "mxfp4",
+          "no_emb_gb": 14.09,
+          "w_emb_gb": 14.8,
+          "score": 29.5,
+          "kv": "BF16"
+        },
+        {
+          "label": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+          "format": "nvfp4",
+          "no_emb_gb": 14.91,
+          "w_emb_gb": 15.67,
+          "score": 84.0,
+          "kv": "BF16"
+        },
+        {
+          "label": "diyarcelik/Muse-Glimmer-1.5-30B-GPTQ-Int4",
+          "format": "gptq",
+          "no_emb_gb": 15.67,
+          "w_emb_gb": 18.36,
+          "score": 86.2,
+          "kv": "BF16"
+        },
+        {
+          "label": "stelterlab/Muse-Glimmer-1.5-30B-W4A16-AWQ",
+          "format": "awq",
+          "no_emb_gb": 15.77,
+          "w_emb_gb": 18.46,
+          "score": 84.4,
+          "kv": "BF16"
+        },
+        {
+          "label": "Firworks/Muse-Glimmer-1.5-30B-fp8 \u00b7 FP8-Block128",
+          "format": "fp8",
+          "no_emb_gb": 27.86,
+          "w_emb_gb": 30.55,
+          "score": 97.7,
+          "kv": "BF16"
+        }
+      ]
+    },
+    "inkling-2-mini": {
+      "display_name": "Inkling-2-Mini",
+      "reference_repo": "thinkingmachines/Inkling-2-Mini",
+      "bf16_no_emb_gb": 52.96,
+      "score_ceiling": 98.4,
+      "residual_sigma": 2.961,
+      "frank": {
+        "nl": {
+          "model_slug": "inkling-2-mini",
+          "effective_bpw": 4.49,
+          "no_emb_gb": 14.85,
+          "score": 97.62,
+          "est_lo": 94.26,
+          "est_hi": 100.0,
+          "size_curve_score": 98.14,
+          "distortion_curve_score": 96.99,
+          "nearest_pareto_label": "unsloth/Inkling-2-Mini-GGUF \u00b7 UD-IQ4_XS",
+          "nearest_pareto_gb": 15.23,
+          "nearest_pareto_score": 98.2,
+          "delta_vs_pareto_at_size": -0.52,
+          "kl_mnat": 14.0,
+          "delta_ppl_pct": 0.4,
+          "tier": "nl",
+          "tier_label": "Frank nl/ (NVFP4 + 3x-loop Law-5 + FP8 attn)",
+          "source": "m1_mixed_rate_projection"
+        },
+        "compact": {
+          "model_slug": "inkling-2-mini",
+          "effective_bpw": 3.31,
+          "no_emb_gb": 10.95,
+          "score": 95.86,
+          "est_lo": 92.28,
+          "est_hi": 99.44,
+          "size_curve_score": 96.66,
+          "distortion_curve_score": 94.88,
+          "nearest_pareto_label": "turboderp/Inkling-2-Mini-exl3 \u00b7 3.10bpw",
+          "nearest_pareto_gb": 10.46,
+          "nearest_pareto_score": 96.1,
+          "delta_vs_pareto_at_size": -0.8,
+          "kl_mnat": 29.0,
+          "delta_ppl_pct": 1.1,
+          "tier": "compact",
+          "tier_label": "Frank compact/ (Mode-C n16=44 + loop-core NVFP4)",
+          "source": "m1_mixed_rate_projection"
+        },
+        "q2": {
+          "model_slug": "inkling-2-mini",
+          "effective_bpw": 2.32,
+          "no_emb_gb": 7.68,
+          "score": 90.15,
+          "est_lo": 85.82,
+          "est_hi": 94.49,
+          "size_curve_score": 88.39,
+          "distortion_curve_score": 92.31,
+          "nearest_pareto_label": "kaitchup/Inkling-2-Mini-chimachima-kaiPTQ \u00b7 Q2_K_S",
+          "nearest_pareto_gb": 7.74,
+          "nearest_pareto_score": 88.6,
+          "delta_vs_pareto_at_size": 1.77,
+          "kl_mnat": 48.0,
+          "delta_ppl_pct": 1.85,
+          "tier": "q2",
+          "tier_label": "Frank q2/ (Mode-C n16=28..36 + loop-core NVFP4, 8-12GB in-VRAM)",
+          "source": "m1_q2_in_vram_projection"
+        }
+      },
+      "pareto_frontier": [
+        {
+          "label": "kaitchup/Inkling-2-Mini-chimachima-kaiPTQ \u00b7 Q1_0_XS",
+          "format": "kaiptq_gguf",
+          "no_emb_gb": 4.79,
+          "w_emb_gb": 4.99,
+          "score": 63.2,
+          "kv": "BF16"
+        },
+        {
+          "label": "kaitchup/Inkling-2-Mini-chimachima-kaiPTQ \u00b7 Q1_0_S",
+          "format": "kaiptq_gguf",
+          "no_emb_gb": 4.99,
+          "w_emb_gb": 5.91,
+          "score": 66.8,
+          "kv": "BF16"
+        },
+        {
+          "label": "kaitchup/Inkling-2-Mini-chimachima-kaiPTQ \u00b7 Q2_K_XXS",
+          "format": "kaiptq_gguf",
+          "no_emb_gb": 6.24,
+          "w_emb_gb": 6.49,
+          "score": 74.9,
+          "kv": "BF16"
+        },
+        {
+          "label": "kaitchup/Inkling-2-Mini-chimachima-kaiPTQ \u00b7 Q2_K_S",
+          "format": "kaiptq_gguf",
+          "no_emb_gb": 7.74,
+          "w_emb_gb": 7.99,
+          "score": 88.6,
+          "kv": "BF16"
+        },
+        {
+          "label": "kaitchup/Inkling-2-Mini-chimachima-kaiPTQ \u00b7 Q3_K_S",
+          "format": "kaiptq_gguf",
+          "no_emb_gb": 9.74,
+          "w_emb_gb": 9.99,
+          "score": 92.1,
+          "kv": "BF16"
+        },
+        {
+          "label": "turboderp/Inkling-2-Mini-exl3 \u00b7 3.10bpw",
+          "format": "exl3",
+          "no_emb_gb": 10.46,
+          "w_emb_gb": 10.81,
+          "score": 96.1,
+          "kv": "BF16"
+        },
+        {
+          "label": "kaitchup/Inkling-2-Mini-chimachima-kaiPTQ \u00b7 Q3_K_M",
+          "format": "kaiptq_gguf",
+          "no_emb_gb": 11.67,
+          "w_emb_gb": 11.99,
+          "score": 97.1,
+          "kv": "BF16"
+        },
+        {
+          "label": "turboderp/Inkling-2-Mini-exl3 \u00b7 4.10bpw",
+          "format": "exl3",
+          "no_emb_gb": 13.69,
+          "w_emb_gb": 14.04,
+          "score": 97.9,
+          "kv": "BF16"
+        },
+        {
+          "label": "unsloth/Inkling-2-Mini-GGUF \u00b7 UD-IQ4_XS",
+          "format": "gguf",
+          "no_emb_gb": 15.23,
+          "w_emb_gb": 15.72,
+          "score": 98.2,
+          "kv": "BF16"
+        },
+        {
+          "label": "unsloth/Inkling-2-Mini-GGUF \u00b7 UD-Q4_K_M",
+          "format": "gguf",
+          "no_emb_gb": 16.11,
+          "w_emb_gb": 16.6,
+          "score": 98.3,
+          "kv": "BF16"
+        },
+        {
+          "label": "unsloth/Inkling-2-Mini-GGUF \u00b7 UD-Q8_K_XL",
+          "format": "gguf",
+          "no_emb_gb": 21.93,
+          "w_emb_gb": 22.86,
+          "score": 98.4,
+          "kv": "BF16"
+        }
+      ],
+      "stock_vllm_legacy": []
+    },
+    "mistral-5-nano": {
+      "display_name": "Mistral 5 Nano",
+      "reference_repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "bf16_no_emb_gb": 191.2,
+      "score_ceiling": 99.2,
+      "residual_sigma": 3.003,
+      "frank": {
+        "nl": {
+          "model_slug": "mistral-5-nano",
+          "effective_bpw": 4.33,
+          "no_emb_gb": 51.8,
+          "score": 98.41,
+          "est_lo": 94.84,
+          "est_hi": 100.0,
+          "size_curve_score": 99.14,
+          "distortion_curve_score": 97.52,
+          "nearest_pareto_label": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF \u00b7 MXFP4",
+          "nearest_pareto_gb": 52.51,
+          "nearest_pareto_score": 99.2,
+          "delta_vs_pareto_at_size": -0.73,
+          "kl_mnat": 16.5,
+          "delta_ppl_pct": 0.45,
+          "tier": "nl",
+          "tier_label": "Frank nl/ (NVFP4 + Law-5 GDP/DSA/FP32 spine)",
+          "source": "m1_mixed_rate_projection"
+        },
+        "compact": {
+          "model_slug": "mistral-5-nano",
+          "effective_bpw": 3.08,
+          "no_emb_gb": 36.85,
+          "score": 93.87,
+          "est_lo": 90.73,
+          "est_hi": 97.02,
+          "size_curve_score": 93.69,
+          "distortion_curve_score": 94.1,
+          "nearest_pareto_label": "turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 \u00b7 sc_3.12bpw",
+          "nearest_pareto_gb": 37.3,
+          "nearest_pareto_score": 94.5,
+          "delta_vs_pareto_at_size": 0.18,
+          "kl_mnat": 42.0,
+          "delta_ppl_pct": 1.45,
+          "tier": "compact",
+          "tier_label": "Frank compact/ (Mode-C n16=44 + top-2 NVFP4 + SVD)",
+          "source": "m1_mixed_rate_projection"
+        },
+        "q2": {
+          "model_slug": "mistral-5-nano",
+          "effective_bpw": 2.15,
+          "no_emb_gb": 25.69,
+          "score": 82.86,
+          "est_lo": 75.44,
+          "est_hi": 90.27,
+          "size_curve_score": 77.19,
+          "distortion_curve_score": 89.79,
+          "nearest_pareto_label": "turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 \u00b7 sc_2.12bpw",
+          "nearest_pareto_gb": 25.51,
+          "nearest_pareto_score": 75.6,
+          "delta_vs_pareto_at_size": 5.67,
+          "kl_mnat": 78.0,
+          "delta_ppl_pct": 2.4,
+          "tier": "q2",
+          "tier_label": "Frank q2/ (Mode-C n16=28..36 + top-1 NVFP4 + SVD, 32GB in-VRAM)",
+          "source": "m1_q2_in_vram_projection"
+        }
+      },
+      "pareto_frontier": [
+        {
+          "label": "Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-1.75bpw",
+          "format": "sushi-stq",
+          "no_emb_gb": 24.25,
+          "w_emb_gb": 25.06,
+          "score": 56.1,
+          "kv": "FP8-MLA"
+        },
+        {
+          "label": "turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 \u00b7 sc_2.12bpw",
+          "format": "exl3",
+          "no_emb_gb": 25.51,
+          "w_emb_gb": 26.12,
+          "score": 75.6,
+          "kv": "FP8-MLA"
+        },
+        {
+          "label": "agentionai/NemoChonk-Nano-95B-A7B-Preview-Gyro-GGUF \u00b7 M-Fast",
+          "format": "gyro-gguf",
+          "no_emb_gb": 26.75,
+          "w_emb_gb": 27.41,
+          "score": 83.2,
+          "kv": "FP8-MLA"
+        },
+        {
+          "label": "kaitchup/NemoChonk-Nano-95B-A7B-Preview-chimachima-kaiPTQ",
+          "format": "gguf",
+          "no_emb_gb": 29.48,
+          "w_emb_gb": 31.09,
+          "score": 83.3,
+          "kv": "FP8-MLA"
+        },
+        {
+          "label": "turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 \u00b7 sc_2.60bpw",
+          "format": "exl3",
+          "no_emb_gb": 31.25,
+          "w_emb_gb": 31.86,
+          "score": 88.1,
+          "kv": "FP8-MLA"
+        },
+        {
+          "label": "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw",
+          "format": "sushi-stq",
+          "no_emb_gb": 34.92,
+          "w_emb_gb": 35.54,
+          "score": 88.6,
+          "kv": "FP8-MLA"
+        },
+        {
+          "label": "turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 \u00b7 sc_3.12bpw",
+          "format": "exl3",
+          "no_emb_gb": 37.3,
+          "w_emb_gb": 37.91,
+          "score": 94.5,
+          "kv": "FP8-MLA"
+        },
+        {
+          "label": "turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 \u00b7 sc_3.60bpw",
+          "format": "exl3",
+          "no_emb_gb": 43.04,
+          "w_emb_gb": 43.65,
+          "score": 97.4,
+          "kv": "FP8-MLA"
+        },
+        {
+          "label": "Xylolabs/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF \u00b7 Q3_K_XL",
+          "format": "gguf",
+          "no_emb_gb": 49.12,
+          "w_emb_gb": 49.78,
+          "score": 98.0,
+          "kv": "FP8-MLA"
+        },
+        {
+          "label": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF \u00b7 UD-Q3_K_XL",
+          "format": "gguf",
+          "no_emb_gb": 49.23,
+          "w_emb_gb": 49.89,
+          "score": 98.1,
+          "kv": "FP8-MLA"
+        },
+        {
+          "label": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF \u00b7 MXFP4",
+          "format": "gguf",
+          "no_emb_gb": 52.51,
+          "w_emb_gb": 53.36,
+          "score": 99.2,
+          "kv": "FP8-MLA"
+        }
+      ],
+      "stock_vllm_legacy": []
+    }
+  }
+}

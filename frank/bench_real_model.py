@@ -148,7 +148,7 @@ def discover_local_hf_model(
             # Prefer Qwen / Llama / LFM3 / StarCoder2 / moth in reasonable size range (100 MB .. 3.5 GB)
             s_lower = str(snap).lower()
             priority = 50
-            if "qwen2.5" in s_lower or "qwen3" in s_lower:
+            if "qwen2.5" in s_lower or "qwen4" in s_lower:
                 priority = 10
             elif "lfm3" in s_lower or "lfm2" in s_lower:
                 priority = 15
@@ -826,15 +826,29 @@ def benchmark_real_model(
         "lossless-max": "lossless-max",
         "frank_near_lossless": "near-lossless",
         "near-lossless": "near-lossless",
+        "frank_compact": "compact",
+        "compact": "compact",
+        "frank_q2": "q2",
+        "q2": "q2",
+        "frank_ultra_compact": "ultra-compact",
+        "ultra-compact": "ultra-compact",
+        "frank_q2_xs": "q2-xs",
+        "q2-xs": "q2-xs",
     }
 
     try:
         for method in methods:
             if method in preset_arms:
                 preset_name = preset_arms[method]
-                canonical_name = (
-                    "frank_lossless_max" if preset_name == "lossless-max" else "frank_near_lossless"
-                )
+                canonical_map = {
+                    "lossless-max": "frank_lossless_max",
+                    "near-lossless": "frank_near_lossless",
+                    "compact": "frank_compact",
+                    "q2": "frank_q2",
+                    "ultra-compact": "frank_q2",
+                    "q2-xs": "frank_q2_xs",
+                }
+                canonical_name = canonical_map[preset_name]
                 out_sub = root_tmp / canonical_name
                 q_rep = quantize_hf_model(
                     base_cpu,
@@ -963,6 +977,26 @@ def benchmark_real_model(
     }
 
 
+def format_benchmark_markdown(report: Mapping[str, Any]) -> str:
+    """Format a `benchmark_real_model` receipt into a concise Markdown comparison table."""
+    lines = [
+        f"## Frank Head-to-Head Benchmark: `{report['model']}` (`{report['device']}`, `{report['calib_mode']}`)",
+        "",
+        "| Method | Disk (MiB) | VRAM (MiB) | bpw | Mean KL (↓) | CVaR 1% TV (↓) | Top-1 (↑) | Conf. Flip (↓) | Eager (tok/s) | CG (tok/s) |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for r in report.get("results", []):
+        cg = f"{r['decode_cuda_graph_tok_s']:.1f}" if r.get("decode_cuda_graph_tok_s") is not None else "n/a"
+        lines.append(
+            f"| `{r['method']}` | {r['disk_bytes'] / (1024 ** 2):.2f} | {r['vram_bytes'] / (1024 ** 2):.2f} | "
+            f"{r['effective_bpw']:.2f} | {r['mean_kl'] * 1000.0:.2f} mnat | {r['cvar_1pct_tv']:.4f} | "
+            f"{r['top1_match_rate'] * 100:.1f}% | {r['confident_flip_rate'] * 100:.2f}% | "
+            f"{r['decode_tok_s']:.1f} | {cg} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m frank.bench_real_model",
@@ -971,12 +1005,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--model", default=None, help="Local HF model path or repo ID (auto-discovers if omitted)")
     parser.add_argument(
         "--methods",
-        default="frank_lossless_max,frank_near_lossless,frank_int4,frank_nvfp4,frank_mxfp4,rtn_int4,rtn_nvfp4,fp8",
+        default="frank_lossless_max,frank_near_lossless,frank_compact,frank_int4,frank_nvfp4,frank_mxfp4,rtn_int4,rtn_nvfp4,fp8",
         help="Comma-separated methods to evaluate serially",
     )
     parser.add_argument(
         "--preset",
-        choices=("lossless-max", "near-lossless"),
+        choices=("lossless-max", "near-lossless", "compact", "q2", "ultra-compact", "q2-xs"),
         default=None,
         help="Optional shorthand to benchmark a specific Frank quality preset against bf16_ref",
     )
@@ -989,6 +1023,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--device", default="auto")
     parser.add_argument("--dtype", choices=("bfloat16", "float16"), default="bfloat16")
     parser.add_argument("--out-json", default=None, help="Optional path to save full JSON receipt")
+    parser.add_argument("--markdown-out", default=None, help="Optional path to save Markdown comparison table")
     ns = parser.parse_args(list(argv) if argv is not None else None)
 
     model_target: Optional[Union[str, Path]] = ns.model
@@ -1049,6 +1084,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(f"Saved JSON receipt -> {p}")
+    if ns.markdown_out:
+        mp = Path(ns.markdown_out)
+        mp.parent.mkdir(parents=True, exist_ok=True)
+        mp.write_text(format_benchmark_markdown(report), encoding="utf-8")
+        print(f"Saved Markdown table -> {mp}")
     return 0
 
 

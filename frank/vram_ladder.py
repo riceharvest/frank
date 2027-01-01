@@ -58,6 +58,11 @@ BYTES_PER_PARAM: Dict[str, float] = {
     "int4": 0.5160,        # 4b uint4b8 + FP16 / 128 (4.125 bpw) + align
     "mode_c_n48": 0.3760,  # 3.008 bpw Mode-C 0x3600 slab (exact measured)
     "mode_c_n44": 0.3450,  # 2.758 bpw Mode-C 0x3600 slab (exact measured)
+    "mode_c_n36": 0.2825,  # 2.260 bpw Mode-C 0x3600 slab
+    "mode_c_n34": 0.2669,  # 2.135 bpw Mode-C 0x3600 slab
+    "mode_c_n32": 0.2512,  # 2.010 bpw Mode-C 0x3600 slab
+    "mode_c_n28": 0.2200,  # 1.760 bpw Mode-C 0x3600 slab
+    "mode_c_n24": 0.1888,  # 1.510 bpw Mode-C 0x3600 slab
     "engram_4bit": 0.5157, # GateRQ 4-bit row-quantized Engram/PLE (host mmap)
 }
 
@@ -167,11 +172,97 @@ def profile_from_hf_config(
     *,
     name: Optional[str] = None,
 ) -> ModelArchitectureProfile:
-    """Derive exact parameter & KV geometry (including SWA/GDN/PLE/vision) from any HF `config.json`."""
+    """Derive exact parameter & KV geometry (including SWA/GDN/PLE/vision/Inkling2/NemoChonk) from HF config or Mistral params.json."""
+    if "hybrid_layer_pattern" in cfg and "gdp" in cfg and isinstance(cfg.get("residual"), Mapping):
+        from .arch_adapters import MistralParamsAdapter
+
+        cfg = MistralParamsAdapter.to_hf_config_dict(cfg)
+
     text_cfg = cfg.get("text_config", cfg)
     vision_cfg = cfg.get("vision_config")
 
     model_type = str(text_cfg.get("model_type", cfg.get("model_type", "unknown"))).lower()
+    if model_type in ("nemochonk", "nemochonk_text", "mistral_5_nano"):
+        num_layers = int(text_cfg.get("num_blocks", text_cfg.get("num_hidden_layers", 40)))
+        hidden_size = int(text_cfg.get("hidden_size", 3072))
+        num_q_heads = int(text_cfg.get("num_attention_heads", 16))
+        num_kv_heads = int(text_cfg.get("num_key_value_heads", 1))
+        head_dim = int(text_cfg.get("head_dim", 256))
+        vocab_size = int(text_cfg.get("vocab_size", 262144))
+        max_ctx = int(text_cfg.get("max_position_embeddings", 262144) or 262144)
+        tie_emb = bool(text_cfg.get("tie_word_embeddings", False))
+        num_gdn_layers = int(text_cfg.get("num_gdp_layers", 32))
+        num_full_attn_layers = int(text_cfg.get("num_dsa_layers", 8))
+        num_moe_layers = int(text_cfg.get("num_moe_layers", 28))
+        num_dense_layers = int(text_cfg.get("num_dense_ffn_layers", 4))
+        num_experts = int(text_cfg.get("num_experts", text_cfg.get("moe_num_experts", 512)))
+        exp_latent = int(text_cfg.get("moe_expert_latent_dim", 768))
+        exp_hidden = int(text_cfg.get("moe_expert_hidden_dim", 4096))
+        inter_size = int(text_cfg.get("intermediate_size", 12288))
+        n_res = int(text_cfg.get("wide_residual_num_streams", 3))
+        gdp_qk_h = int(text_cfg.get("gdp_n_qk_heads", 24))
+        gdp_v_h = int(text_cfg.get("gdp_n_v_heads", 24))
+        gdp_qk_d = int(text_cfg.get("gdp_qk_head_dim", 128))
+        gdp_v_d = int(text_cfg.get("gdp_v_head_dim", 64))
+        gdp_hh = int(text_cfg.get("gdp_num_householder", 3))
+        gdp_q_dim = gdp_qk_h * gdp_qk_d
+        gdp_k_dim = gdp_qk_h * gdp_hh * gdp_qk_d
+        gdp_v_dim = gdp_v_h * gdp_hh * gdp_v_d
+        gdp_out_dim = gdp_v_h * gdp_v_d
+        gdp_params = num_gdn_layers * (
+            (gdp_q_dim + gdp_k_dim + gdp_v_dim + 2 * gdp_out_dim + gdp_v_h + gdp_v_h * gdp_hh) * hidden_size
+        )
+        attn_params = num_full_attn_layers * (2 * num_q_heads * head_dim + 2 * num_kv_heads * head_dim) * hidden_size
+        per_moe_routed = num_experts * (2 * exp_hidden * exp_latent)
+        mtp_layers = int(text_cfg.get("mtp_num_hidden_layers", 0) or 0)
+        l0_routed = per_moe_routed if num_moe_layers >= 1 else 0
+        shared_params = (num_moe_layers + mtp_layers) * (2 * exp_hidden * hidden_size)
+        dense_params = num_dense_layers * (2 * inter_size * hidden_size)
+        routed_proj_params = (num_moe_layers + mtp_layers) * (2 * exp_latent * hidden_size)
+        spine_fp8_params = gdp_params + shared_params + dense_params + routed_proj_params + l0_routed
+        interior_mlp_params = max(0, (num_moe_layers - 1 + mtp_layers) * per_moe_routed)
+        spine_fp32_params = (num_moe_layers + mtp_layers) * num_experts * hidden_size
+        dsa_nh = int(text_cfg.get("dsa_n_heads", 32) or 32)
+        dsa_hd = int(text_cfg.get("dsa_head_dim", 128) or 128)
+        spine_bf16_params = (
+            num_layers * 8 * hidden_size
+            + num_full_attn_layers * (dsa_nh * dsa_hd + dsa_hd + dsa_nh) * hidden_size
+            + num_layers * 6 * n_res
+        )
+        vision_params = 0
+        if isinstance(vision_cfg, Mapping) and vision_cfg:
+            v_h = int(vision_cfg.get("hidden_size", 1024) or 1024)
+            v_i = int(vision_cfg.get("intermediate_size", v_h * 4) or (v_h * 4))
+            v_l = int(vision_cfg.get("num_hidden_layers", vision_cfg.get("depth", 30)) or 30)
+            vision_params = v_l * (4 * v_h * v_h + 2 * v_h * v_i)
+        return ModelArchitectureProfile(
+            name=name or str(cfg.get("_name_or_path", "Mistral-5-Nano")),
+            model_type="nemochonk",
+            num_layers=num_layers,
+            num_full_attn_layers=num_full_attn_layers,
+            num_gdn_layers=num_gdn_layers,
+            hidden_size=hidden_size,
+            num_attention_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            vocab_size=vocab_size,
+            max_context=max_ctx,
+            tie_word_embeddings=tie_emb,
+            attn_params=attn_params,
+            spine_fp8_params=spine_fp8_params,
+            spine_bf16_params=spine_bf16_params,
+            spine_fp32_params=spine_fp32_params,
+            interior_mlp_params=interior_mlp_params,
+            lm_head_params=vocab_size * hidden_size,
+            embed_tokens_params=0 if tie_emb else vocab_size * hidden_size,
+            engram_ple_params=0,
+            vision_params=vision_params,
+            is_moe=True,
+            num_experts=num_experts,
+            gdn_state_elems_per_layer=gdp_v_h * gdp_qk_d * gdp_v_d,
+            compact_nvfp4_layers=2,
+        )
+
     num_layers = int(text_cfg.get("num_hidden_layers", cfg.get("num_hidden_layers", 32)))
     hidden_size = int(text_cfg.get("hidden_size", cfg.get("hidden_size", 4096)))
     num_q_heads = int(text_cfg.get("num_attention_heads", cfg.get("num_attention_heads", 32)))
@@ -179,11 +270,69 @@ def profile_from_hf_config(
     head_dim = int(text_cfg.get("head_dim", cfg.get("head_dim", hidden_size // max(1, num_q_heads))))
     vocab_size = int(text_cfg.get("vocab_size", cfg.get("vocab_size", 151936)))
     max_ctx = int(
-        text_cfg.get("max_position_embeddings", cfg.get("max_position_embeddings", 131072))
+        text_cfg.get("max_position_embeddings", text_cfg.get("model_max_length", cfg.get("max_position_embeddings", 131072)))
         or 131072
     )
     tie_emb = bool(text_cfg.get("tie_word_embeddings", cfg.get("tie_word_embeddings", False)))
-    sliding_window = int(text_cfg.get("sliding_window", cfg.get("sliding_window", 0)) or 0)
+    sliding_window = int(text_cfg.get("sliding_window", text_cfg.get("sliding_window_size", cfg.get("sliding_window", 0))) or 0)
+
+    if model_type in ("inkling2_loop", "inkling2_loop_text"):
+        local_ids = text_cfg.get("local_layer_ids") or []
+        num_swa_layers = len(local_ids) if isinstance(local_ids, list) and local_ids else max(0, num_layers - max(1, num_layers // 6))
+        num_full_attn_layers = max(0, num_layers - num_swa_layers)
+        num_gdn_layers = 0
+        d_rel = int(text_cfg.get("d_rel", 16) or 16)
+        q_dim = num_q_heads * head_dim
+        kv_dim = num_kv_heads * head_dim
+        attn_params = num_layers * (2 * q_dim + 2 * kv_dim + q_dim + num_q_heads * d_rel) * hidden_size
+        num_experts = int(text_cfg.get("n_routed_experts", text_cfg.get("num_experts", 128)) or 128)
+        inter_size = int(text_cfg.get("intermediate_size", 1152))
+        per_layer_routed = 3 * num_experts * inter_size * hidden_size
+        l0_protected = per_layer_routed if num_layers >= 1 else 0
+        interior_mlp_params = max(0, (num_layers - 1) * per_layer_routed)
+        loop_cfg = text_cfg.get("loop_config", {}) or {}
+        c_start = int(loop_cfg.get("core_start", 6) or 6)
+        c_end = int(loop_cfg.get("core_end", 18) or 18)
+        gate_rank = int(loop_cfg.get("gate_rank", 64) or 64)
+        n_loop_layers = max(0, min(num_layers, c_end) - max(0, c_start))
+        ctrl_params = n_loop_layers * 4 * (gate_rank * 2 * hidden_size + 2 * hidden_size * gate_rank)
+        spine_bf16_params = ctrl_params + num_layers * 8 * hidden_size
+        spine_fp32_params = num_layers * num_experts * hidden_size + num_layers * 2 * hidden_size
+        vision_params = 0
+        if isinstance(vision_cfg, Mapping) and vision_cfg:
+            v_h = int(vision_cfg.get("hidden_size", 1024) or 1024)
+            v_i = int(round(v_h * float(vision_cfg.get("mlp_ratio", 4.0) or 4.0)))
+            v_l = int(vision_cfg.get("num_hidden_layers", 23) or 23)
+            proj_h = int(vision_cfg.get("projection_hidden_dim", 4096) or 4096)
+            vision_params = v_l * (4 * v_h * v_h + 2 * v_h * v_i) + v_h * proj_h + proj_h * hidden_size
+        return ModelArchitectureProfile(
+            name=name or str(cfg.get("_name_or_path", "Inkling-2-Mini")),
+            model_type="inkling2_loop",
+            num_layers=num_layers,
+            num_full_attn_layers=num_full_attn_layers,
+            num_gdn_layers=0,
+            hidden_size=hidden_size,
+            num_attention_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            vocab_size=vocab_size,
+            max_context=max_ctx,
+            tie_word_embeddings=tie_emb,
+            attn_params=attn_params,
+            spine_fp8_params=l0_protected,
+            spine_bf16_params=spine_bf16_params,
+            spine_fp32_params=spine_fp32_params,
+            interior_mlp_params=interior_mlp_params,
+            lm_head_params=vocab_size * hidden_size,
+            embed_tokens_params=0 if tie_emb else vocab_size * hidden_size,
+            engram_ple_params=0,
+            vision_params=vision_params,
+            is_moe=True,
+            num_experts=num_experts,
+            num_swa_layers=num_swa_layers,
+            sliding_window=sliding_window,
+            compact_nvfp4_layers=3,
+        )
 
     # Exact layer split: linear/GDN vs sliding-window attention (SWA) vs full softmax attention
     layer_types = text_cfg.get("layer_types")
@@ -201,7 +350,7 @@ def profile_from_hf_config(
         full_interval = int(text_cfg.get("full_attention_interval", 0) or 0)
         swa_pattern = int(text_cfg.get("sliding_window_pattern", 0) or 0)
         use_swa = bool(text_cfg.get("use_sliding_window", False))
-        if full_interval > 1 and any(k in model_type for k in ("qwen3_5", "qwen4", "gdn", "mamba", "jamba")):
+        if full_interval > 1 and any(k in model_type for k in ("qwen4", "gdn", "mamba", "jamba")):
             num_full_attn_layers = max(1, num_layers // full_interval)
             num_gdn_layers = num_layers - num_full_attn_layers
         elif sliding_window > 0 and swa_pattern > 1:
@@ -224,7 +373,7 @@ def profile_from_hf_config(
     is_muse = "muse" in model_type
     has_q_gate_in_qproj = (
         bool(text_cfg.get("attn_output_gate", False))
-        or ("qwen3_5" in model_type or "qwen4" in model_type)
+        or ("qwen4" in model_type)
     )
     q_mult = 2 if has_q_gate_in_qproj else 1
     attn_per_layer = (q_mult * q_dim + 2 * kv_dim + q_dim) * hidden_size
@@ -376,7 +525,7 @@ def profile_from_hf_config(
 
 
 def load_model_profile(model_or_config: str | Path | Mapping[str, Any]) -> ModelArchitectureProfile:
-    """Load a `ModelArchitectureProfile` from a config dict, local dir/config.json, built-in key, or HF repo ID."""
+    """Load a `ModelArchitectureProfile` from a config dict, local dir (config.json or params.json), built-in key, or HF repo ID."""
     if isinstance(model_or_config, ModelArchitectureProfile):
         return model_or_config
     if isinstance(model_or_config, Mapping):
@@ -385,18 +534,36 @@ def load_model_profile(model_or_config: str | Path | Mapping[str, Any]) -> Model
     if s.lower() in BUILTIN_MODEL_PROFILES:
         return BUILTIN_MODEL_PROFILES[s.lower()]
     p = Path(s)
-    if p.is_dir() and (p / "config.json").is_file():
-        cfg = json.loads((p / "config.json").read_text(encoding="utf-8"))
-        return profile_from_hf_config(cfg, name=p.name)
+    if p.is_dir():
+        if (p / "params.json").is_file() and not (p / "config.json").is_file():
+            from .arch_adapters import MistralParamsAdapter
+
+            cfg = MistralParamsAdapter.to_hf_config_dict(p / "params.json")
+            return profile_from_hf_config(cfg, name=p.name)
+        if (p / "config.json").is_file():
+            cfg = json.loads((p / "config.json").read_text(encoding="utf-8"))
+            return profile_from_hf_config(cfg, name=p.name)
+        if (p / "params.json").is_file():
+            from .arch_adapters import MistralParamsAdapter
+
+            cfg = MistralParamsAdapter.to_hf_config_dict(p / "params.json")
+            return profile_from_hf_config(cfg, name=p.name)
     if p.is_file() and p.suffix == ".json":
         cfg = json.loads(p.read_text(encoding="utf-8"))
         return profile_from_hf_config(cfg, name=p.parent.name or p.stem)
-    # Fallback: fetch config.json from HuggingFace Hub (tiny <20 KB JSON, no weights!)
+    # Fallback: fetch config.json (or params.json for Mistral native checkpoints) from HuggingFace Hub
     from huggingface_hub import hf_hub_download
 
-    cfg_path = hf_hub_download(repo_id=s, filename="config.json")
-    cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
-    return profile_from_hf_config(cfg, name=s)
+    try:
+        cfg_path = hf_hub_download(repo_id=s, filename="config.json")
+        cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+        return profile_from_hf_config(cfg, name=s)
+    except Exception:
+        from .arch_adapters import MistralParamsAdapter
+
+        params_path = hf_hub_download(repo_id=s, filename="params.json")
+        cfg = MistralParamsAdapter.to_hf_config_dict(params_path)
+        return profile_from_hf_config(cfg, name=s)
 
 
 # Built-in exact profiles reconciled directly against live `nl/model.frk1` headers.
@@ -471,6 +638,72 @@ BUILTIN_MODEL_PROFILES: Dict[str, ModelArchitectureProfile] = {
         compensator_rank_scale=0.625,
         gdn_state_elems_per_layer=0,
         compact_nvfp4_layers=0,
+    ),
+    "inkling-2-mini": ModelArchitectureProfile(
+        name="thinkingmachines/Inkling-2-Mini",
+        model_type="inkling2_loop",
+        num_layers=24,
+        num_full_attn_layers=4,
+        num_swa_layers=20,
+        sliding_window=1024,
+        num_gdn_layers=0,
+        hidden_size=2304,
+        num_attention_heads=24,
+        num_kv_heads=8,
+        head_dim=128,
+        vocab_size=201024,
+        max_context=1048576,
+        tie_word_embeddings=False,
+        attn_params=644_087_808,
+        spine_fp8_params=1_019_215_872,         # L0 MoE Law-5 spine
+        spine_bf16_params=38_555_136,           # 3x loop controllers + norms + sconv + router weights
+        spine_fp32_params=242_688,              # attn_res + middle_cycle_cross_pass + gate.bias
+        interior_mlp_params=23_441_965_056,     # 23L x 128 experts MoE
+        lm_head_params=201024 * 2304,
+        embed_tokens_params=201024 * 2304,
+        engram_ple_params=0,
+        vision_params=318_256_128,
+        is_moe=True,
+        num_experts=128,
+        compensable_linear_count=0,
+        compensable_avg_n_plus_k=0,
+        compensator_rank_scale=1.0,
+        gdn_state_elems_per_layer=0,
+        compact_nvfp4_layers=3,
+    ),
+    "mistral-5-nano": ModelArchitectureProfile(
+        name="mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        model_type="nemochonk",
+        num_layers=40,
+        num_full_attn_layers=8,
+        num_swa_layers=0,
+        sliding_window=0,
+        num_gdn_layers=32,
+        hidden_size=3072,
+        num_attention_heads=16,
+        num_kv_heads=1,
+        head_dim=256,
+        vocab_size=262144,
+        max_context=262144,
+        tie_word_embeddings=False,
+        attn_params=213_909_504,
+        # 32L GDP (1.972B) + 29L shared experts (0.730B) + 4L dense (0.302B) + 29L routed proj (0.137B) + L0 MoE (3.221B)
+        spine_fp8_params=6_362_234_880,
+        spine_bf16_params=80_000_000,
+        spine_fp32_params=45_613_056,
+        # 27 interior MoE layers + 1 MTP MoE layer x 512 experts
+        interior_mlp_params=28 * 512 * 2 * 4096 * 768,
+        lm_head_params=262144 * 3072,
+        embed_tokens_params=262144 * 3072,
+        engram_ple_params=0,
+        vision_params=450_000_000,
+        is_moe=True,
+        num_experts=512,
+        compensable_linear_count=0,
+        compensable_avg_n_plus_k=0,
+        compensator_rank_scale=1.0,
+        gdn_state_elems_per_layer=24 * 128 * 64,
+        compact_nvfp4_layers=2,
     ),
 }
 
@@ -573,6 +806,9 @@ class _WeightRegime:
     quality_score: float
     marlin_pure: bool
     requires_compact_kernel: bool
+    compact_nvfp4_layers_cap: Optional[int] = None
+    quantize_embed_vision: bool = False
+    dense_edge_codec: str = "fp8"
 
 
 # Strictly downward-only regimes from the `nl` ceiling (ZERO upward FP8/lossless-max regimes!).
@@ -610,6 +846,46 @@ _WEIGHT_REGIMES: Tuple[_WeightRegime, ...] = (
         quality_score=0.870,
         marlin_pure=False,
         requires_compact_kernel=True,
+    ),
+    _WeightRegime(
+        name="q2",
+        artifact_name="q2",
+        preset="q2",
+        base_mode="nvfp4",
+        attn_precision="nvfp4",
+        interior_codec_moe="mode_c_n32",
+        interior_codec_dense="mode_c_n32",
+        spine_codec="fp8",
+        lm_head_policy="no_mode_c_tail",
+        allow_cold_mode_c=True,
+        cold_mode_c_n16_moe=32,
+        cold_mode_c_n16_dense=32,
+        quality_score=0.770,
+        marlin_pure=False,
+        requires_compact_kernel=True,
+        compact_nvfp4_layers_cap=1,
+        quantize_embed_vision=True,
+        dense_edge_codec="fp8",
+    ),
+    _WeightRegime(
+        name="q2-xs",
+        artifact_name="q2-xs",
+        preset="q2-xs",
+        base_mode="nvfp4",
+        attn_precision="nvfp4",
+        interior_codec_moe="mode_c_n28",
+        interior_codec_dense="mode_c_n24",
+        spine_codec="fp8",
+        lm_head_policy="no_mode_c_tail",
+        allow_cold_mode_c=True,
+        cold_mode_c_n16_moe=28,
+        cold_mode_c_n16_dense=24,
+        quality_score=0.690,
+        marlin_pure=False,
+        requires_compact_kernel=True,
+        compact_nvfp4_layers_cap=0,
+        quantize_embed_vision=True,
+        dense_edge_codec="nvfp4",
     ),
 )
 
@@ -717,7 +993,12 @@ def _interior_codec_bpp(profile: ModelArchitectureProfile, regime: _WeightRegime
         if codec.startswith("mode_c"):
             # Layer-wise hybrid 3D MoE: `compact_nvfp4_layers` stay NVFP4 + remaining layers Mode-C
             routed_layers = max(1.0, float(profile.num_layers) - 0.5)
-            nv_layers = min(max(0, int(profile.compact_nvfp4_layers)), max(0, int(profile.num_layers) - 2))
+            cap = (
+                profile.compact_nvfp4_layers
+                if regime.compact_nvfp4_layers_cap is None
+                else min(int(profile.compact_nvfp4_layers), int(regime.compact_nvfp4_layers_cap))
+            )
+            nv_layers = min(max(0, int(cap)), max(0, int(profile.num_layers) - 2))
             nv_frac = min(0.5, float(nv_layers) / routed_layers)
             return nv_frac * BYTES_PER_PARAM["nvfp4"] + (1.0 - nv_frac) * BYTES_PER_PARAM[codec]
         return BYTES_PER_PARAM[codec]
@@ -742,15 +1023,20 @@ def _compute_gpu_weight_bytes(
 
     attn_bpp = BYTES_PER_PARAM.get(regime.attn_precision, BYTES_PER_PARAM[regime.base_mode])
     attn_b = int(round(profile.attn_params * attn_bpp))
+    spine_fp8_codec = (
+        regime.dense_edge_codec
+        if (not profile.is_moe and profile.num_gdn_layers == 0)
+        else regime.spine_codec
+    )
     spine_b = (
-        int(round(profile.spine_fp8_params * BYTES_PER_PARAM[regime.spine_codec]))
+        int(round(profile.spine_fp8_params * BYTES_PER_PARAM[spine_fp8_codec]))
         + int(round(profile.spine_bf16_params * BYTES_PER_PARAM["bf16"]))
         + int(round(profile.spine_fp32_params * BYTES_PER_PARAM["fp32"]))
     )
     interior_b = int(round(profile.interior_mlp_params * eff_int_bpp * gpu_int_frac))
     lm_head_b = compute_lm_head_bytes(profile, regime.lm_head_policy, lm_head_mode=lm_head_mode)
-    # Real FRK1 stores untied `embed_tokens` and `vision` as raw BF16!
-    embed_b = 0 if offload_embed_tokens else int(round(profile.embed_tokens_params * BYTES_PER_PARAM["bf16"]))
+    embed_bpp = BYTES_PER_PARAM["nvfp4"] if regime.quantize_embed_vision else BYTES_PER_PARAM["bf16"]
+    embed_b = 0 if offload_embed_tokens else int(round(profile.embed_tokens_params * embed_bpp))
     comp_gpu = _compensator_bytes(profile, compensator_rank)
 
     # Dense runtime layer CPU offload (`FRANK_CPU_OFFLOAD_LAYERS`): offloads whole decoder layers
@@ -764,7 +1050,8 @@ def _compute_gpu_weight_bytes(
     else:
         lm_weights_gpu = attn_b + spine_b + interior_b + lm_head_b + embed_b
 
-    vision_gpu = 0 if offload_vision else int(round(profile.vision_params * BYTES_PER_PARAM["bf16"]))
+    vis_bpp = BYTES_PER_PARAM["nvfp4"] if regime.quantize_embed_vision else BYTES_PER_PARAM["bf16"]
+    vision_gpu = 0 if offload_vision else int(round(profile.vision_params * vis_bpp))
     ple_total = int(round(profile.engram_ple_params * BYTES_PER_PARAM["engram_4bit"]))
     ple_gpu = 0 if offload_engram_ple else ple_total
     ple_host = ple_total if offload_engram_ple else 0
@@ -857,6 +1144,21 @@ def _compact_savings_gib(
     return float((nl_w + nl_c) - (cmp_w + cmp_c)) / float(GIB)
 
 
+def _nl_lm_core_gib(profile: ModelArchitectureProfile, *, lm_head_mode: str = "zipf_native") -> float:
+    nl_reg = _WEIGHT_REGIMES[0]
+    rank = 64 if (not profile.is_moe and profile.compensable_linear_count > 0) else 0
+    nl_w, nl_c, _, _, _ = _compute_gpu_weight_bytes(
+        profile,
+        nl_reg,
+        offload_engram_ple=(profile.engram_ple_params > 0),
+        offload_vision=(profile.vision_params > 0),
+        offload_embed_tokens=(profile.embed_tokens_params > 0),
+        lm_head_mode=lm_head_mode,
+        compensator_rank=rank,
+    )
+    return float(nl_w + nl_c) / float(GIB)
+
+
 def plan_vram_tier(
     profile: ModelArchitectureProfile,
     vram_gb: float,
@@ -876,8 +1178,8 @@ def plan_vram_tier(
     runtime_headroom_gib: Optional[float] = None,
     gpu_memory_utilization: float = 0.90,
     lm_head_mode: str = "zipf_native",
-    shippable_only: bool = True,
-    compact_min_savings_gib: float = ARTIFACT_DEDUP_MIN_SAVINGS_GIB,
+    shippable_only: bool = False,
+    compact_min_savings_gib: Optional[float] = None,
 ) -> VRAMTierRecipe:
     """Solve the downward-only Frank + ManifoldKV + offload recipe for one GPU VRAM bracket.
 
@@ -920,10 +1222,23 @@ def plan_vram_tier(
     )
     emb_opts = [False, True] if (allow_embed_offload and profile.embed_tokens_params > 0) else [False]
 
-    nl_reg, compact_reg = _WEIGHT_REGIMES[0], _WEIGHT_REGIMES[1]
+    nl_reg, compact_reg, q2_reg, q2_xs_reg = _WEIGHT_REGIMES[0], _WEIGHT_REGIMES[1], _WEIGHT_REGIMES[2], _WEIGHT_REGIMES[3]
     compact_saves = _compact_savings_gib(profile, lm_head_mode=lm_head_mode)
-    # Compact is eligible only when `shippable_only=False` and it saves >= 2.5 GiB (real bracket cross)
-    compact_eligible = (not shippable_only) and (compact_saves >= float(compact_min_savings_gib))
+    if compact_min_savings_gib is None:
+        nl_core_gib = _nl_lm_core_gib(profile, lm_head_mode=lm_head_mode)
+        eff_min_savings = 0.9 if nl_core_gib < 15.0 else ARTIFACT_DEDUP_MIN_SAVINGS_GIB
+    else:
+        eff_min_savings = float(compact_min_savings_gib)
+    # Compact is eligible when `shippable_only=False` and it saves >= threshold;
+    # Q2 / Q2-XS pure-VRAM tiers are always eligible when `shippable_only=False` so lower VRAM
+    # brackets step down in bpw BEFORE ever falling back to CPU/MoE offload.
+    compact_eligible = (not shippable_only) and (compact_saves >= eff_min_savings)
+    q2_eligible = not shippable_only
+    eligible_regimes: List[_WeightRegime] = [nl_reg]
+    if compact_eligible:
+        eligible_regimes.append(compact_reg)
+    if q2_eligible:
+        eligible_regimes.extend([q2_reg, q2_xs_reg])
 
     def _pick_comp_rank(reg: _WeightRegime, max_budget: int) -> Tuple[int, int]:
         if profile.is_moe or profile.compensable_linear_count <= 0:
@@ -1016,17 +1331,18 @@ def plan_vram_tier(
                             )
         return found
 
-    # Step 1: Always try `nl` pure VRAM first (strict downward-only from `nl` ceiling!)
-    best_cfg = _search_pure_vram(nl_reg)
+    # Step 1 & Step 2: Strictly downward pure-VRAM ladder (`nl -> compact -> q2 -> q2-xs`)
+    # before ever considering CPU/host offload!
+    best_cfg = None
+    for cand_reg in eligible_regimes:
+        best_cfg = _search_pure_vram(cand_reg)
+        if best_cfg is not None:
+            break
 
-    # Step 2: If `nl` does not fit pure VRAM, try downward `compact` pure VRAM (if eligible)
-    if best_cfg is None and compact_eligible:
-        best_cfg = _search_pure_vram(compact_reg)
-
-    # Step 3: Tight brackets (12 GB / 8 GB, or 16 GB under `shippable_only=True`):
-    # Honest runtime offload — NEVER crush weights below 3.0 bpw dense / 2.5 bpw MoE!
+    # Step 3: Explicit fallback offload ONLY when the model physically exceeds VRAM even at
+    # the lowest eligible quantization tier (`q2-xs`, or `nl` when `shippable_only=True`).
     if best_cfg is None and profile.is_moe and allow_cold_moe_cpu_offload:
-        reg_off = compact_reg if compact_eligible else nl_reg
+        reg_off = eligible_regimes[-1]
         o_ple = ple_opts[0] if len(ple_opts) == 1 else (profile.engram_ple_params > 0)
         o_vis = vis_opts[-1]  # offload vision first
         o_emb = emb_opts[-1]  # offload untied embed_tokens first
@@ -1097,7 +1413,7 @@ def plan_vram_tier(
                 )
 
     if best_cfg is None and (not profile.is_moe) and allow_dense_cpu_offload and profile.num_layers > 1:
-        reg_off = compact_reg if compact_eligible else nl_reg
+        reg_off = eligible_regimes[-1]
         o_ple = ple_opts[0] if len(ple_opts) == 1 else (profile.engram_ple_params > 0)
         o_vis = vis_opts[-1]
         o_emb = emb_opts[-1]
@@ -1327,8 +1643,16 @@ def plan_vram_tier(
     ]
     if kv_name != "bf16":
         xe_parts.append(f"--kv-cache-dtype {kv_name}")
+    is_nemochonk = profile.model_type in ("nemochonk", "nemochonk_text", "mistral_5_nano")
     if profile.is_moe and moe_cache_slots > 0:
-        xe_parts.append(f"--moe-cache-slots {moe_cache_slots}")
+        if is_nemochonk:
+            routed_total_gib = (profile.interior_mlp_params * _interior_codec_bpp(profile, reg)) / float(GIB)
+            cold_host_gib = routed_total_gib * float(moe_off)
+            # Cap host MoE buffer strictly below 62 GiB host RAM (leaving headroom for OS/runtime)
+            moe_host_gb = max(4, min(48, int(math.ceil(cold_host_gib + 2.0))))
+            xe_parts.append(f"--expert-vram-slots {moe_cache_slots} --moe-cpu-cold auto --moe-host-gb {moe_host_gb}")
+        else:
+            xe_parts.append(f"--moe-cache-slots {moe_cache_slots}")
     if (not profile.is_moe) and dense_off_layers > 0:
         xe_parts.append(f"--cpu-offload-layers {dense_off_layers}")
     if o_vis and profile.vision_params > 0:
@@ -1364,6 +1688,8 @@ def plan_vram_tier(
         speed_tier = "hybrid_cpu_offload"
     elif reg.marlin_pure:
         speed_tier = "marlin_100pct"
+    elif reg.name in ("q2", "q2-xs"):
+        speed_tier = "q2_mode_c"
     else:
         speed_tier = "compact_mode_c"
 
@@ -1444,8 +1770,8 @@ def build_vram_ladder(
     unispec_drafter_mb: float = 48.0,
     gpu_memory_utilization: float = 0.90,
     lm_head_mode: str = "zipf_native",
-    shippable_only: bool = True,
-    compact_min_savings_gib: float = ARTIFACT_DEDUP_MIN_SAVINGS_GIB,
+    shippable_only: bool = False,
+    compact_min_savings_gib: Optional[float] = None,
 ) -> List[VRAMTierRecipe]:
     """Generate an ordered strictly-downward VRAM ladder across GPU memory tiers."""
     profile = load_model_profile(model_or_profile)
@@ -1476,9 +1802,9 @@ def build_vram_ladder(
 
 
 def deduplicate_ladder_artifacts(recipes: Sequence[VRAMTierRecipe]) -> List[VRAMTierRecipe]:
-    """Return ONLY distinct downward weight artifacts (`nl`, plus `compact` if used)."""
+    """Return ONLY distinct downward weight artifacts (`nl`, `compact`, `q2`, `q2-xs`)."""
     seen: Dict[str, VRAMTierRecipe] = {}
-    order = ("nl", "compact")
+    order = ("nl", "compact", "q2", "q2-xs")
     for r in recipes:
         if not r.feasible:
             continue
@@ -1508,9 +1834,10 @@ def build_serve_matrix(
     brackets_gb: Sequence[float] = DEFAULT_SERVE_BRACKETS_GB,
     gpu_memory_utilization: float = 0.90,
     lm_head_mode: str = "zipf_native",
-    shippable_only: bool = True,
+    shippable_only: bool = False,
     batch_size: int = 1,
     allow_manifold_kv: bool = True,
+    compact_min_savings_gib: Optional[float] = None,
 ) -> List[VRAMTierRecipe]:
     """Build the canonical 5-Bracket Serve Matrix (`32GB+ / 24GB / 16GB / 12GB / 8GB`)."""
     return build_vram_ladder(
@@ -1521,6 +1848,7 @@ def build_serve_matrix(
         gpu_memory_utilization=gpu_memory_utilization,
         lm_head_mode=lm_head_mode,
         shippable_only=shippable_only,
+        compact_min_savings_gib=compact_min_savings_gib,
     )
 
 
@@ -1692,10 +2020,10 @@ def build_hf_ladder_release(
     dtype: Any = None,
     gpu_memory_utilization: float = 0.90,
     lm_head_mode: str = "zipf_native",
-    shippable_only: bool = True,
+    shippable_only: bool = False,
     verbose: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Quantize ONLY distinct downward weight artifacts (`nl/`, plus `compact/` when eligible).
+    """Quantize ONLY distinct downward weight artifacts (`nl/`, `compact/`, `q2/`, `q2-xs/` when eligible).
 
     Never duplicates identical weight folders across GPU brackets that differ only by
     runtime flags (KV dtype, `--language-model-only`, `FRANK_OFFLOAD_EMBED_TOKENS`, `moe-cache`).

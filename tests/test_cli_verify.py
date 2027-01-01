@@ -1,0 +1,368 @@
+"""Milestone M4 (R4) tests for CLI UX (`quantize --preset auto`, `ladder`, `eval`, `serve`,
+`inspect` raw Law-5 spine & Mode-C fixes, `verify` & `export_receipt.json`),
+`scripts/bench_kindex_compare.py`, `README.md` byte budget, and zero legacy references.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Dict
+
+import pytest
+import torch
+
+from frank.cli import (
+    build_export_receipt,
+    inspect_frank_dir,
+    main as frank_cli_main,
+    resolve_auto_quantize_preset,
+    run_verify_self_test,
+    serve_main as frank_serve_main,
+    validate_export_receipt,
+    verify_frank_dir,
+)
+from frank.container import make_raw_frk1_record, save_frk1, to_frk1_record
+from frank.laws import FrankMode, NonCompositionLawError
+from frank.mode_c import quantize_mode_c
+from frank.mode_n import quantize_nvfp4
+
+
+def _write_minimal_frk1_dir(
+    out_dir: Path,
+    *,
+    router_dtype: torch.dtype = torch.float32,
+    controller_dtype: torch.dtype = torch.bfloat16,
+    shared_gate_dtype: torch.dtype = torch.bfloat16,
+    mode_c_role: str = "dense_mlp_mode_c",
+    model_type: str = "llama",
+) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(0)
+    w_n = torch.randn(64, 64, dtype=torch.float32) * 0.05
+    w_c = torch.randn(64, 64, dtype=torch.float32) * 0.05
+    q_n = quantize_nvfp4(w_n)
+    q_c = quantize_mode_c(w_c, n16=48)
+    mc_rec = to_frk1_record("model.layers.1.mlp.up_proj.weight", q_c)
+    mc_rec.extra_meta["role"] = mode_c_role
+
+    tensors: Dict[str, object] = {
+        "model.layers.1.mlp.down_proj.weight": q_n,
+        "model.layers.1.mlp.up_proj.weight": mc_rec,
+        "model.layers.0.mlp.gate.weight": make_raw_frk1_record(
+            "model.layers.0.mlp.gate.weight",
+            torch.randn(4, 64, dtype=router_dtype),
+            role="fp32_router",
+        ),
+        "model.layers.2.controllers.attn.proj.weight": make_raw_frk1_record(
+            "model.layers.2.controllers.attn.proj.weight",
+            torch.randn(16, 64, dtype=controller_dtype),
+            role="bf16_spine_protected",
+        ),
+        "model.layers.0.mlp.shared_expert_gate.weight": make_raw_frk1_record(
+            "model.layers.0.mlp.shared_expert_gate.weight",
+            torch.randn(1, 64, dtype=shared_gate_dtype),
+            role="raw",
+        ),
+    }
+    meta = {
+        "preset": "compact",
+        "mode": "MODE_N_NVFP4",
+        "calib_mode": "online",
+        "model_type": model_type,
+        "architecture": {
+            "vocab_size": 128,
+            "hidden_size": 64,
+            "num_layers": 4,
+            "num_kv_heads": 2,
+            "head_dim": 32,
+        },
+        "laws": {
+            "domain_precision": {
+                "gdn_state_dtype": "bf16",
+                "gdn_state_error_feedback": True,
+                "router_dtype": "fp32",
+                "k_proj_bias_dtype": "fp32",
+            },
+            "verify_path": {
+                "m1_act_quant": "bf16",
+                "m_verify_act_quant": "bf16",
+                "m_verify_max": 16,
+                "is_native_qat_checkpoint": False,
+            },
+            "r141_prefill": {
+                "k_dim": 64,
+                "rotated_a8_prefill": False,
+                "act_quant_group_size": 128,
+                "in_scales_dtype": "fp16",
+            },
+        },
+    }
+    save_frk1(out_dir / "model.frk1", tensors, metadata=meta)
+
+
+def test_inspect_frank_dir_raw_law5_spine_and_mode_c_roles(tmp_path: Path):
+    # 1. Valid raw FP32 router + BF16 controller + BF16 shared_expert_gate + dense_mlp_mode_c
+    good_dir = tmp_path / "good_dense_mc"
+    _write_minimal_frk1_dir(good_dir, mode_c_role="dense_mlp_mode_c")
+    insp = inspect_frank_dir(good_dir)
+    assert insp["sha256_verified"] is True
+    assert insp["all_6_laws_verified"] is True
+    assert insp["law5_spine_verified_count"] == 2  # router + controller; shared_expert_gate is NOT falsely rejected
+
+    # 2. Cold MoE Mode-C role also passes cleanly
+    moe_dir = tmp_path / "good_moe_mc"
+    _write_minimal_frk1_dir(moe_dir, mode_c_role="cold_moe_expert")
+    assert inspect_frank_dir(moe_dir)["all_6_laws_verified"] is True
+
+    # 3. Downgraded FP32 router -> bfloat16 must be rejected by Law 5
+    bad_router = tmp_path / "bad_router"
+    _write_minimal_frk1_dir(bad_router, router_dtype=torch.bfloat16)
+    with pytest.raises(NonCompositionLawError) as exc_r:
+        inspect_frank_dir(bad_router)
+    assert exc_r.value.law_id == 5
+
+    # 4. Downgraded BF16 controller -> float16 must be rejected by Law 5
+    bad_ctrl = tmp_path / "bad_ctrl"
+    _write_minimal_frk1_dir(bad_ctrl, controller_dtype=torch.float16)
+    with pytest.raises(NonCompositionLawError) as exc_c:
+        inspect_frank_dir(bad_ctrl)
+    assert exc_c.value.law_id == 5
+
+
+def test_verify_self_test_and_dir_with_export_receipt(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    # 1. Fast offline --self-test (<5s)
+    st = run_verify_self_test()
+    assert st["ok"] is True
+    assert st["elapsed_sec"] < 5.0
+    assert len(st["laws_rejected_cleanly"]) == 6
+
+    assert frank_cli_main(["verify", "--self-test", "--json"]) == 0
+    st_out = json.loads(capsys.readouterr().out)
+    assert st_out["ok"] is True
+
+    # 2. Directory verify with valid canonical export_receipt.json
+    mdir = tmp_path / "nl"
+    _write_minimal_frk1_dir(mdir, model_type="muse_glimmer")
+    (mdir / "config.json").write_text(json.dumps({"model_type": "muse_glimmer"}), encoding="utf-8")
+
+    receipt = build_export_receipt(
+        model_id="darioooooo0o/Muse-Glimmer-1.5-30B-Frank",
+        base_model="meta-models/Muse-Glimmer-1.5-30B",
+        tiers=[
+            {
+                "tier": "nl",
+                "preset": "near-lossless",
+                "laws_verified": True,
+                "byte_accounting": {"total_counted_bytes": 1234, "effective_bpw": 5.16},
+                "kindex_estimate": {"model_slug": "glimmer-1.5-30b", "score": 97.8},
+            }
+        ],
+        root_dir=mdir,
+        file_paths=["model.frk1", "config.json"],
+    )
+    (mdir / "export_receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    v_ok = verify_frank_dir(mdir)
+    assert v_ok["ok"] is True
+    assert v_ok["export_receipt"]["sha256_verified"] is True
+    assert v_ok["one_layer_parity"]["checked"] is True
+    assert v_ok["one_layer_parity"]["law6_m1_m4_max_abs_diff"] <= 1e-4
+
+    assert frank_cli_main(["verify", str(mdir), "--json"]) == 0
+    v_cli = json.loads(capsys.readouterr().out)
+    assert v_cli["ok"] is True
+
+    # 3. Tampered config.json SHA-256 must fail verify cleanly (rc == 1)
+    (mdir / "config.json").write_text(json.dumps({"model_type": "tampered"}), encoding="utf-8")
+    assert frank_cli_main(["verify", str(mdir)]) == 1
+    _ = capsys.readouterr()
+
+
+def test_quantize_preset_auto_and_eval_and_serve_dry_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    from safetensors.torch import save_file
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    torch.manual_seed(7)
+    cfg = LlamaConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=256,
+        tie_word_embeddings=False,
+    )
+    src = tmp_path / "tiny_llama"
+    src.mkdir()
+    (src / "config.json").write_text(json.dumps(cfg.to_dict()), encoding="utf-8")
+    m = LlamaForCausalLM(cfg).eval()
+    save_file(
+        {k: v.detach().to(torch.bfloat16).contiguous() for k, v in m.state_dict().items()},
+        str(src / "model.safetensors"),
+    )
+
+    auto_res = resolve_auto_quantize_preset(src, target_vram_gb=24.0)
+    assert auto_res["arch_family"] == "dense"
+    assert auto_res["preset"] in ("near-lossless", "compact", "q2", "q2-xs")
+
+    # Tight-VRAM auto-selection across real model profiles picks q2 / q2-xs purely in-VRAM
+    assert resolve_auto_quantize_preset("muse-glimmer-30b", target_vram_gb=12.0)["preset"] == "q2"
+    assert resolve_auto_quantize_preset("muse-glimmer-30b", target_vram_gb=8.0)["preset"] == "q2-xs"
+    assert resolve_auto_quantize_preset("qwen4-35b-a3b", target_vram_gb=12.0)["preset"] == "q2-xs"
+    m5_32 = resolve_auto_quantize_preset("mistral-5-nano", target_vram_gb=32.0)
+    assert m5_32["preset"] == "q2-xs"
+    assert m5_32["in_vram_pure"] is True
+
+    out_q = tmp_path / "tiny_frk1"
+    rc_q = frank_cli_main(
+        [
+            "quantize",
+            str(src),
+            "--out",
+            str(out_q),
+            "--preset",
+            "auto",
+            "--calib-mode",
+            "online",
+            "--target-vram",
+            "24",
+            "--device",
+            "cpu",
+        ]
+    )
+    assert rc_q == 0
+    _ = capsys.readouterr()
+    assert (out_q / "model.frk1").is_file()
+
+    # `frank eval` (kindex + agentic against ref_model)
+    eval_json = tmp_path / "eval_out.json"
+    rc_e = frank_cli_main(
+        [
+            "eval",
+            str(out_q),
+            "--ref-model",
+            str(src),
+            "--suite",
+            "agentic",
+            "--turns",
+            "4",
+            "--out-json",
+            str(eval_json),
+            "--device",
+            "cpu",
+            "--json",
+        ]
+    )
+    assert rc_e == 0
+    eval_rep = json.loads(capsys.readouterr().out)
+    assert eval_rep["sha256_verified"] is True
+    assert len(eval_rep["reference_eval"]["results"]) == 2
+    assert eval_json.is_file()
+
+    # `frank serve --dry-run` (vllm & xe-serve) and `frank-serve --dry-run`
+    assert frank_cli_main(["serve", str(out_q), "--backend", "vllm", "--dry-run", "--json"]) == 0
+    s_vllm = json.loads(capsys.readouterr().out)
+    assert s_vllm["backend"] == "vllm"
+    assert "--quantization" in s_vllm["vllm_argv"]
+
+    assert frank_serve_main([str(out_q), "--backend", "vllm", "--dry-run", "--json"]) == 0
+    s_fs = json.loads(capsys.readouterr().out)
+    assert s_fs["backend"] == "vllm"
+
+    # Mistral 5 Nano params.json directory -> xe-serve must emit --expert-vram-slots (never --moe-cache-slots)
+    m5_dir = tmp_path / "m5_nano_frk"
+    m5_dir.mkdir()
+    m5_params = {
+        "dim": 3072,
+        "n_layers": 72,
+        "head_dim": 256,
+        "hidden_dim": 12288,
+        "n_heads": 16,
+        "n_kv_heads": 1,
+        "vocab_size": 262144,
+        "hybrid_layer_pattern": "M" * 32 + "*" * 8 + "E" * 28 + "-" * 4,
+        "gdp": {"n_qk_heads": 24, "n_v_heads": 24, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel": 4, "num_householder": 3},
+        "dsa": {"topk": 2048, "n_heads": 32, "head_dim": 128, "sharing": ["full"] * 72},
+        "residual": {"wide_residual": {"num_residuals": 3}},
+        "moe": {"num_experts": 512, "num_experts_per_tok": 10, "num_shared_experts": 1, "expert_latent_dim": 768, "expert_hidden_dim": 4096},
+    }
+    (m5_dir / "params.json").write_text(json.dumps(m5_params), encoding="utf-8")
+    assert frank_cli_main(["serve", str(m5_dir), "--backend", "auto", "--target-vram", "24", "--dry-run", "--json"]) == 0
+    s_m5 = json.loads(capsys.readouterr().out)
+    assert s_m5["backend"] == "xe-serve"
+    xe_str = " ".join(s_m5["xe_serve_argv"])
+    assert "--expert-vram-slots" in xe_str
+    assert "--moe-cpu-cold auto" in xe_str
+    assert "--moe-host-gb" in xe_str
+    assert "--moe-cache-slots" not in xe_str
+
+
+def test_ladder_serve_matrix_and_bench_kindex_compare(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    # 1. `frank ladder` defaults to pure-VRAM downward steps (`nl -> compact -> q2 -> q2-xs`)
+    assert frank_cli_main(["ladder", "muse-glimmer-30b", "--serve-matrix"]) == 0
+    muse_ladder = capsys.readouterr().out
+    assert "nl+svd64" in muse_ladder
+    assert "compact+svd64" in muse_ladder
+    assert "q2+svd64" in muse_ladder
+    assert "q2-xs+svd32" in muse_ladder
+
+    # `frank ladder mistral-5-nano --serve-matrix`
+    assert frank_cli_main(["ladder", "mistral-5-nano", "--serve-matrix"]) == 0
+    ladder_out = capsys.readouterr().out
+    assert "q2-xs" in ladder_out
+    assert "--expert-vram-slots" in ladder_out
+    assert "--moe-cpu-cold auto" in ladder_out
+    assert "--moe-host-gb" in ladder_out
+    assert "--moe-cache-slots" not in ladder_out
+
+    # 2. `scripts/bench_kindex_compare.py` JSON + Markdown output (including q2/)
+    from scripts.bench_kindex_compare import main as bench_cmp_main
+
+    j_out = tmp_path / "kindex_cmp.json"
+    m_out = tmp_path / "kindex_cmp.md"
+    assert bench_cmp_main(["--json-out", str(j_out), "--markdown-out", str(m_out), "--format", "table"]) == 0
+    _ = capsys.readouterr()
+    cmp_data = json.loads(j_out.read_text(encoding="utf-8"))
+    assert set(cmp_data["models"].keys()) == {
+        "glimmer-1.5-30b",
+        "qwen4-35b-a3b",
+        "inkling-2-mini",
+        "mistral-5-nano",
+    }
+    for m_entry in cmp_data["models"].values():
+        assert [t["tier"] for t in m_entry["frank_tiers"]] == ["nl", "compact", "q2"]
+    md_text = m_out.read_text(encoding="utf-8")
+    assert "EXL3" in md_text and "FITQ2" in md_text and "STQ-Basalt" in md_text and "`q2/`" in md_text
+
+
+def test_readme_size_and_zero_legacy_model_mentions():
+    root = Path(__file__).resolve().parent.parent
+    readme_bytes = (root / "README.md").read_bytes()
+    assert 15000 <= len(readme_bytes) <= 25600, f"README.md size={len(readme_bytes)} outside 15000..25600"
+
+    readme_txt = readme_bytes.decode("utf-8")
+    for nav_tok in ("Install", "Supported Models", "Quick Start", "How Frank Works", "Benchmarks", "Verification"):
+        assert nav_tok in readme_txt
+    for model_tok in ("Muse-Glimmer-1.5-30B", "Qwen4-35B-A3B", "Inkling-2-Mini", "Mistral 5 Nano"):
+        assert model_tok in readme_txt
+    assert "--expert-vram-slots" in readme_txt
+    assert "--moe-cpu-cold" in readme_txt
+    assert "--moe-host-gb" in readme_txt
+    assert "q2/" in readme_txt and "q2-xs/" in readme_txt
+    for legacy_offload_tok in ("offload=8L", "offload=20L", "offload=32L", "moe_cache=40%", "moe_cache=60%", "moe_cache=20%"):
+        assert legacy_offload_tok not in readme_txt, f"Unexpected primary offload token {legacy_offload_tok!r} in README.md"
+
+    needle = "qwen" + "3"
+    targets = [
+        root / "README.md",
+        root / "docs" / "benchmarks.md",
+        root / "docs" / "format_spec.md",
+        root / "frank" / "cli.py",
+        root / "frank" / "bench_real_model.py",
+        root / "scripts" / "bench_kindex_compare.py",
+        root / "tests" / "test_cli_verify.py",
+    ]
+    for p in targets:
+        assert p.is_file(), f"Missing deliverable {p}"
+        txt = p.read_text(encoding="utf-8").lower()
+        assert needle not in txt, f"Found forbidden legacy model mention in {p}"

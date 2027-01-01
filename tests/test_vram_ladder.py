@@ -51,7 +51,7 @@ from frank.vram_ladder import (
 def test_no_upward_regimes_or_fisher_fp8_promotion():
     forbidden = {"fp8-full", "fp8-row-marlin", "lossless-max", "balanced-mxfp4-marlin"}
     regime_names = {r.name for r in _WEIGHT_REGIMES}
-    assert regime_names == {"nl", "compact"}
+    assert regime_names == {"nl", "compact", "q2", "q2-xs"}
     assert regime_names.isdisjoint(forbidden)
 
     for key in ("qwen4-35b-a3b", "muse-glimmer-30b"):
@@ -64,9 +64,9 @@ def test_no_upward_regimes_or_fisher_fp8_promotion():
             assert len(ladder) == 8
             for r in ladder:
                 assert r.feasible is True
-                assert r.regime_name in ("nl", "compact")
-                assert r.artifact_name in ("nl", "compact")
-                assert r.preset in ("near-lossless", "compact")
+                assert r.regime_name in ("nl", "compact", "q2", "q2-xs")
+                assert r.artifact_name in ("nl", "compact", "q2", "q2-xs")
+                assert r.preset in ("near-lossless", "compact", "q2", "q2-xs")
                 assert r.fisher_fp8_frac == 0.0
                 assert r.total_gpu_gib <= r.usable_vram_gib + 1e-3
                 assert r.usable_vram_gib == pytest.approx(0.90 * r.vram_gb, abs=0.01)
@@ -281,12 +281,10 @@ def test_artifact_dedup_and_5_bracket_serve_matrix():
         arts_ship = deduplicate_ladder_artifacts(m_ship)
         assert [a.artifact_name for a in arts_ship] == ["nl"]
 
-        # shippable_only=False -> strictly 2 distinct artifacts (`nl`, `compact`), NEVER 5 copies!
-        m_all = build_serve_matrix(key, shippable_only=False)
+        # Default (shippable_only=False) steps downward cleanly: nl -> compact -> q2 -> q2-xs!
+        m_all = build_serve_matrix(key)
         arts_all = deduplicate_ladder_artifacts(m_all)
-        assert [a.artifact_name for a in arts_all] == ["nl", "compact"]
-
-        # 16GB under shippable_only=False runs pure VRAM (`compact`), 12/8GB use honest runtime offload
+        art_names = [a.artifact_name for a in arts_all]
         by_tier = {r.tier_label: r for r in m_all}
         assert by_tier["32GB"].artifact_name == "nl"
         assert by_tier["24GB"].artifact_name == "nl"
@@ -294,19 +292,27 @@ def test_artifact_dedup_and_5_bracket_serve_matrix():
         assert by_tier["16GB"].cold_moe_cpu_offload_frac == 0.0
         assert by_tier["16GB"].cpu_offload_layers == 0
 
-        if key == "qwen4-35b-a3b":
-            assert by_tier["12GB"].moe_cache_frac < 1.0 and by_tier["12GB"].moe_cache_slots > 0
-            assert by_tier["8GB"].moe_cache_frac < by_tier["12GB"].moe_cache_frac
-            assert "FRANK_MOE_CACHE_FRAC=" in by_tier["12GB"].serve_cmd
-            assert "--moe-cache-slots" in by_tier["12GB"].xe_serve_cmd
+        if key == "muse-glimmer-30b":
+            assert art_names == ["nl", "compact", "q2", "q2-xs"]
+            assert by_tier["12GB"].artifact_name == "q2"
+            assert by_tier["8GB"].artifact_name == "q2-xs"
+            for t in ("32GB", "24GB", "16GB", "12GB", "8GB"):
+                assert by_tier[t].cpu_offload_layers == 0
+                assert by_tier[t].cold_moe_cpu_offload_frac == 0.0
+                assert "--cpu-offload-layers" not in by_tier[t].xe_serve_cmd
         else:
-            assert by_tier["12GB"].cpu_offload_layers > 0
-            assert by_tier["8GB"].cpu_offload_layers > by_tier["12GB"].cpu_offload_layers
-            assert "FRANK_CPU_OFFLOAD_LAYERS=" in by_tier["12GB"].serve_cmd
-            assert "--cpu-offload-layers" in by_tier["12GB"].xe_serve_cmd
+            assert art_names == ["nl", "compact", "q2-xs"]
+            assert by_tier["12GB"].artifact_name == "q2-xs"
+            assert by_tier["12GB"].cold_moe_cpu_offload_frac == 0.0
+            assert "--moe-cache-slots" not in by_tier["12GB"].xe_serve_cmd
+            # 8 GB physically exceeds 7.20 GiB for 35.3B + GDN FP8 -> explicit fallback on q2-xs
+            assert by_tier["8GB"].artifact_name == "q2-xs"
+            assert by_tier["8GB"].moe_cache_frac < 1.0 and by_tier["8GB"].moe_cache_slots > 0
+            assert "FRANK_MOE_CACHE_FRAC=" in by_tier["8GB"].serve_cmd
+            assert "--moe-cache-slots" in by_tier["8GB"].xe_serve_cmd
 
         txt = format_serve_matrix(m_all)
-        assert "Distinct HF artifacts (2): nl/ (near-lossless), compact/ (compact)" in txt
+        assert f"Distinct HF artifacts ({len(art_names)}): nl/ (near-lossless), compact/ (compact)" in txt
         assert "vllm:" in txt and "xe-serve:" in txt
 
     # Small dense 7B model where `compact` saves < 2.5 GiB -> NEVER emits redundant `compact`!
@@ -954,4 +960,135 @@ def test_streaming_2d_expert_ranking_uses_cached_calib_over_weight_rms(tmp_path:
     assert by_name["model.layers.1.mlp.experts.1.w2.weight"]["mode"] == int(FrankMode.MODE_N_NVFP4)
     assert by_name["model.layers.1.mlp.experts.2.w2.weight"]["mode"] == int(FrankMode.MODE_C_SLAB)
     assert by_name["model.layers.1.mlp.experts.3.w2.weight"]["mode"] == int(FrankMode.MODE_C_SLAB)
+
+
+def test_builtin_inkling2_mini_and_mistral5_nano_profiles(tmp_path: Path):
+    """Verify M2 profiles and HF/params config parsers for Inkling-2-Mini and Mistral 5 Nano."""
+    assert "inkling-2-mini" in BUILTIN_MODEL_PROFILES
+    assert "mistral-5-nano" in BUILTIN_MODEL_PROFILES
+
+    ink_prof = BUILTIN_MODEL_PROFILES["inkling-2-mini"]
+    assert ink_prof.model_type == "inkling2_loop"
+    assert ink_prof.is_moe is True
+    assert ink_prof.num_layers == 24
+    assert ink_prof.num_experts == 128
+    assert ink_prof.compact_nvfp4_layers == 3
+
+    m5_prof = BUILTIN_MODEL_PROFILES["mistral-5-nano"]
+    assert m5_prof.model_type == "nemochonk"
+    assert m5_prof.is_moe is True
+    assert m5_prof.num_gdn_layers == 32
+
+    # Parse Inkling-2-Mini style config
+    ink_cfg = {
+        "model_type": "inkling2_loop",
+        "hidden_size": 2304,
+        "num_hidden_layers": 24,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "intermediate_size": 1152,
+        "vocab_size": 201024,
+        "n_routed_experts": 128,
+        "num_experts_per_tok": 8,
+        "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3, "gate_rank": 64},
+    }
+    parsed_ink = profile_from_hf_config(ink_cfg, name="Inkling-2-Mini")
+    assert parsed_ink.model_type == "inkling2_loop"
+    assert parsed_ink.num_layers == 24
+    assert parsed_ink.compact_nvfp4_layers == 3
+    assert parsed_ink.num_experts == 128
+
+    # Parse Mistral 5 Nano params.json directory without config.json
+    m5_dir = tmp_path / "m5_nano"
+    m5_dir.mkdir()
+    params = {
+        "dim": 4096,
+        "n_layers": 16,
+        "head_dim": 128,
+        "hidden_dim": 14336,
+        "n_heads": 32,
+        "n_kv_heads": 8,
+        "vocab_size": 131072,
+        "hybrid_layer_pattern": "M-*-EM-*-EM-*-EM",
+        "gdp": {"n_qk_heads": 16, "n_v_heads": 32, "qk_head_dim": 128, "v_head_dim": 128, "conv_kernel": 4, "num_householder": 2},
+        "dsa": {"topk": 2048, "n_heads": 32, "head_dim": 128, "sharing": ["full"] * 16},
+        "residual": {"wide_residual": {"num_residuals": 3}},
+        "moe": {"num_experts": 128, "num_experts_per_tok": 4, "num_shared_experts": 1, "expert_latent_dim": 256, "expert_hidden_dim": 2048},
+    }
+    (m5_dir / "params.json").write_text(json.dumps(params), encoding="utf-8")
+    loaded_m5 = load_model_profile(m5_dir)
+    assert loaded_m5.model_type == "nemochonk"
+    assert loaded_m5.is_moe is True
+    assert loaded_m5.num_gdn_layers == 4
+    assert loaded_m5.num_experts == 128
+
+
+def test_inkling2_compact_savings_override_and_mistral5_serve_matrix():
+    """Verify <15 GiB compact_min_savings_gib keeps compact/ on Inkling-2-Mini while Small-7B stays single-tier,
+    Inkling-2-Mini fits 32..8 GB ALL-GPU IN VRAM via pure-VRAM Q2/Q2-XS,
+    and Mistral 5 Nano fits 32 GB ALL-GPU IN VRAM (no --moe-cpu-cold) while <= 24 GB emits
+    --expert-vram-slots / --moe-cpu-cold auto / --moe-host-gb (never --moe-cache-slots).
+    """
+    ink_prof = BUILTIN_MODEL_PROFILES["inkling-2-mini"]
+    ladder_ink = build_vram_ladder(ink_prof)
+    arts_ink = deduplicate_ladder_artifacts(ladder_ink)
+    names_ink = {r.artifact_name for r in arts_ink}
+    # Compact must NOT be deduplicated away on <15 GiB Inkling-2-Mini, and 8 GB uses q2-xs IN VRAM
+    assert "nl" in names_ink
+    assert "compact" in names_ink
+    assert "q2-xs" in names_ink
+    for row_ink in ladder_ink:
+        if row_ink.vram_gb in (32.0, 24.0, 16.0, 12.0, 8.0):
+            assert row_ink.cold_moe_cpu_offload_frac == 0.0
+            assert row_ink.cpu_offload_layers == 0
+            assert "--moe-cache-slots" not in row_ink.xe_serve_cmd
+
+    small_prof = ModelArchitectureProfile(
+        name="Small-7B",
+        model_type="llama",
+        num_layers=32,
+        num_full_attn_layers=32,
+        num_gdn_layers=0,
+        hidden_size=4096,
+        num_attention_heads=32,
+        num_kv_heads=8,
+        head_dim=128,
+        vocab_size=32000,
+        max_context=32768,
+        attn_params=32 * 4 * 4096 * 4096,
+        interior_mlp_params=30 * 3 * 4096 * 11008,
+        spine_fp8_params=2 * 3 * 4096 * 11008,
+        lm_head_params=32000 * 4096,
+        embed_tokens_params=32000 * 4096,
+    )
+    ladder_small = build_vram_ladder(small_prof, shippable_only=False)
+    arts_small = deduplicate_ladder_artifacts(ladder_small)
+    assert [r.artifact_name for r in arts_small] == ["nl"]
+
+    m5_prof = BUILTIN_MODEL_PROFILES["mistral-5-nano"]
+    matrix = build_serve_matrix(m5_prof, brackets_gb=(8.0, 12.0, 16.0, 24.0, 32.0))
+    assert len(matrix) == 5
+    by_m5 = {r.tier_label: r for r in matrix}
+    # 32 GB (B70) MUST fit ALL-GPU IN VRAM at q2-xs with zero MoE CPU offload!
+    assert by_m5["32GB"].feasible is True
+    assert by_m5["32GB"].artifact_name == "q2-xs"
+    assert by_m5["32GB"].cold_moe_cpu_offload_frac == 0.0
+    assert "--moe-cpu-cold" not in by_m5["32GB"].xe_serve_cmd
+    assert "--moe-cache-slots" not in by_m5["32GB"].xe_serve_cmd
+
+    offloaded_checked = 0
+    for row in matrix:
+        cmd = row.xe_serve_cmd
+        assert "--moe-cache-slots" not in cmd
+        if row.feasible and row.cold_moe_cpu_offload_frac > 0:
+            assert row.vram_gb <= 24.0
+            assert "--expert-vram-slots" in cmd
+            assert "--moe-cpu-cold auto" in cmd
+            assert "--moe-host-gb" in cmd
+            host_gb_val = int(cmd.split("--moe-host-gb ")[1].split()[0])
+            assert 4 <= host_gb_val < 62
+            offloaded_checked += 1
+    assert offloaded_checked >= 3
+
 

@@ -7,6 +7,7 @@ name = "frank"
 version = "0.1.0"
 description = "Frank (FRK1): Mathematically coherent multi-regime fused weight quantization architecture"
 readme = "README.md"
+license = {file = "LICENSE"}
 requires-python = ">=3.10"
 dependencies = [
     "torch>=2.0.0",
@@ -15,7 +16,7 @@ dependencies = [
 
 [project.optional-dependencies]
 triton = ["triton>=2.1.0"]
-hf = ["transformers>=4.40.0", "safetensors>=0.4.0"]
+hf = ["transformers>=4.40.0", "safetensors>=0.4.0", "huggingface_hub>=0.23.0"]
 vllm = ["vllm>=0.10.0"]
 dev = ["pytest>=7.4.0"]
 

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Iterable, Optional, Sequence, Tuple
+import math
 import torch
 
 from .container import DEFAULT_ALIGNMENT, FRK1BlobSpec, FRK1TensorRecord
@@ -116,6 +117,35 @@ def default_zipf_importance(vocab_size: int, alpha: float = 1.05) -> torch.Tenso
     ranks = torch.arange(1, vocab_size + 1, dtype=torch.float64)
     w = ranks.pow(-float(alpha))
     return (w / w.sum()).to(torch.float32)
+
+
+def compute_no_mode_c_tail_tier_sizes(
+    vocab_size: int,
+    hidden_size: int,
+    min_effective_bpw: float = 6.0,
+    tier0_dtype: str = "fp8",
+    tier1_mode: str = "nvfp4",
+) -> Tuple[int, int]:
+    """Compute `(tier0_size, tier1_size)` with zero Mode-C rows (`tier2_size == 0`)
+    satisfying `effective_bpw >= min_effective_bpw` for `no_mode_c_tail` protection.
+    """
+    if vocab_size <= 0:
+        raise ValueError(f"vocab_size must be > 0, got {vocab_size}")
+    assert_nested_group_geometry(hidden_size, group_size=16, superblock_size=32)
+    b_t0 = (hidden_size + 4) if tier0_dtype == "fp8" else (hidden_size * 2)
+    int4_gs = 128 if (hidden_size % 128 == 0) else 32
+    b_t1 = (
+        (hidden_size // 2 + hidden_size // 16)
+        if tier1_mode == "nvfp4"
+        else (hidden_size // 2 + (hidden_size // int4_gs) * 2)
+    )
+    target_payload_bytes = (float(min_effective_bpw) * float(vocab_size * hidden_size)) / 8.0 - float(vocab_size * 8)
+    if b_t0 <= b_t1:
+        return vocab_size, 0
+    needed_t0 = math.ceil((target_payload_bytes - float(vocab_size * b_t1)) / float(b_t0 - b_t1))
+    tier0_size = max(0, min(vocab_size, int(needed_t0)))
+    tier1_size = vocab_size - tier0_size
+    return tier0_size, tier1_size
 
 
 def solve_zipf_mckp(
@@ -509,7 +539,14 @@ def quantize_zipf_mckp_vocab(
     perm = alloc.perm.to(device=weight.device)
     o0, o1, o2, o3 = alloc.tier_offsets
     w_dev = weight.device
-    compute_dev = w_dev if w_dev.type == "cuda" else (torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
+    if w_dev.type in ("cuda", "xpu"):
+        compute_dev = w_dev
+    elif torch.cuda.is_available():
+        compute_dev = torch.device("cuda")
+    elif hasattr(torch, "xpu") and torch.xpu.is_available():
+        compute_dev = torch.device("xpu")
+    else:
+        compute_dev = torch.device("cpu")
 
     # Tier 0: FP8 or BF16
     w0 = weight[perm[o0:o1]].to(device=compute_dev, dtype=torch.float32)
@@ -588,7 +625,7 @@ def quantize_zipf_mckp_vocab(
     if o3 > o2:
         p2 = perm[o2:o3]
         qc = quantize_mode_c(weight[p2].to(device="cpu", dtype=torch.float32), n16=tier2_n16)
-        if w_dev.type == "cuda":
+        if w_dev.type in ("cuda", "xpu"):
             qc = ModeCSlabTensor(
                 slab_payload=qc.slab_payload.to(w_dev),
                 row_scales=qc.row_scales.to(w_dev),

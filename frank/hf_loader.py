@@ -831,6 +831,187 @@ class FrankLinearEmbedding(nn.Module):
         return f"num_embeddings={self.num_embeddings}, embedding_dim={self.embedding_dim}, tied_to=FrankLinear"
 
 
+class FrankQuantizedEmbedding(nn.Module):
+    """Untied quantized `nn.Embedding` (e.g. `q2`/`q2-xs` NVFP4 `embed_tokens`, zero BF16 expansion).
+
+    Performs O(seq_len) row-sparse dequantization on lookup with zero host syncs
+    and zero full-vocab BF16 materialization.
+    """
+
+    def __init__(
+        self,
+        qtensor: Union[NVFP4Tensor, INT4Uint4b8Tensor, MXTensor, ModeCSlabTensor, FRK1TensorRecord],
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        super().__init__()
+        self.out_dtype = dtype
+        self.s_global: float = 1.0
+        self.group_size: int = 16
+        self.rot_seed: int = 0
+        self.mx_bits: int = 4
+        self.mode_c_n16: int = 48
+        self.mode_c_unpadded_bytes: int = 0
+        self.mode_c_slab_stride: int = 0
+        self.fp8_storage: str = "fp8_row"
+        self.fp8_block_size: Tuple[int, int] = (128, 128)
+
+        if isinstance(qtensor, NVFP4Tensor):
+            self.mode = FrankMode.MODE_N_NVFP4
+            self.num_embeddings, self.embedding_dim = int(qtensor.shape[0]), int(qtensor.shape[1])
+            self.s_global = float(qtensor.s_global)
+            self.group_size = int(qtensor.group_size)
+            self.register_buffer("w_packed", qtensor.w_packed.contiguous())
+            self.register_buffer("w_scales", qtensor.w_scales.contiguous())
+        elif isinstance(qtensor, INT4Uint4b8Tensor):
+            self.mode = FrankMode.MODE_N_INT4_G128
+            self.num_embeddings, self.embedding_dim = int(qtensor.shape[0]), int(qtensor.shape[1])
+            self.group_size = int(qtensor.group_size)
+            self.register_buffer("w_packed", qtensor.w_packed.contiguous())
+            self.register_buffer("w_scales", qtensor.w_scales.contiguous())
+        elif isinstance(qtensor, MXTensor):
+            self.mode = qtensor.mode
+            self.num_embeddings, self.embedding_dim = int(qtensor.shape[0]), int(qtensor.shape[1])
+            self.rot_seed = int(qtensor.rot_seed)
+            self.group_size = int(qtensor.group_size)
+            self.mx_bits = int(qtensor.bits)
+            self.register_buffer("w_packed", qtensor.w_packed.contiguous())
+            self.register_buffer("w_scales", qtensor.w_scales.contiguous())
+        elif isinstance(qtensor, ModeCSlabTensor):
+            self.mode = FrankMode.MODE_C_SLAB
+            self.num_embeddings, self.embedding_dim = int(qtensor.shape[-2]), int(qtensor.shape[-1])
+            self.mode_c_n16 = int(qtensor.n16)
+            self.mode_c_unpadded_bytes = int(qtensor.unpadded_expert_bytes)
+            self.mode_c_slab_stride = int(qtensor.slab_stride_bytes)
+            self.register_buffer("w_packed", qtensor.slab_payload.contiguous())
+            self.register_buffer("w_scales", qtensor.row_scales.contiguous())
+        elif isinstance(qtensor, FRK1TensorRecord) and qtensor.extra_meta.get("storage") == "fp8_row":
+            self.mode = FrankMode.FP8_BLK128
+            self.fp8_storage = "fp8_row"
+            self.num_embeddings, self.embedding_dim = int(qtensor.logical_shape[0]), int(qtensor.logical_shape[1])
+            bmap = {b.name: b.tensor for b in qtensor.blobs}
+            self.register_buffer("w_packed", bmap["w_fp8"].contiguous())
+            self.register_buffer("w_scales", bmap["w_scales"].contiguous())
+        elif isinstance(qtensor, FRK1TensorRecord) and qtensor.extra_meta.get("storage") == "fp8_block":
+            self.mode = FrankMode.FP8_BLK128
+            self.fp8_storage = "fp8_block"
+            blk = qtensor.extra_meta.get("block_size", [128, 128])
+            self.fp8_block_size = (int(blk[0]), int(blk[1]))
+            self.num_embeddings, self.embedding_dim = int(qtensor.logical_shape[0]), int(qtensor.logical_shape[1])
+            bmap = {b.name: b.tensor for b in qtensor.blobs}
+            self.register_buffer("w_packed", bmap["w_fp8"].contiguous())
+            self.register_buffer("w_scales", bmap["weight_scale_inv"].contiguous())
+        else:
+            raise TypeError(f"Unsupported qtensor for FrankQuantizedEmbedding: {type(qtensor).__name__}")
+
+        if self.w_scales.is_floating_point():
+            assert_finite_weight(self.w_scales, "w_scales")
+        self.org_vocab_size = self.num_embeddings
+        self.tp_size = 1
+
+    def counted_bytes(self) -> int:
+        total = self.w_packed.numel() * self.w_packed.element_size()
+        total += self.w_scales.numel() * self.w_scales.element_size()
+        if self.mode == FrankMode.MODE_N_NVFP4:
+            total += 4
+        return int(total)
+
+    def dequantize_weight(self, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        if self.mode == FrankMode.MODE_N_NVFP4:
+            qt = NVFP4Tensor(
+                w_packed=self.w_packed,
+                w_scales=self.w_scales,
+                s_global=self.s_global,
+                shape=(self.num_embeddings, self.embedding_dim),
+                group_size=self.group_size,
+            )
+            return dequantize_nvfp4(qt, dtype=dtype, validate=False)
+        if self.mode == FrankMode.MODE_N_INT4_G128:
+            qt_i = INT4Uint4b8Tensor(
+                w_packed=self.w_packed,
+                w_scales=self.w_scales,
+                shape=(self.num_embeddings, self.embedding_dim),
+                group_size=self.group_size,
+            )
+            return dequantize_int4_uint4b8(qt_i, dtype=dtype)
+        if self.mode in (FrankMode.MODE_M_MXFP4_H32, FrankMode.MODE_M_MXFP6_H32):
+            qt_m = MXTensor(
+                w_packed=self.w_packed,
+                w_scales=self.w_scales,
+                shape=(self.num_embeddings, self.embedding_dim),
+                rot_seed=self.rot_seed,
+                bits=self.mx_bits,
+                group_size=self.group_size,
+                mode=self.mode,
+            )
+            return dequantize_mx(qt_m, dtype=dtype, undo_rotation=True, validate=False)
+        if self.mode == FrankMode.MODE_C_SLAB:
+            qt_c = ModeCSlabTensor(
+                slab_payload=self.w_packed,
+                row_scales=self.w_scales,
+                shape=(self.num_embeddings, self.embedding_dim),
+                n16=self.mode_c_n16,
+                unpadded_expert_bytes=self.mode_c_unpadded_bytes,
+                slab_stride_bytes=self.mode_c_slab_stride,
+            )
+            return dequantize_mode_c(qt_c, dtype=dtype)
+        if self.fp8_storage == "fp8_block":
+            from .hf_quantize import dequantize_native_fp8_block
+
+            return dequantize_native_fp8_block(
+                self.w_packed.view(torch.float8_e4m3fn),
+                self.w_scales,
+                block_size=self.fp8_block_size,
+                dtype=dtype,
+            )
+        return _dequantize_signed_e4m3_rows(self.w_packed, self.w_scales).to(dtype)
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        orig_shape = input_ids.shape
+        out_dev = input_ids.device
+        if input_ids.numel() == 0:
+            return torch.empty((*orig_shape, self.embedding_dim), device=out_dev, dtype=self.out_dtype)
+
+        flat_w = input_ids.reshape(-1).to(device=self.w_packed.device, dtype=torch.long)
+        valid = (flat_w >= 0) & (flat_w < self.num_embeddings)
+        safe_idx = flat_w.clamp(0, max(0, self.num_embeddings - 1))
+
+        if self.mode == FrankMode.MODE_N_NVFP4:
+            sub = NVFP4Tensor(
+                w_packed=self.w_packed[safe_idx],
+                w_scales=self.w_scales[safe_idx],
+                s_global=self.s_global,
+                shape=(int(safe_idx.numel()), self.embedding_dim),
+                group_size=self.group_size,
+            )
+            rows = dequantize_nvfp4(sub, dtype=self.out_dtype, validate=False)
+        elif self.mode == FrankMode.MODE_N_INT4_G128:
+            sub_i = INT4Uint4b8Tensor(
+                w_packed=self.w_packed[safe_idx],
+                w_scales=self.w_scales[safe_idx],
+                shape=(int(safe_idx.numel()), self.embedding_dim),
+                group_size=self.group_size,
+            )
+            rows = dequantize_int4_uint4b8(sub_i, dtype=self.out_dtype)
+        elif self.mode == FrankMode.FP8_BLK128 and self.fp8_storage == "fp8_row":
+            if self.w_packed.is_cuda and triton_available(self.w_packed.device):
+                rows = fast_fp8_row_embed_lookup(
+                    safe_idx, self.w_packed, self.w_scales, self.embedding_dim, self.out_dtype
+                )
+            else:
+                rows = _dequantize_signed_e4m3_rows(self.w_packed[safe_idx], self.w_scales[safe_idx]).to(self.out_dtype)
+        else:
+            rows = self.dequantize_weight(dtype=self.out_dtype)[safe_idx]
+
+        rows = torch.where(valid.unsqueeze(-1), rows, torch.zeros_like(rows))
+        return rows.reshape(*orig_shape, self.embedding_dim).to(device=out_dev, dtype=self.out_dtype)
+
+    def extra_repr(self) -> str:
+        return (
+            f"num_embeddings={self.num_embeddings}, embedding_dim={self.embedding_dim}, "
+            f"mode={self.mode.name}"
+        )
+
+
 class FrankHostMmapEmbedding(nn.Module):
     """4-bit row-quantized Engram / PLE lookup table backed by host-OS `mmap` (0 B GPU VRAM).
 
@@ -1055,7 +1236,23 @@ def _set_module_by_name(root: nn.Module, qualname: str, new_mod: nn.Module) -> N
     parent = root
     for p in parts[:-1]:
         parent = getattr(parent, p)
+    old_mod = getattr(parent, parts[-1], None)
     setattr(parent, parts[-1], new_mod)
+    if old_mod is not None and old_mod is not new_mod:
+        for m in root.modules():
+            for k, v in list(m._modules.items()):
+                if v is old_mod:
+                    m._modules[k] = new_mod
+
+
+def _assign_param_with_aliases(root: nn.Module, mod: nn.Module, attr_name: str, new_param: nn.Parameter) -> None:
+    old_param = mod._parameters.get(attr_name)
+    mod._parameters[attr_name] = new_param
+    if old_param is not None and old_param is not new_param:
+        for m in root.modules():
+            for k, p in list(m._parameters.items()):
+                if p is old_param:
+                    m._parameters[k] = new_param
 
 
 def _get_module_by_name(root: nn.Module, qualname: str) -> nn.Module:
@@ -1175,6 +1372,245 @@ def _reinit_nonpersistent_meta_buffers(model: nn.Module, device: torch.device) -
                 mod._buffers[bname] = torch.zeros(buf.shape, dtype=buf.dtype, device=device)
 
 
+def _validate_relative_subfolder(subfolder: Optional[str]) -> Optional[str]:
+    if subfolder is None:
+        return None
+    s = str(subfolder).strip().strip("/")
+    if not s:
+        return None
+    p = Path(s)
+    if p.is_absolute() or "\\" in s or "\x00" in s or ".." in p.parts:
+        raise ValueError(f"Invalid subfolder {subfolder!r}: must be a clean relative path")
+    return s
+
+
+def _resolve_frank_source_paths(
+    model_id_or_dir: Union[str, Path],
+    *,
+    subfolder: Optional[str] = None,
+    revision: Optional[str] = None,
+    cache_dir: Optional[Union[str, Path]] = None,
+) -> Tuple[Path, Optional[Path], Optional[Path], Optional[Path], Path]:
+    """Resolve `(frk1_path, config_path, params_path, mtp_path, resolved_dir)` from local path or HF Hub repo ID."""
+    clean_sub = _validate_relative_subfolder(subfolder)
+    mdir = Path(model_id_or_dir)
+
+    if mdir.is_file() and mdir.suffix == ".frk1":
+        parent = mdir.parent
+        cfg_p = parent / "config.json"
+        par_p = parent / "params.json"
+        mtp_p = parent / "mtp.safetensors"
+        return (
+            mdir,
+            cfg_p if cfg_p.is_file() else None,
+            par_p if par_p.is_file() else None,
+            mtp_p if mtp_p.is_file() else None,
+            parent,
+        )
+
+    if mdir.is_dir():
+        mdir_res = mdir.resolve()
+        if clean_sub is not None:
+            cand_dirs = [mdir / clean_sub]
+            if mdir.name == clean_sub:
+                cand_dirs.append(mdir)
+        else:
+            cand_dirs = [mdir, mdir / "nl"]
+        chosen_dir: Optional[Path] = None
+        for cd in cand_dirs:
+            if not cd.resolve().is_relative_to(mdir_res):
+                raise ValueError(f"Subfolder {subfolder!r} escapes {mdir}")
+            if (cd / "model.frk1").is_file():
+                chosen_dir = cd
+                break
+        if chosen_dir is None:
+            raise FileNotFoundError(
+                f"FRK1 container not found in {mdir}"
+                + (f" (subfolder={clean_sub!r})" if clean_sub else "")
+            )
+        cfg_p = chosen_dir / "config.json"
+        par_p = chosen_dir / "params.json"
+        mtp_p = chosen_dir / "mtp.safetensors"
+        if not cfg_p.is_file() and not par_p.is_file():
+            raise FileNotFoundError(
+                f"Neither config.json nor params.json found in {chosen_dir}"
+            )
+        return (
+            chosen_dir / "model.frk1",
+            cfg_p if cfg_p.is_file() else None,
+            par_p if par_p.is_file() else None,
+            mtp_p if mtp_p.is_file() else None,
+            chosen_dir,
+        )
+
+    # HuggingFace Hub repo ID resolution
+    repo_id = str(model_id_or_dir)
+    try:
+        from huggingface_hub import hf_hub_download
+    except ImportError as exc:
+        raise FileNotFoundError(
+            f"Local directory {mdir} not found and huggingface_hub is unavailable to fetch {repo_id!r}"
+        ) from exc
+
+    cache_str = str(cache_dir) if cache_dir is not None else None
+    prefixes = [clean_sub] if clean_sub is not None else ["", "nl"]
+    frk1_local: Optional[Path] = None
+    resolved_prefix = ""
+    last_exc: Optional[Exception] = None
+    for pref in prefixes:
+        fname = f"{pref}/model.frk1" if pref else "model.frk1"
+        try:
+            dl = hf_hub_download(
+                repo_id=repo_id,
+                filename=fname,
+                revision=revision or None,
+                cache_dir=cache_str,
+            )
+            frk1_local = Path(dl)
+            resolved_prefix = pref
+            break
+        except Exception as exc:
+            last_exc = exc
+
+    if frk1_local is None:
+        raise FileNotFoundError(
+            f"FRK1 container not found locally at {mdir} or on HF Hub repo {repo_id!r} "
+            f"(prefixes={prefixes}, revision={revision or 'main'}): {last_exc}"
+        ) from last_exc
+
+    def _try_hub_file(name: str) -> Optional[Path]:
+        fname = f"{resolved_prefix}/{name}" if resolved_prefix else name
+        try:
+            return Path(
+                hf_hub_download(
+                    repo_id=repo_id,
+                    filename=fname,
+                    revision=revision or None,
+                    cache_dir=cache_str,
+                )
+            )
+        except Exception:
+            return None
+
+    cfg_p = _try_hub_file("config.json")
+    par_p = _try_hub_file("params.json")
+    _ = _try_hub_file("tekken.json")
+    _ = _try_hub_file("frank_manifest.json")
+    mtp_p = _try_hub_file("mtp.safetensors")
+    if cfg_p is None and par_p is None:
+        # Check root config.json / params.json if tier subfolder omitted them
+        if resolved_prefix:
+            try:
+                cfg_p = Path(
+                    hf_hub_download(
+                        repo_id=repo_id,
+                        filename="config.json",
+                        revision=revision or None,
+                        cache_dir=cache_str,
+                    )
+                )
+            except Exception:
+                pass
+    if cfg_p is None and par_p is None:
+        raise FileNotFoundError(
+            f"Neither config.json nor params.json found for HF Hub repo {repo_id!r} "
+            f"(subfolder={resolved_prefix or '.'})"
+        )
+    return (frk1_local, cfg_p, par_p, mtp_p, frk1_local.parent)
+
+
+def _dequantize_3d_moe_object(
+    obj: Any,
+    shape_3d: Tuple[int, int, int],
+    *,
+    dtype: torch.dtype,
+    device: torch.device,
+    chunk_experts: int = 32,
+) -> torch.Tensor:
+    """Chunked dequantization of stacked 3D MoE expert weights `[E, N, K]` onto `device`."""
+    e_cnt, n_out, k_in = int(shape_3d[0]), int(shape_3d[1]), int(shape_3d[2])
+    out = torch.empty((e_cnt, n_out, k_in), device=device, dtype=dtype)
+    step = max(1, int(chunk_experts))
+
+    if isinstance(obj, NVFP4Tensor):
+        wp = obj.w_packed.view(e_cnt, n_out, obj.w_packed.shape[-1])
+        ws = obj.w_scales.view(e_cnt, n_out, obj.w_scales.shape[-1])
+        for e0 in range(0, e_cnt, step):
+            e1 = min(e_cnt, e0 + step)
+            sub = NVFP4Tensor(
+                w_packed=wp[e0:e1].reshape((e1 - e0) * n_out, -1),
+                w_scales=ws[e0:e1].reshape((e1 - e0) * n_out, -1),
+                s_global=obj.s_global,
+                shape=((e1 - e0) * n_out, k_in),
+                group_size=obj.group_size,
+                superblock_size=obj.superblock_size,
+            )
+            out[e0:e1].copy_(dequantize_nvfp4(sub, dtype=dtype, validate=False).reshape(e1 - e0, n_out, k_in).to(device))
+        return out
+
+    if isinstance(obj, MXTensor):
+        wp = obj.w_packed.view(e_cnt, n_out, obj.w_packed.shape[-1])
+        ws = obj.w_scales.view(e_cnt, n_out, obj.w_scales.shape[-1])
+        for e0 in range(0, e_cnt, step):
+            e1 = min(e_cnt, e0 + step)
+            sub = MXTensor(
+                w_packed=wp[e0:e1].reshape((e1 - e0) * n_out, -1),
+                w_scales=ws[e0:e1].reshape((e1 - e0) * n_out, -1),
+                shape=((e1 - e0) * n_out, k_in),
+                rot_seed=obj.rot_seed,
+                bits=obj.bits,
+                group_size=obj.group_size,
+                mode=obj.mode,
+            )
+            out[e0:e1].copy_(dequantize_mx(sub, dtype=dtype, undo_rotation=True, validate=False).reshape(e1 - e0, n_out, k_in).to(device))
+        return out
+
+    if isinstance(obj, ModeCSlabTensor):
+        for e0 in range(0, e_cnt, step):
+            e1 = min(e_cnt, e0 + step)
+            sub = ModeCSlabTensor(
+                slab_payload=obj.slab_payload[e0:e1],
+                row_scales=obj.row_scales[e0:e1],
+                shape=(e1 - e0, n_out, k_in),
+                n16=obj.n16,
+                magic=obj.magic,
+                unpadded_expert_bytes=obj.unpadded_expert_bytes,
+                slab_stride_bytes=obj.slab_stride_bytes,
+                mode=obj.mode,
+            )
+            out[e0:e1].copy_(dequantize_mode_c(sub, dtype=dtype).to(device))
+        return out
+
+    if isinstance(obj, FRK1TensorRecord):
+        storage = obj.extra_meta.get("storage", "raw")
+        bmap = {b.name: b.tensor for b in obj.blobs}
+        if storage == "fp8_row":
+            wf8 = bmap["w_fp8"].view(e_cnt, n_out, k_in)
+            wsc = bmap["w_scales"].view(e_cnt, n_out)
+            for e0 in range(0, e_cnt, step):
+                e1 = min(e_cnt, e0 + step)
+                deq = _dequantize_signed_e4m3_rows(
+                    wf8[e0:e1].reshape((e1 - e0) * n_out, k_in),
+                    wsc[e0:e1].reshape((e1 - e0) * n_out),
+                ).to(dtype)
+                out[e0:e1].copy_(deq.reshape(e1 - e0, n_out, k_in).to(device))
+            return out
+        if storage == "fp8_block":
+            from .hf_quantize import dequantize_native_fp8_block
+
+            blk = obj.extra_meta.get("block_size", [128, 128])
+            deq = dequantize_native_fp8_block(
+                bmap["w_fp8"].view(torch.float8_e4m3fn),
+                bmap["weight_scale_inv"],
+                block_size=(int(blk[0]), int(blk[1])),
+                dtype=dtype,
+            )
+            out.copy_(deq.reshape(e_cnt, n_out, k_in).to(device))
+            return out
+
+    raise TypeError(f"Unsupported 3D MoE FRK1 object type: {type(obj).__name__}")
+
+
 def load_frank_model(
     model_dir: Union[str, Path],
     device: Union[str, torch.device] = "auto",
@@ -1183,25 +1619,38 @@ def load_frank_model(
     use_triton: Optional[bool] = None,
     enable_cuda_graph: bool = False,
     cuda_graph_max_cache_len: int = 2048,
+    *,
+    subfolder: Optional[str] = None,
+    revision: Optional[str] = None,
+    cache_dir: Optional[Union[str, Path]] = None,
+    trust_remote_code: bool = False,
+    load_mtp: bool = False,
 ) -> nn.Module:
-    """Stream-load a Frank `.frk1` serving directory into a live HF CausalLM.
+    """Stream-load a Frank `.frk1` directory or HF Hub repo into a live CausalLM.
 
     Zero BF16 full-weight peak spike:
-      1. Instantiates HF skeleton on `meta` device from `config.json`.
-      2. Streams tensors one-by-one from `model.frk1` (with streaming SHA-256).
-      3. Replaces quantized linears with `FrankLinear` and `lm_head` with `ZipfMCKPLMHead`
+      1. Resolves local directory or HuggingFace Hub repo (`subfolder="nl"`, etc.),
+         `config.json` or Mistral-native `params.json` + `model.frk1` + `mtp.safetensors`.
+      2. Instantiates the HF or `arch_adapters` skeleton on `meta` device.
+      3. Streams tensors one-by-one from `model.frk1` (with streaming SHA-256).
+      4. Replaces quantized linears with `FrankLinear` and `lm_head` with `ZipfMCKPLMHead`
          directly on `device`.
-      4. Exposes `model.k_proj_biases` and `model.absorbed_manifold_rv` for ManifoldKV.
+      5. Exposes `model.k_proj_biases` and `model.absorbed_manifold_rv` for ManifoldKV.
     """
-    from transformers import AutoConfig, AutoModelForCausalLM
+    from transformers import AutoConfig, AutoModelForCausalLM, PretrainedConfig
+    from .arch_adapters import (
+        MistralParamsAdapter,
+        build_inkling2_loop_skeleton,
+        build_mistral5_nano_skeleton,
+        is_mistral_params_json,
+    )
 
-    mdir = Path(model_dir)
-    frk1_path = mdir / "model.frk1"
-    cfg_path = mdir / "config.json"
-    if not frk1_path.exists():
-        raise FileNotFoundError(f"FRK1 container not found: {frk1_path}")
-    if not cfg_path.exists():
-        raise FileNotFoundError(f"HF config.json not found: {cfg_path}")
+    frk1_path, cfg_path, params_path, mtp_path, resolved_dir = _resolve_frank_source_paths(
+        model_dir,
+        subfolder=subfolder,
+        revision=revision,
+        cache_dir=cache_dir,
+    )
 
     target_device = (
         torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1212,37 +1661,81 @@ def load_frank_model(
     # Read & SHA-256 verify header (streaming payload hash, zero full-file RAM buffer)
     header_obj, payload_start, byte_report = read_frk1_header(frk1_path, verify_sha256=verify_sha256)
     metadata = dict(header_obj.get("metadata", {}))
+    tm_meta_by_name: Dict[str, Dict[str, Any]] = {
+        str(tm["name"]): dict(tm.get("extra_meta", {})) for tm in header_obj["tensors"]
+    }
     engram_mmap_entries: Dict[str, Dict[str, Any]] = {}
     for tm in header_obj["tensors"]:
         em = tm.get("extra_meta", {})
         if em.get("role") == "engram_ple_4bit_mmap" and em.get("host_mmap_eligible"):
             engram_mmap_entries[str(tm["name"])] = tm
 
-    # Load HF config cleanly without triggering HF's built-in unknown quantization_config error
-    raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    raw_cfg.pop("quantization_config", None)
-    model_type = raw_cfg.get("model_type")
-    if model_type is not None:
-        hf_config = AutoConfig.for_model(**raw_cfg)
+    mistral_spec = None
+    if params_path is not None:
+        raw_params = json.loads(params_path.read_text(encoding="utf-8"))
+        if is_mistral_params_json(raw_params):
+            mistral_spec = MistralParamsAdapter.parse(raw_params)
+
+    raw_cfg: Dict[str, Any] = {}
+    if cfg_path is not None:
+        raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        raw_cfg.pop("quantization_config", None)
+
+    model_type = str(raw_cfg.get("model_type") or metadata.get("model_type") or "").lower()
+    arch_names = [str(a) for a in (raw_cfg.get("architectures") or [])]
+
+    if mistral_spec is not None or model_type == "nemochonk" or "NemoChonkForConditionalGeneration" in arch_names:
+        if mistral_spec is not None:
+            hf_config = MistralParamsAdapter.to_pretrained_config(mistral_spec)
+            skel_arg: Any = mistral_spec
+        else:
+            hf_config = PretrainedConfig.from_dict(raw_cfg)
+            if "text_config" in raw_cfg and isinstance(raw_cfg["text_config"], dict):
+                hf_config.text_config = PretrainedConfig.from_dict(raw_cfg["text_config"])
+            skel_arg = raw_cfg
+        orig_tie = bool(getattr(hf_config, "tie_word_embeddings", False))
+        hf_config.tie_word_embeddings = False
+        if hasattr(hf_config, "text_config") and getattr(hf_config, "text_config", None) is not None:
+            hf_config.text_config.tie_word_embeddings = False
+        with torch.device("meta"):
+            model = build_mistral5_nano_skeleton(skel_arg)
+    elif model_type == "inkling2_loop" or "Inkling2LoopForConditionalGeneration" in arch_names:
+        hf_config = PretrainedConfig.from_dict(raw_cfg)
+        if "text_config" in raw_cfg and isinstance(raw_cfg["text_config"], dict):
+            hf_config.text_config = PretrainedConfig.from_dict(raw_cfg["text_config"])
+        orig_tie = bool(getattr(hf_config, "tie_word_embeddings", False))
+        hf_config.tie_word_embeddings = False
+        if hasattr(hf_config, "text_config") and getattr(hf_config, "text_config", None) is not None:
+            orig_tie = bool(getattr(hf_config.text_config, "tie_word_embeddings", orig_tie))
+            hf_config.text_config.tie_word_embeddings = False
+        with torch.device("meta"):
+            model = build_inkling2_loop_skeleton(hf_config)
     else:
-        hf_config = AutoConfig.from_pretrained(str(mdir))
-    # Prevent transformers from trying to tie meta weights before streaming
-    orig_tie = bool(getattr(hf_config, "tie_word_embeddings", False))
-    hf_config.tie_word_embeddings = False
-    if hasattr(hf_config, "text_config") and getattr(hf_config, "text_config", None) is not None:
-        orig_tie = bool(getattr(hf_config.text_config, "tie_word_embeddings", orig_tie))
-        hf_config.text_config.tie_word_embeddings = False
-
-    with torch.device("meta"):
-        try:
-            model = AutoModelForCausalLM.from_config(hf_config, torch_dtype=dtype)
-        except ValueError:
-            from transformers import AutoModel, AutoModelForImageTextToText
-
+        # Load HF config cleanly without triggering HF's built-in unknown quantization_config error
+        if raw_cfg.get("model_type") is not None:
             try:
-                model = AutoModelForImageTextToText.from_config(hf_config, torch_dtype=dtype)
+                hf_config = AutoConfig.for_model(**raw_cfg)
+            except Exception:
+                hf_config = AutoConfig.from_pretrained(str(resolved_dir), trust_remote_code=trust_remote_code)
+        else:
+            hf_config = AutoConfig.from_pretrained(str(resolved_dir), trust_remote_code=trust_remote_code)
+        # Prevent transformers from trying to tie meta weights before streaming
+        orig_tie = bool(getattr(hf_config, "tie_word_embeddings", False))
+        hf_config.tie_word_embeddings = False
+        if hasattr(hf_config, "text_config") and getattr(hf_config, "text_config", None) is not None:
+            orig_tie = bool(getattr(hf_config.text_config, "tie_word_embeddings", orig_tie))
+            hf_config.text_config.tie_word_embeddings = False
+
+        with torch.device("meta"):
+            try:
+                model = AutoModelForCausalLM.from_config(hf_config, torch_dtype=dtype)
             except ValueError:
-                model = AutoModel.from_config(hf_config, torch_dtype=dtype)
+                from transformers import AutoModel, AutoModelForImageTextToText
+
+                try:
+                    model = AutoModelForImageTextToText.from_config(hf_config, torch_dtype=dtype)
+                except ValueError:
+                    model = AutoModel.from_config(hf_config, torch_dtype=dtype)
 
     from .compensator import FrankLinearCompensator, FrankNonlinearCompensator
 
@@ -1280,6 +1773,36 @@ def load_frank_model(
         reconstruct_typed=True,
         skip_names=engram_mmap_entries.keys(),
     ):
+        extra_meta_hdr = tm_meta_by_name.get(tname, {})
+        packed_3d = extra_meta_hdr.get("packed_3d_shape")
+        is_3d_moe = (
+            (isinstance(packed_3d, (list, tuple)) and len(packed_3d) == 3)
+            or (isinstance(obj, ModeCSlabTensor) and len(obj.shape) == 3)
+        )
+
+        # Stacked 3D MoE experts (e.g. Inkling-2-Mini `*.experts.w13_weight` or Mistral 5 Nano `*.feed_forward.experts.w1.weight`)
+        if is_3d_moe and isinstance(
+            obj, (NVFP4Tensor, INT4Uint4b8Tensor, MXTensor, ModeCSlabTensor, FRK1TensorRecord)
+        ):
+            if isinstance(packed_3d, (list, tuple)) and len(packed_3d) == 3:
+                shape_3d = (int(packed_3d[0]), int(packed_3d[1]), int(packed_3d[2]))
+            else:
+                shape_3d = (int(obj.shape[0]), int(obj.shape[1]), int(obj.shape[2]))
+            mod_name, _, attr_name = tname.rpartition(".")
+            if not mod_name:
+                continue
+            try:
+                mod = _get_module_by_name(model, mod_name)
+            except AttributeError:
+                continue
+            w_3d = _dequantize_3d_moe_object(obj, shape_3d, dtype=dtype, device=target_device)
+            new_p = nn.Parameter(w_3d, requires_grad=False)
+            if attr_name in mod._parameters:
+                _assign_param_with_aliases(model, mod, attr_name, new_p)
+            else:
+                setattr(mod, attr_name, new_p)
+            continue
+
         # Low-rank residual compensator (`{mod_name}.frank_comp`) -> attach onto FrankLinear
         if isinstance(obj, (FrankLinearCompensator, FrankNonlinearCompensator)):
             mod_name = tname[: -len(".frank_comp")] if tname.endswith(".frank_comp") else tname
@@ -1294,11 +1817,27 @@ def load_frank_model(
                 pending_compensators[mod_name] = comp_dev
             continue
 
-        # Quantized linear weights -> replace nn.Linear with FrankLinear on target_device
+        # Quantized linear or untied embedding weights -> replace nn.Embedding with FrankQuantizedEmbedding
+        # or nn.Linear with FrankLinear directly on target_device.
         if isinstance(obj, (NVFP4Tensor, INT4Uint4b8Tensor, MXTensor, ModeCSlabTensor)):
             if not tname.endswith(".weight"):
                 continue
             mod_name = tname[: -len(".weight")]
+            try:
+                existing_mod = _get_module_by_name(model, mod_name)
+            except AttributeError:
+                continue
+            leaf_mod = mod_name.rsplit(".", 1)[-1]
+            if isinstance(existing_mod, nn.Embedding) or leaf_mod in (
+                "embed_tokens",
+                "wte",
+                "tok_embeddings",
+                "word_embeddings",
+                "embed",
+            ):
+                q_emb = FrankQuantizedEmbedding(obj, dtype=dtype).to(target_device)
+                _set_module_by_name(model, mod_name, q_emb)
+                continue
             bias_t = pending_biases.pop(mod_name, None)
             comp_m = pending_compensators.pop(mod_name, None)
             q_mod = FrankLinear(obj, bias=bias_t, use_triton=use_triton, compensator=comp_m).to(target_device)
@@ -1320,6 +1859,21 @@ def load_frank_model(
 
             if storage in ("fp8_row", "fp8_block") and tname.endswith(".weight"):
                 mod_name = tname[: -len(".weight")]
+                try:
+                    existing_mod = _get_module_by_name(model, mod_name)
+                except AttributeError:
+                    continue
+                leaf_mod = mod_name.rsplit(".", 1)[-1]
+                if isinstance(existing_mod, nn.Embedding) or leaf_mod in (
+                    "embed_tokens",
+                    "wte",
+                    "tok_embeddings",
+                    "word_embeddings",
+                    "embed",
+                ):
+                    q_emb = FrankQuantizedEmbedding(obj, dtype=dtype).to(target_device)
+                    _set_module_by_name(model, mod_name, q_emb)
+                    continue
                 bias_t = pending_biases.pop(mod_name, None)
                 comp_m = pending_compensators.pop(mod_name, None)
                 q_mod = FrankLinear(obj, bias=bias_t, use_triton=use_triton, compensator=comp_m).to(target_device)
@@ -1327,8 +1881,8 @@ def load_frank_model(
                 continue
 
             raw_t = obj.blobs[0].tensor
-            # Preserve exact FP32 for routers & k_proj.bias (Law 5), else cast floats to target dtype
-            if role in ("fp32_router", "fp32_k_bias"):
+            # Preserve exact FP32 for routers, router biases, attn_res, & k_proj.bias (Law 5), else cast floats to target dtype
+            if role in ("fp32_router", "fp32_k_bias", "fp32_spine") or str(role).startswith("fp32_"):
                 t_dev = raw_t.to(device=target_device, dtype=torch.float32)
             elif raw_t.is_floating_point():
                 t_dev = raw_t.to(device=target_device, dtype=dtype)
@@ -1355,15 +1909,12 @@ def load_frank_model(
                     # Bias arrived before quantized weight — hold until FrankLinear is constructed
                     pending_biases[mod_name] = t_dev
                 else:
-                    mod.bias = nn.Parameter(t_dev, requires_grad=False)
+                    _assign_param_with_aliases(model, mod, "bias", nn.Parameter(t_dev, requires_grad=False))
             elif attr_name == "weight":
-                if isinstance(mod, nn.Linear) and role == "fp32_router":
-                    mod.weight = nn.Parameter(t_dev, requires_grad=False)
-                else:
-                    mod.weight = nn.Parameter(t_dev, requires_grad=False)
+                _assign_param_with_aliases(model, mod, "weight", nn.Parameter(t_dev, requires_grad=False))
             else:
                 if attr_name in mod._parameters:
-                    mod._parameters[attr_name] = nn.Parameter(t_dev, requires_grad=False)
+                    _assign_param_with_aliases(model, mod, attr_name, nn.Parameter(t_dev, requires_grad=False))
                 else:
                     existing_buf = mod._buffers.get(attr_name)
                     # Retroactive guard: older FRK1 files saved integer PLE hash buffers as BF16.
@@ -1415,9 +1966,59 @@ def load_frank_model(
     model.k_proj_biases = k_proj_biases_live
     model.absorbed_manifold_rv = dict(metadata.get("absorbed_manifold_rv", {"enabled": False}))
     model.frank_hot_vocab_ids = list(metadata.get("unispec_hot_vocab_ids", []))
+    model.frank_mtp_path = str(mtp_path) if (mtp_path is not None and mtp_path.is_file()) else None
+    if load_mtp and mtp_path is not None and mtp_path.is_file():
+        from safetensors.torch import load_file as _st_load_file
+
+        model.mtp_state_dict = _st_load_file(str(mtp_path), device=str(target_device))
     if enable_cuda_graph and target_device.type == "cuda":
         enable_cuda_graph_decode(model, max_cache_len=cuda_graph_max_cache_len, dtype=dtype)
     return model
+
+
+class FrankModel:
+    """`AutoModel.from_pretrained`-compatible entry point for local & HF Hub Frank `.frk1` checkpoints."""
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        pretrained_model_name_or_path: Union[str, Path],
+        *,
+        subfolder: Optional[str] = None,
+        device: Union[str, torch.device] = "auto",
+        device_map: Optional[Union[str, Mapping[str, Any]]] = None,
+        dtype: Optional[torch.dtype] = None,
+        torch_dtype: Optional[torch.dtype] = None,
+        verify_sha256: bool = True,
+        use_triton: Optional[bool] = None,
+        enable_cuda_graph: bool = False,
+        cuda_graph_max_cache_len: int = 2048,
+        revision: Optional[str] = None,
+        cache_dir: Optional[Union[str, Path]] = None,
+        trust_remote_code: bool = False,
+        load_mtp: bool = False,
+        **kwargs: Any,
+    ) -> nn.Module:
+        eff_dtype = dtype if dtype is not None else (torch_dtype if torch_dtype is not None else torch.bfloat16)
+        if isinstance(eff_dtype, str):
+            eff_dtype = getattr(torch, eff_dtype, torch.bfloat16)
+        eff_device: Union[str, torch.device] = device
+        if eff_device == "auto" and isinstance(device_map, str) and device_map not in ("auto", "balanced", "sequential"):
+            eff_device = device_map
+        return load_frank_model(
+            pretrained_model_name_or_path,
+            device=eff_device,
+            dtype=eff_dtype,
+            verify_sha256=verify_sha256,
+            use_triton=use_triton,
+            enable_cuda_graph=enable_cuda_graph,
+            cuda_graph_max_cache_len=cuda_graph_max_cache_len,
+            subfolder=subfolder,
+            revision=revision,
+            cache_dir=cache_dir,
+            trust_remote_code=trust_remote_code,
+            load_mtp=load_mtp,
+        )
 
 
 class CUDAGraphDecodeRunner:

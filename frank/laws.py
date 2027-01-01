@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Dict, Iterable, Mapping, Optional, Sequence
 import math
+import re
 
 
 class FrankMode(IntEnum):
@@ -86,6 +87,43 @@ ALLOWED_K_BIAS_DTYPES = frozenset({
     "fp32",
 })
 
+LAW5_FP32_SPINE_PATTERNS = (
+    re.compile(r"(?:^|[._-])(?:router_biases|router_bias|attn_res|block_attn_res)(?:$|[._-])", re.IGNORECASE),
+    re.compile(r"(?:^|[._-])middle_cycle_cross_pass", re.IGNORECASE),
+    re.compile(r"(?:^|\.)(?:moe\.gate|block_sparse_moe\.gate|mlp\.gate\.(?:weight|bias)|router)(?:$|\.)", re.IGNORECASE),
+)
+
+LAW5_BF16_SPINE_PATTERNS = (
+    re.compile(r"(?:^|\.)controllers\.", re.IGNORECASE),
+    re.compile(r"(?:^|[._-])(?:sconv|q_l2_clip|rel_l2_clip)(?:$|[._-])", re.IGNORECASE),
+    re.compile(r"(?:^|\.)(?:indexer|indexer_q|indexer_k)(?:$|\.)", re.IGNORECASE),
+    re.compile(r"(?:^|[._-])(?:ple_key|ple_value|ssm_beta|ssm_alpha|beta_alpha)(?:$|[._-])", re.IGNORECASE),
+    re.compile(r"(?:^|\.)ple\.(?:key_proj|value_proj)(?:$|\.)", re.IGNORECASE),
+    re.compile(r"(?:^|[._-])(?:attention_connection|ffn_connection|wide_residual_readout|routed_expert_norm)(?:$|[._-])", re.IGNORECASE),
+)
+
+LAW5_GDP_RECURRENCE_PATTERNS = (
+    re.compile(r"(?:^|[._-])(?:q_conv1d|k_conv1d|v_conv1d|w_beta|w_decay|wo_gate)(?:$|[._-])", re.IGNORECASE),
+    re.compile(r"(?:^|\.)(?:linear_attn|ssm_out|in_proj_qkvz|in_proj_ba|dt_proj)(?:$|\.)", re.IGNORECASE),
+    re.compile(r"(?:^|\.)(?:decay\.)?(?:a_log|dt_bias)(?:$|\.)", re.IGNORECASE),
+)
+
+_LAW5_FP32_DTYPES = frozenset({"fp32", "float32", "torch.float32", "f32"})
+_LAW5_BF16_SPINE_DTYPES = frozenset({"fp32", "float32", "torch.float32", "f32", "bf16", "bfloat16", "torch.bfloat16"})
+_LAW5_GDP_DTYPES = frozenset({
+    "fp32", "float32", "torch.float32", "f32",
+    "bf16", "bfloat16", "torch.bfloat16",
+    "fp8_ef", "fp8_blk128", "fp8_row",
+})
+_LAW5_SUB_FP8_MODES = frozenset({
+    FrankMode.MODE_N_NVFP4,
+    FrankMode.MODE_N_INT4_G128,
+    FrankMode.MODE_M_MXFP4_H32,
+    FrankMode.MODE_M_MXFP6_H32,
+    FrankMode.MODE_C_SLAB,
+    FrankMode.ZIPF_MCKP_VOCAB,
+})
+
 
 @dataclass(frozen=True)
 class LayerQuantSpec:
@@ -147,6 +185,17 @@ class R141PrefillSpec:
 
 
 @dataclass(frozen=True)
+class Law5SpineSpec:
+    """Per-tensor Law-5 spine precision specification (looped controllers, GDP, DSA, residual mixers)."""
+
+    name: str
+    precision: str = "bf16"
+    mode: Optional[FrankMode] = None
+    error_feedback: bool = True
+    role: Optional[str] = None
+
+
+@dataclass(frozen=True)
 class FrankConfig:
     """Full Frank deployment/quantization configuration validated against all 6 laws."""
 
@@ -155,6 +204,7 @@ class FrankConfig:
     domain_precision: DomainPrecisionSpec = field(default_factory=DomainPrecisionSpec)
     fused_group_members: Mapping[int, Sequence[str]] = field(default_factory=dict)
     r141_prefill: Optional[R141PrefillSpec] = None
+    spine_specs: Sequence[Law5SpineSpec] = field(default_factory=tuple)
 
 
 def validate_law_1_rotation(spec: LayerQuantSpec) -> None:
@@ -578,14 +628,179 @@ def assert_bf16_not_f16_spine(dtype: object, layer_name: str) -> None:
         )
 
 
+def classify_law5_spine_role(name: str) -> Optional[str]:
+    """Classify whether `name` belongs to a Law-5 protected spine domain.
+
+    Returns one of:
+      - `"fp32_spine"`: MoE routers, `router_biases`, `attn_res` queries (strict FP32)
+      - `"fp16_or_fp32_k_bias"`: `k_proj.bias` / `k_bias`
+      - `"bf16_spine"`: `controllers.*`, `sconv`, `q_l2_clip`/`rel_l2_clip`, `indexer.*`,
+        `attention_connection`/`ffn_connection`/`wide_residual_readout`, `routed_expert_norm`,
+        `decay.A_log`/`decay.dt_bias`, `ple_{key,value}`, `ssm_beta_alpha` (strict BF16/FP32)
+      - `"gdp_gdn_recurrent"`: `q_conv1d`/`k_conv1d`/`v_conv1d`/`w_beta`/`w_decay`/`wo_gate`,
+        GDN `linear_attn`/`in_proj_qkvz`/`in_proj_ba`/`ssm_out` (`>= fp8_ef` / BF16 / FP32)
+      - `None`: standard quantizable projection or non-spine tensor
+    """
+    s = str(name or "")
+    if not s:
+        return None
+    ls = s.lower()
+    if "k_proj.bias" in ls or re.search(r"(?:^|[._-])k_bias(?:$|[._-])", ls):
+        return "fp16_or_fp32_k_bias"
+    if any(p.search(s) for p in LAW5_FP32_SPINE_PATTERNS):
+        return "fp32_spine"
+    if any(p.search(s) for p in LAW5_BF16_SPINE_PATTERNS):
+        return "bf16_spine"
+    if any(p.search(s) for p in LAW5_GDP_RECURRENCE_PATTERNS):
+        return "gdp_gdn_recurrent"
+    return None
+
+
+def is_law5_spine_tensor(name: str) -> bool:
+    """True when `name` matches any Law-5 protected spine domain."""
+    return classify_law5_spine_role(name) is not None
+
+
+def _normalize_precision_str(precision: object) -> str:
+    s = str(precision).strip().lower()
+    aliases = {
+        "torch.float32": "fp32",
+        "float32": "fp32",
+        "f32": "fp32",
+        "torch.bfloat16": "bf16",
+        "bfloat16": "bf16",
+        "torch.float16": "fp16",
+        "float16": "fp16",
+        "f16": "fp16",
+        "torch.float8_e4m3fn": "fp8",
+        "float8_e4m3fn": "fp8",
+        "fp8_e4m3": "fp8",
+        "fp8_e4m3fn": "fp8",
+    }
+    return aliases.get(s, s)
+
+
+def validate_law5_spine_tensor(
+    name: str,
+    precision: object = "bf16",
+    *,
+    mode: Optional[FrankMode] = None,
+    error_feedback: bool = True,
+    role: Optional[str] = None,
+) -> None:
+    """Fail closed if a Law-5 spine tensor is downgraded below its required precision."""
+    resolved_role = role if role is not None else classify_law5_spine_role(name)
+    if resolved_role is None:
+        return
+
+    prec = _normalize_precision_str(precision)
+
+    if resolved_role == "fp32_spine":
+        if mode is not None:
+            raise NonCompositionLawError(
+                5,
+                "NO_CROSS_DOMAIN_PRECISION_EXTRAPOLATION",
+                f"Law-5 FP32 spine tensor {name!r} cannot use quantized mode {mode.name}; must remain FP32.",
+            )
+        if prec not in _LAW5_FP32_DTYPES:
+            raise NonCompositionLawError(
+                5,
+                "NO_CROSS_DOMAIN_PRECISION_EXTRAPOLATION",
+                f"Law-5 FP32 spine tensor {name!r} downgraded to {precision!r}; must remain 'fp32'.",
+            )
+        return
+
+    if resolved_role == "fp16_or_fp32_k_bias":
+        if mode is not None or prec not in ("fp16", "fp32"):
+            raise NonCompositionLawError(
+                5,
+                "NO_CROSS_DOMAIN_PRECISION_EXTRAPOLATION",
+                f"Law-5 k_proj.bias tensor {name!r} downgraded to {precision!r} (mode={mode}); must remain 'fp16' or 'fp32'.",
+            )
+        return
+
+    if resolved_role == "bf16_spine":
+        if mode is not None:
+            raise NonCompositionLawError(
+                5,
+                "SPINE_REQUIRES_BF16_NOT_F16",
+                f"Law-5 BF16 spine tensor {name!r} cannot be quantized to mode {mode.name}; must remain BF16/FP32.",
+            )
+        assert_bf16_not_f16_spine(prec, name)
+        if prec not in _LAW5_BF16_SPINE_DTYPES:
+            raise NonCompositionLawError(
+                5,
+                "SPINE_REQUIRES_BF16_NOT_F16",
+                f"Law-5 BF16 spine tensor {name!r} downgraded to {precision!r}; must remain BF16 or FP32.",
+            )
+        return
+
+    if resolved_role == "gdp_gdn_recurrent":
+        if mode is not None and mode in _LAW5_SUB_FP8_MODES:
+            raise NonCompositionLawError(
+                5,
+                "NO_CROSS_DOMAIN_PRECISION_EXTRAPOLATION",
+                f"Law-5 GDP/GDN recurrent tensor {name!r} cannot use sub-FP8 mode {mode.name}; minimum is fp8_ef/BF16/FP32.",
+            )
+        if prec == "fp8":
+            if not error_feedback:
+                raise NonCompositionLawError(
+                    5,
+                    "NO_CROSS_DOMAIN_PRECISION_EXTRAPOLATION",
+                    f"Law-5 GDP/GDN recurrent tensor {name!r} at FP8 requires error_feedback=True (fp8_ef).",
+                )
+            return
+        if prec in _LAW5_GDP_DTYPES:
+            if prec == "fp8_ef" and not error_feedback:
+                raise NonCompositionLawError(
+                    5,
+                    "NO_CROSS_DOMAIN_PRECISION_EXTRAPOLATION",
+                    f"Law-5 GDP/GDN recurrent tensor {name!r} with fp8_ef requires error_feedback=True.",
+                )
+            return
+        raise NonCompositionLawError(
+            5,
+            "NO_CROSS_DOMAIN_PRECISION_EXTRAPOLATION",
+            f"Law-5 GDP/GDN recurrent tensor {name!r} downgraded to {precision!r}; minimum allowed is fp8_ef, bf16, or fp32.",
+        )
+
+    raise ValueError(f"Unknown Law-5 spine role {resolved_role!r} for {name!r}")
+
+
+def validate_law5_spine_specs(specs: Sequence[Law5SpineSpec]) -> None:
+    """Validate a sequence of `Law5SpineSpec` entries against Law 5."""
+    for sp in specs:
+        validate_law5_spine_tensor(
+            sp.name,
+            sp.precision,
+            mode=sp.mode,
+            error_feedback=sp.error_feedback,
+            role=sp.role,
+        )
+
+
 def validate_frank_config(config: FrankConfig) -> None:
-    """Validate an entire FrankConfig against all 6 non-composition laws (+ R141 guard)."""
+    """Validate an entire FrankConfig against all 6 non-composition laws (+ R141 & Law-5 spine guards)."""
     for layer in config.layers:
         validate_law_1_rotation(layer)
         validate_law_2_no_trellis_before_mma(layer)
         validate_law_3_smoothquant_e2m1(layer)
+        spine_role = classify_law5_spine_role(layer.name)
+        if spine_role is not None:
+            if spine_role == "gdp_gdn_recurrent" and layer.mode == FrankMode.FP8_BLK128:
+                pass
+            else:
+                validate_law5_spine_tensor(
+                    layer.name,
+                    precision="fp8" if layer.mode == FrankMode.FP8_BLK128 else layer.mode.name.lower(),
+                    mode=layer.mode,
+                    error_feedback=config.domain_precision.gdn_state_error_feedback,
+                    role=spine_role,
+                )
     validate_law_4_fused_global_scales(config.layers, config.fused_group_members)
     validate_law_5_domain_precision(config.domain_precision)
+    if config.spine_specs:
+        validate_law5_spine_specs(config.spine_specs)
     validate_law_6_verify_consistency(config.verify_path)
     if config.r141_prefill is not None:
         validate_r141_prefill_guard(config.r141_prefill)

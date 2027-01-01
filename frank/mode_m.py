@@ -593,6 +593,60 @@ def quantize_mxfp6(
     )
 
 
+def quantize_mx_block_candidates(
+    wb_rot: torch.Tensor,
+    s_b: torch.Tensor,
+    bits: int = 4,
+    cmid_val: Optional[float] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize one [N, 32] H_32-rotated block searching UE8M0 {e0-1, e0, e0+1} under Schur precision S_b [32, 32].
+
+    Returns `(best_scale_codes [N], best_q_codes [N, 32], best_w_hat [N, 32])`.
+    """
+    if wb_rot.ndim != 2 or wb_rot.shape[1] != 32:
+        raise ValueError(f"Expected [N, 32] block, got {tuple(wb_rot.shape)}")
+    if bits not in (4, 6):
+        raise ValueError(f"Mode-M supports bits in (4, 6), got {bits}")
+
+    n = int(wb_rot.shape[0])
+    dev = wb_rot.device
+    wb_f = wb_rot.to(torch.float32)
+    s_b_f = s_b.to(device=dev, dtype=torch.float32)
+    q_fn = quantize_e2m1_codes if bits == 4 else quantize_e3m2_codes
+    d_fn = decode_e2m1_codes if bits == 4 else decode_e3m2_codes
+    cmid = (MXFP4_CMID if bits == 4 else MXFP6_CMID) if cmid_val is None else float(cmid_val)
+
+    amax = wb_f.abs().amax(dim=-1)
+    nz = amax > 0.0
+    safe_amax = torch.where(nz, amax, torch.ones_like(amax))
+    e0 = torch.ceil(torch.log2(safe_amax / cmid)).to(torch.int32)
+
+    best_err = torch.full((n,), float("inf"), device=dev, dtype=torch.float32)
+    best_sc = torch.zeros((n,), device=dev, dtype=torch.uint8)
+    best_qc = torch.zeros((n, 32), device=dev, dtype=torch.uint8)
+    best_what = torch.zeros((n, 32), device=dev, dtype=torch.float32)
+    has_best = torch.zeros((n,), device=dev, dtype=torch.bool)
+
+    for delta in (-1, 0, 1):
+        cand_codes = encode_ue8m0(e0 + delta)
+        cand_codes = torch.where(nz, cand_codes, torch.zeros_like(cand_codes))
+        cand_scales = decode_ue8m0(cand_codes, validate=False)
+        safe_s = torch.where(nz, cand_scales, torch.ones_like(cand_scales)).unsqueeze(-1)
+        qc = q_fn(wb_f / safe_s)
+        qc = torch.where(nz.unsqueeze(-1), qc, torch.zeros_like(qc))
+        what = d_fn(qc) * cand_scales.unsqueeze(-1)
+        diff = wb_f - what
+        err = (diff * torch.matmul(diff, s_b_f)).sum(dim=-1)
+        imp = (err < best_err) | (~has_best)
+        best_err = torch.where(imp, err, best_err)
+        best_sc = torch.where(imp, cand_codes, best_sc)
+        best_qc = torch.where(imp.unsqueeze(-1), qc, best_qc)
+        best_what = torch.where(imp.unsqueeze(-1), what, best_what)
+        has_best = has_best | imp
+
+    return best_sc, best_qc, best_what
+
+
 def dequantize_mx(
     qtensor: MXTensor,
     dtype: torch.dtype = torch.float32,

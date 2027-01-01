@@ -190,12 +190,136 @@ _VLLM_ATTN_LEAVES = frozenset({
     "query",
     "key",
     "value",
+    "wq",
+    "wk",
+    "wv",
+    "wo",
+    "wq_du",
+    "wk_dv",
+    "wv_dv",
+    "wo_ud",
+    "wr_du",
+    "gate_attn",
+    "attn_sink_proj",
+    "rel_logits_proj",
+    "qkvr",
 })
 
 
 def _is_vllm_attention_prefix(prefix: str) -> bool:
     leaf = prefix.lower().rsplit(".", 1)[-1]
     return leaf in _VLLM_ATTN_LEAVES
+
+
+def _get_vllm_version_str() -> str:
+    if not _HAVE_VLLM_RUNTIME:
+        return "not installed"
+    try:
+        import vllm
+
+        return str(getattr(vllm, "__version__", "unknown"))
+    except Exception:
+        return "unknown"
+
+
+def validate_vllm_arch_support(
+    model_ref_or_config: Any,
+    *,
+    supported_archs: Optional[Sequence[str]] = None,
+    header_metadata: Optional[Mapping[str, Any]] = None,
+) -> None:
+    """Validate whether installed stock vLLM supports serving `model_ref_or_config`.
+
+    Raises an actionable `NotImplementedError` pointing directly to `xe-serve` and
+    `transformers` (`FrankModel.from_pretrained` / `load_frank_model`) when the
+    checkpoint's architecture or special operators (e.g. `nemochonk` GDP/DSA/3-stream
+    `wide_residual`, or `inkling2_loop` 3x looped core / `attn_res` on stock vLLM
+    without native support) are unsupported by the installed vLLM runtime.
+    """
+    from pathlib import Path
+    import json
+
+    model_type = ""
+    architectures: List[str] = []
+    model_hint = "<model_dir_or_repo>"
+
+    if isinstance(model_ref_or_config, (str, Path)):
+        p = Path(model_ref_or_config)
+        model_hint = str(model_ref_or_config)
+        if p.is_file() and p.suffix == ".frk1":
+            p = p.parent
+        if p.is_dir():
+            for cand_dir in (p, p / "nl"):
+                if (cand_dir / "params.json").is_file():
+                    from .arch_adapters import is_mistral_params_dir
+
+                    if is_mistral_params_dir(cand_dir):
+                        model_type = "nemochonk"
+                        architectures = ["NemoChonkForConditionalGeneration"]
+                        break
+                if (cand_dir / "config.json").is_file():
+                    try:
+                        cfg_d = json.loads((cand_dir / "config.json").read_text(encoding="utf-8"))
+                        model_type = str(cfg_d.get("model_type", "")).lower()
+                        architectures = [str(a) for a in (cfg_d.get("architectures") or [])]
+                        break
+                    except Exception:
+                        pass
+    elif isinstance(model_ref_or_config, Mapping):
+        model_type = str(model_ref_or_config.get("model_type", "")).lower()
+        architectures = [str(a) for a in (model_ref_or_config.get("architectures") or [])]
+    else:
+        model_hint = str(getattr(model_ref_or_config, "model", model_hint))
+        hf_cfg = getattr(model_ref_or_config, "hf_config", None) or model_ref_or_config
+        model_type = str(getattr(hf_cfg, "model_type", "") or "").lower()
+        archs_attr = getattr(hf_cfg, "architectures", None)
+        if isinstance(archs_attr, (list, tuple)):
+            architectures = [str(a) for a in archs_attr]
+        if not model_type and not architectures and isinstance(model_hint, str):
+            hp = Path(model_hint)
+            if hp.is_dir():
+                return validate_vllm_arch_support(
+                    hp, supported_archs=supported_archs, header_metadata=header_metadata
+                )
+
+    if not model_type and header_metadata:
+        model_type = str(header_metadata.get("model_type", "") or "").lower()
+    if not architectures:
+        if model_type in ("nemochonk", "nemochonk_text"):
+            architectures = ["NemoChonkForConditionalGeneration"]
+        elif model_type in ("inkling2_loop", "inkling2"):
+            architectures = ["Inkling2LoopForConditionalGeneration"]
+
+    if supported_archs is None:
+        if not _HAVE_VLLM_RUNTIME:
+            return
+        try:
+            from vllm.model_executor.models import ModelRegistry
+
+            reg_archs = set(ModelRegistry.get_supported_archs())
+        except Exception:
+            return
+    else:
+        reg_archs = set(str(a) for a in supported_archs)
+
+    if architectures and not any(a in reg_archs for a in architectures):
+        vllm_ver = _get_vllm_version_str()
+        arch_str = ", ".join(architectures)
+        raise NotImplementedError(
+            f"Architecture [{arch_str}] (model_type={model_type or 'unknown'!r}) is not supported by "
+            f"your installed stock vLLM ({vllm_ver}). "
+            f"Use `xe-serve` (`frank serve {model_hint} --backend xe-serve`) or the `transformers` "
+            f"PyTorch fallback (`from frank import FrankModel; model = FrankModel.from_pretrained({model_hint!r})`)."
+        )
+
+    if model_type in ("nemochonk", "nemochonk_text") and "NemoChonkForConditionalGeneration" not in reg_archs:
+        vllm_ver = _get_vllm_version_str()
+        raise NotImplementedError(
+            f"Mistral 5 Nano / NemoChonk (`nemochonk`, GDP + DSA + 3-stream wide_residual + squared_relu MoE) "
+            f"is not supported by installed stock vLLM ({vllm_ver}). "
+            f"Serve via `xe-serve` (`frank serve {model_hint} --backend xe-serve`) or load with "
+            f"`transformers` (`from frank import FrankModel; FrankModel.from_pretrained({model_hint!r})`)."
+        )
 
 
 def _dequant_fp8_row_nosync(w_fp8: torch.Tensor, w_scales: torch.Tensor) -> torch.Tensor:
@@ -3451,6 +3575,14 @@ class FrankFusedMoEMethod(_VLLM_FUSED_MOE_METHOD_BASE):
         shared_experts: Any = None,
         shared_experts_input: Any = None,
     ) -> Any:
+        act_name = str(getattr(layer, "activation", "silu") or "silu").lower()
+        if act_name in ("squared_relu", "relu2_clamped", "softcap_swiglu"):
+            raise NotImplementedError(
+                f"MoE activation {act_name!r} on layer {self.prefix or '<moe>'} is unsupported by stock vLLM "
+                f"({ _get_vllm_version_str() }) FusedMoE kernels. "
+                "Serve this model with `xe-serve` (`frank serve <model_dir> --backend xe-serve`) "
+                "or load via `transformers` (`from frank import FrankModel; FrankModel.from_pretrained(<model_dir>)`)."
+            )
         if self._active_kind == "moe_cache" or getattr(layer, "frank_moe_cache", None) is not None:
             routed_out = layer.frank_moe_cache.apply(layer, x, topk_weights, topk_ids)
             if shared_experts is not None:
@@ -3543,6 +3675,8 @@ class FrankQuantizationConfig(_VLLM_QUANT_BASE):
             self.attn_precision = "fp8"
         elif self.preset == "balanced":
             self.attn_precision = "elevated"
+        elif self.preset in ("q2", "ultra-compact", "q2-xs"):
+            self.attn_precision = "nvfp4"
         else:
             self.attn_precision = "same"
         self.cold_moe_mode = str(cold_moe_mode).strip().lower() if cold_moe_mode else "mode_c"
@@ -3607,26 +3741,52 @@ class FrankQuantizationConfig(_VLLM_QUANT_BASE):
         )
 
     def _is_layer_protected(self, prefix: str) -> bool:
-        from .hf_quantize import _is_gdn_or_recurrent, _is_hyper_conn_or_residual_mixer
+        from .hf_quantize import (
+            _is_bf16_strict_spine,
+            _is_gdn_or_recurrent,
+            _is_hyper_conn_or_residual_mixer,
+            _is_vision_tensor,
+        )
 
         role = classify_layer_protection(prefix)
-        if role in ("fp32_router", "fp16_k_bias", "fp8_or_bf16_protected", "zipf_mckp_vocab"):
+        if role in ("fp32_router", "fp16_k_bias", "fp8_or_bf16_protected"):
             return True
-        if _is_gdn_or_recurrent(prefix) or _is_hyper_conn_or_residual_mixer(prefix):
+        if role == "zipf_mckp_vocab" and not _is_vllm_attention_prefix(prefix):
             return True
-        from .hf_quantize import _is_vision_tensor
-
+        if _is_gdn_or_recurrent(prefix) or _is_hyper_conn_or_residual_mixer(prefix) or _is_bf16_strict_spine(prefix):
+            return True
         if _is_vision_tensor(prefix):
+            if self.preset in ("q2", "ultra-compact", "q2-xs"):
+                lname_v = prefix.lower()
+                if "norm" in lname_v or "patch_embed" in lname_v or "pos_embed" in lname_v:
+                    return True
+                return False
             return True
         if _is_vllm_attention_prefix(prefix) and self.attn_precision == "bf16":
             return True
         lname = prefix.lower()
+        leaf = lname.rsplit(".", 1)[-1]
+        if leaf in ("lm_head", "unembed", "output", "embed", "embed_tokens", "tok_embeddings", "embed_norm"):
+            return True
         return any(skip.lower() in lname for skip in self.modules_to_not_convert)
+
+    def validate_arch_support(
+        self,
+        model_ref_or_config: Any,
+        *,
+        supported_archs: Optional[Sequence[str]] = None,
+        header_metadata: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        validate_vllm_arch_support(
+            model_ref_or_config,
+            supported_archs=supported_archs,
+            header_metadata=header_metadata,
+        )
 
     def _resolve_layer_mode(self, prefix: str) -> FrankMode:
         from .hf_quantize import _is_layer0_moe_gate_or_up, _is_shared_expert
 
-        protect_spine = self.preset in ("lossless-max", "near-lossless")
+        protect_spine = self.preset in ("lossless-max", "near-lossless", "compact", "q2", "ultra-compact", "q2-xs")
         if _is_shared_expert(prefix):
             return FrankMode.FP8_BLK128 if protect_spine else FrankMode.MODE_M_MXFP6_H32
         if _is_vllm_attention_prefix(prefix):
@@ -3634,6 +3794,8 @@ class FrankQuantizationConfig(_VLLM_QUANT_BASE):
                 return FrankMode.FP8_BLK128
             if self.attn_precision in ("elevated", "mxfp6"):
                 return FrankMode.MODE_M_MXFP6_H32
+            if self.attn_precision == "nvfp4":
+                return FrankMode.MODE_N_NVFP4
             return self.mode
         if protect_spine and _is_layer0_moe_gate_or_up(prefix):
             return FrankMode.MODE_M_MXFP6_H32
@@ -4016,7 +4178,15 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
         ) from last_exc
 
     def download_model(self, model_config: Any) -> None:
-        self._resolve_frk1_path(model_config)
+        frk1_path = self._resolve_frk1_path(model_config)
+        try:
+            from .container import read_frk1_header
+
+            hdr, _, _ = read_frk1_header(frk1_path, verify_sha256=False)
+            hdr_meta = dict(hdr.get("metadata", {}))
+        except Exception:
+            hdr_meta = {}
+        validate_vllm_arch_support(model_config, header_metadata=hdr_meta)
         return None
 
     def _yield_weight_from_obj(
@@ -4155,16 +4325,61 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                 base = mod_name
                 if strip_routed_experts and base.endswith(".routed_experts"):
                     base = base[: -len(".routed_experts")]
-                cands = [base]
+                cands: List[str] = [base]
+
+                def _add(val: str) -> None:
+                    if val and val not in cands:
+                        cands.append(val)
+
+                # Standard CausalLM <-> VLM <-> Inkling2 (`model.llm.*`) <-> Mistral (`layers.*`) mappings
                 if base.startswith("language_model.model."):
                     tail = base[len("language_model.model.") :]
-                    cands.append("model.language_model." + tail)
-                    cands.append("model." + tail)
+                    _add("model.language_model." + tail)
+                    _add("model.llm." + tail)
+                    _add("model." + tail)
+                    _add(tail)
                 elif base.startswith("model.language_model."):
                     tail = base[len("model.language_model.") :]
-                    cands.append("model." + tail)
+                    _add("language_model.model." + tail)
+                    _add("model.llm." + tail)
+                    _add("model." + tail)
+                    _add(tail)
+                elif base.startswith("model.llm."):
+                    tail = base[len("model.llm.") :]
+                    _add("model." + tail)
+                    _add("llm." + tail)
+                    _add("language_model.model." + tail)
+                    _add(tail)
+                elif base.startswith("llm."):
+                    tail = base[len("llm.") :]
+                    _add("model.llm." + tail)
+                    _add("model." + tail)
+                    _add(tail)
                 elif base.startswith("model."):
-                    cands.append("model.language_model." + base[len("model.") :])
+                    tail = base[len("model.") :]
+                    _add("model.language_model." + tail)
+                    _add("model.llm." + tail)
+                    _add("llm." + tail)
+                    _add(tail)
+                else:
+                    _add("model." + base)
+                    _add("model.llm." + base)
+                    _add("model.language_model." + base)
+
+                alias_map = {
+                    "model.embed_tokens": ("model.llm.embed", "tok_embeddings", "embed_tokens", "embed"),
+                    "embed_tokens": ("model.embed_tokens", "model.llm.embed", "tok_embeddings", "embed"),
+                    "tok_embeddings": ("model.embed_tokens", "embed_tokens", "model.llm.embed", "embed"),
+                    "model.llm.embed": ("model.embed_tokens", "tok_embeddings", "embed_tokens", "embed"),
+                    "lm_head": ("model.llm.unembed", "unembed", "output"),
+                    "model.llm.unembed": ("lm_head", "unembed", "output"),
+                    "unembed": ("model.llm.unembed", "lm_head", "output"),
+                    "output": ("lm_head", "model.llm.unembed", "unembed"),
+                }
+                for key, extras in alias_map.items():
+                    if base == key:
+                        for ex in extras:
+                            _add(ex)
                 return cands
 
             host_mmap_ple = os.environ.get("FRANK_HOST_MMAP_PLE", "1").strip().lower() not in (
@@ -4286,7 +4501,7 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
             if offload_embed and not tied_src:
                 for mod_name, mod in list(model.named_modules()):
                     leaf = mod_name.rsplit(".", 1)[-1]
-                    if leaf not in ("embed_tokens", "wte", "tok_embeddings", "word_embeddings"):
+                    if leaf not in ("embed_tokens", "wte", "tok_embeddings", "word_embeddings", "embed"):
                         continue
                     if not (isinstance(mod, nn.Embedding) or hasattr(mod, "weight")):
                         continue
@@ -4311,6 +4526,48 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                         break
             model._frank_embed_tokens_cpu_offloaded = embed_offloaded
 
+            # Native compressed untied quantized `embed_tokens` (e.g. `q2`/`q2-xs` NVFP4 embeddings, 0 BF16 expansion!)
+            if not embed_offloaded and not tied_src:
+                from .hf_loader import FrankQuantizedEmbedding
+
+                for mod_name, mod in list(model.named_modules()):
+                    leaf = mod_name.rsplit(".", 1)[-1]
+                    if leaf not in ("embed_tokens", "wte", "tok_embeddings", "word_embeddings", "embed"):
+                        continue
+                    if int(getattr(mod, "tp_size", 1)) != 1:
+                        continue
+                    if not (isinstance(mod, nn.Embedding) or hasattr(mod, "weight")):
+                        continue
+                    attached_q_emb = False
+                    for cname in _candidate_prefixes(mod_name):
+                        ekey = f"{cname}.weight"
+                        tm_e = tm_by_name.get(ekey)
+                        if tm_e is None or ekey in attached_keys:
+                            continue
+                        if int(tm_e["mode"]) in (
+                            int(FrankMode.MODE_N_NVFP4),
+                            int(FrankMode.MODE_N_INT4_G128),
+                            int(FrankMode.MODE_M_MXFP4_H32),
+                            int(FrankMode.MODE_M_MXFP6_H32),
+                            int(FrankMode.MODE_C_SLAB),
+                        ):
+                            obj = _read_one(ekey)
+                            w_ref = getattr(mod, "weight", None)
+                            dev_e = (
+                                w_ref.device
+                                if (w_ref is not None and w_ref.device.type != "meta")
+                                else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+                            )
+                            q_emb = FrankQuantizedEmbedding(obj, dtype=target_dtype).to(dev_e)
+                            parent_path, _, leaf_attr = mod_name.rpartition(".")
+                            parent_mod = model.get_submodule(parent_path) if parent_path else model
+                            setattr(parent_mod, leaf_attr, q_emb)
+                            attached_keys.add(ekey)
+                            attached_q_emb = True
+                            break
+                    if attached_q_emb:
+                        break
+
             # Native compressed Zipf-MCKP `lm_head` attachment (ZERO full-vocab BF16 dequant!)
             zipf_lm_head_attached = False
             attached_lm_head_mod: Optional[nn.Module] = None
@@ -4320,7 +4577,7 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                 is_lm_target = (
                     isinstance(qm_lm, FrankZipfLMHeadMethod)
                     or bool(_VLLM_PARALLEL_LM_HEAD and isinstance(mod, _VLLM_PARALLEL_LM_HEAD))
-                    or (leaf_lm == "lm_head" and (isinstance(mod, (nn.Linear, FrankZipfLMHead)) or hasattr(mod, "weight")))
+                    or (leaf_lm in ("lm_head", "unembed", "output") and (isinstance(mod, (nn.Linear, FrankZipfLMHead)) or hasattr(mod, "weight")))
                 )
                 if not is_lm_target:
                     continue
@@ -4379,7 +4636,7 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
             if zipf_lm_head_attached and tied_src and attached_lm_head_mod is not None:
                 for mod_name, mod in list(model.named_modules()):
                     leaf = mod_name.rsplit(".", 1)[-1]
-                    if leaf not in ("embed_tokens", "wte", "tok_embeddings", "word_embeddings"):
+                    if leaf not in ("embed_tokens", "wte", "tok_embeddings", "word_embeddings", "embed"):
                         continue
                     tied_emb = FrankZipfTiedEmbedding(attached_lm_head_mod, out_dtype=target_dtype)
                     parent_path, _, leaf_attr = mod_name.rpartition(".")
@@ -4418,13 +4675,45 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                 # 0. Direct 3D packed NVFP4 / FP8 / MXFP4 / Mode-C MoE expert attach (plus optional FrankMoECache)
                 if isinstance(qm, FrankFusedMoEMethod):
                     cand_names = _candidate_prefixes(mod_name, strip_routed_experts=True)
+                    moe_offload_gpu_exp: Optional[int] = None
+                    if (
+                        cpu_offload_spec
+                        and not os.environ.get("FRANK_MOE_GPU_EXPERTS", "").strip()
+                        and not os.environ.get("FRANK_MOE_CACHE_FRAC", "").strip()
+                        and _should_offload_layer_prefix(mod_name, cpu_offload_spec, num_layers=num_layers_hint)
+                    ):
+                        moe_offload_gpu_exp = 0
                     for cname in cand_names:
                         w13_key = next(
-                            (k for k in (f"{cname}.gate_up_proj", f"{cname}.gate_up_proj.weight", f"{cname}.w13_weight") if k in tm_by_name),
+                            (
+                                k
+                                for k in (
+                                    f"{cname}.gate_up_proj",
+                                    f"{cname}.gate_up_proj.weight",
+                                    f"{cname}.w13_weight",
+                                    f"{cname}.w13_weight.weight",
+                                    f"{cname}.w1.weight",
+                                    f"{cname}.w1",
+                                    f"{cname}.feed_forward.experts.w1.weight",
+                                )
+                                if k in tm_by_name
+                            ),
                             None,
                         )
                         w2_key = next(
-                            (k for k in (f"{cname}.down_proj", f"{cname}.down_proj.weight", f"{cname}.w2_weight") if k in tm_by_name),
+                            (
+                                k
+                                for k in (
+                                    f"{cname}.down_proj",
+                                    f"{cname}.down_proj.weight",
+                                    f"{cname}.w2_weight",
+                                    f"{cname}.w2_weight.weight",
+                                    f"{cname}.w2.weight",
+                                    f"{cname}.w2",
+                                    f"{cname}.feed_forward.experts.w2.weight",
+                                )
+                                if k in tm_by_name
+                            ),
                             None,
                         )
                         if w13_key and w2_key:
@@ -4438,11 +4727,17 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                             )
                             attached_moe = False
                             if isinstance(o13, NVFP4Tensor) and isinstance(o2, NVFP4Tensor):
-                                attached_moe = qm.attach_frk1_experts(mod, o13, o2, expert_hotness=exp_hot)
+                                attached_moe = qm.attach_frk1_experts(
+                                    mod, o13, o2, expert_hotness=exp_hot, gpu_experts=moe_offload_gpu_exp
+                                )
                             elif isinstance(o13, MXTensor) and isinstance(o2, MXTensor):
-                                attached_moe = qm.attach_frk1_mxfp4_experts(mod, o13, o2, expert_hotness=exp_hot)
+                                attached_moe = qm.attach_frk1_mxfp4_experts(
+                                    mod, o13, o2, expert_hotness=exp_hot, gpu_experts=moe_offload_gpu_exp
+                                )
                             elif getattr(o13, "slab_payload", None) is not None and getattr(o2, "slab_payload", None) is not None:
-                                attached_moe = qm.attach_frk1_mode_c_experts(mod, o13, o2, expert_hotness=exp_hot)
+                                attached_moe = qm.attach_frk1_mode_c_experts(
+                                    mod, o13, o2, expert_hotness=exp_hot, gpu_experts=moe_offload_gpu_exp
+                                )
                             else:
                                 # Direct Marlin W8A16 FP8 MoE attach (handles FP8-promoted layers AND mixed L0 FP8+NVFP4!)
                                 t13 = _extract_frk1_packed_tuple(o13)
@@ -4456,7 +4751,8 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                                     else:
                                         w2_fp8, w2_sc = _quantize_signed_e4m3_rows(o2.dequantize(torch.float32))
                                     attached_moe = qm.attach_frk1_fp8_experts(
-                                        mod, w13_fp8, w13_sc, w2_fp8, w2_sc, expert_hotness=exp_hot
+                                        mod, w13_fp8, w13_sc, w2_fp8, w2_sc,
+                                        expert_hotness=exp_hot, gpu_experts=moe_offload_gpu_exp,
                                     )
                             if attached_moe:
                                 attached_keys.update((w13_key, w2_key))
@@ -4505,25 +4801,56 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                     continue
 
                 # 2. vLLM fused QKVParallelLinear (`*.qkv_proj`) -> bit-exact concat of (q, k, v)
+                #    Supports standard `(q_proj, k_proj, v_proj)`, Mistral `(wq, wk, wv)`, and Inkling2 `(wq_du, wk_dv, wv_dv)`.
                 parent, _, leaf = mod_name.rpartition(".")
                 if leaf == "qkv_proj" and parent:
                     for cp in _candidate_prefixes(parent):
-                        sib_keys = [f"{cp}.q_proj.weight", f"{cp}.k_proj.weight", f"{cp}.v_proj.weight"]
+                        attached_qkv = False
+                        for q_leaf, k_leaf, v_leaf in (
+                            ("q_proj", "k_proj", "v_proj"),
+                            ("wq", "wk", "wv"),
+                            ("wq_du", "wk_dv", "wv_dv"),
+                        ):
+                            sib_keys = [f"{cp}.{q_leaf}.weight", f"{cp}.{k_leaf}.weight", f"{cp}.{v_leaf}.weight"]
+                            if all(sk in tm_by_name for sk in sib_keys):
+                                tups = [_extract_frk1_packed_tuple(_read_one(sk)) for sk in sib_keys]
+                                if all(t is not None for t in tups) and _attach_preloaded_frk1_to_layer(mod, tups):  # type: ignore[arg-type]
+                                    attached_keys.update(sib_keys)
+                                    comp_items = []
+                                    for sk, tp in zip(sib_keys, tups):
+                                        ck = sk[: -len(".weight")] + ".frank_comp"
+                                        if ck in tm_by_name:
+                                            co = _read_one(ck)
+                                            if hasattr(co, "a_weight") and hasattr(co, "b_weight"):
+                                                comp_items.append((tp[7][0], (co.a_weight, co.b_weight)))  # type: ignore[index]
+                                                attached_keys.add(ck)
+                                                continue
+                                        comp_items.append((tp[7][0], None))  # type: ignore[index]
+                                    _attach_compensators_to_layer(mod, comp_items, target_dtype)
+                                    _maybe_offload_linear(mod_name, mod)
+                                    attached_qkv = True
+                                    break
+                        if attached_qkv:
+                            break
+                    if not getattr(mod, "_frank_preloaded_frk1", False) and isinstance(qm, FrankLinearMethod):
+                        qm._materialize_fallback_weight(mod)
+                    continue
+
+                # 2b. Inkling2 fused `*.qkvr` projection -> bit-exact concat when shapes & modes match
+                if leaf == "qkvr" and parent:
+                    for cp in _candidate_prefixes(parent):
+                        sib_keys = [
+                            f"{cp}.wq_du.weight",
+                            f"{cp}.wr_du.weight",
+                            f"{cp}.gate_attn.weight",
+                            f"{cp}.attn_sink_proj.weight",
+                            f"{cp}.wk_dv.weight",
+                            f"{cp}.wv_dv.weight",
+                        ]
                         if all(sk in tm_by_name for sk in sib_keys):
                             tups = [_extract_frk1_packed_tuple(_read_one(sk)) for sk in sib_keys]
                             if all(t is not None for t in tups) and _attach_preloaded_frk1_to_layer(mod, tups):  # type: ignore[arg-type]
                                 attached_keys.update(sib_keys)
-                                comp_items = []
-                                for sk, tp in zip(sib_keys, tups):
-                                    ck = sk[: -len(".weight")] + ".frank_comp"
-                                    if ck in tm_by_name:
-                                        co = _read_one(ck)
-                                        if hasattr(co, "a_weight") and hasattr(co, "b_weight"):
-                                            comp_items.append((tp[7][0], (co.a_weight, co.b_weight)))  # type: ignore[index]
-                                            attached_keys.add(ck)
-                                            continue
-                                    comp_items.append((tp[7][0], None))  # type: ignore[index]
-                                _attach_compensators_to_layer(mod, comp_items, target_dtype)
                                 _maybe_offload_linear(mod_name, mod)
                                 break
                     if not getattr(mod, "_frank_preloaded_frk1", False) and isinstance(qm, FrankLinearMethod):
@@ -4533,24 +4860,29 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                 # 3. vLLM fused MergedColumnParallelLinear (`*.gate_up_proj`) -> bit-exact concat of (gate, up)
                 if leaf == "gate_up_proj" and parent:
                     for cp in _candidate_prefixes(parent):
-                        sib_keys = [f"{cp}.gate_proj.weight", f"{cp}.up_proj.weight"]
-                        if all(sk in tm_by_name for sk in sib_keys):
-                            tups = [_extract_frk1_packed_tuple(_read_one(sk)) for sk in sib_keys]
-                            if all(t is not None for t in tups) and _attach_preloaded_frk1_to_layer(mod, tups):  # type: ignore[arg-type]
-                                attached_keys.update(sib_keys)
-                                comp_items = []
-                                for sk, tp in zip(sib_keys, tups):
-                                    ck = sk[: -len(".weight")] + ".frank_comp"
-                                    if ck in tm_by_name:
-                                        co = _read_one(ck)
-                                        if hasattr(co, "a_weight") and hasattr(co, "b_weight"):
-                                            comp_items.append((tp[7][0], (co.a_weight, co.b_weight)))  # type: ignore[index]
-                                            attached_keys.add(ck)
-                                            continue
-                                    comp_items.append((tp[7][0], None))  # type: ignore[index]
-                                _attach_compensators_to_layer(mod, comp_items, target_dtype)
-                                _maybe_offload_linear(mod_name, mod)
-                                break
+                        attached_gu = False
+                        for g_leaf, u_leaf in (("gate_proj", "up_proj"), ("w1", "w3")):
+                            sib_keys = [f"{cp}.{g_leaf}.weight", f"{cp}.{u_leaf}.weight"]
+                            if all(sk in tm_by_name for sk in sib_keys):
+                                tups = [_extract_frk1_packed_tuple(_read_one(sk)) for sk in sib_keys]
+                                if all(t is not None for t in tups) and _attach_preloaded_frk1_to_layer(mod, tups):  # type: ignore[arg-type]
+                                    attached_keys.update(sib_keys)
+                                    comp_items = []
+                                    for sk, tp in zip(sib_keys, tups):
+                                        ck = sk[: -len(".weight")] + ".frank_comp"
+                                        if ck in tm_by_name:
+                                            co = _read_one(ck)
+                                            if hasattr(co, "a_weight") and hasattr(co, "b_weight"):
+                                                comp_items.append((tp[7][0], (co.a_weight, co.b_weight)))  # type: ignore[index]
+                                                attached_keys.add(ck)
+                                                continue
+                                        comp_items.append((tp[7][0], None))  # type: ignore[index]
+                                    _attach_compensators_to_layer(mod, comp_items, target_dtype)
+                                    _maybe_offload_linear(mod_name, mod)
+                                    attached_gu = True
+                                    break
+                        if attached_gu:
+                            break
                     if not getattr(mod, "_frank_preloaded_frk1", False) and isinstance(qm, FrankLinearMethod):
                         qm._materialize_fallback_weight(mod)
                     continue

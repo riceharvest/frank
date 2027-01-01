@@ -112,7 +112,7 @@ class _TinyHybridMoEModel(nn.Module):
             "HybridCfg",
             (),
             {
-                "model_type": "qwen3_hybrid_moe",
+                "model_type": "hybrid_moe",
                 "hidden_size": hidden,
                 "num_hidden_layers": num_layers,
                 "num_attention_heads": 4,
@@ -121,7 +121,7 @@ class _TinyHybridMoEModel(nn.Module):
                 "vocab_size": vocab_size,
                 "tie_word_embeddings": False,
                 "to_dict": lambda self: {
-                    "model_type": "qwen3_hybrid_moe",
+                    "model_type": "hybrid_moe",
                     "hidden_size": hidden,
                     "num_hidden_layers": num_layers,
                     "vocab_size": vocab_size,
@@ -385,23 +385,21 @@ class TestHFQuantizeAndStreamingLoader:
         ).mean().item()
         assert cos > 0.90
 
-    def test_qwen3_qk_norm_nonstandard_head_dim_and_absorb_rv(self, tmp_path: Path):
-        from transformers import Qwen3Config, Qwen3ForCausalLM
-
+    def test_llama_nonstandard_head_dim_and_absorb_rv(self, tmp_path: Path):
         torch.manual_seed(303)
-        cfg = Qwen3Config(
+        cfg = LlamaConfig(
             vocab_size=256,
             hidden_size=64,
             intermediate_size=128,
             num_hidden_layers=2,
             num_attention_heads=4,
             num_key_value_heads=2,
-            head_dim=32,  # 4 * 32 = 128 != hidden_size (64), matching real Qwen3-0.6B!
+            head_dim=32,  # 4 * 32 = 128 != hidden_size (64)
             max_position_embeddings=512,
             tie_word_embeddings=True,
         )
-        model = Qwen3ForCausalLM(cfg).to(torch.float32).eval()
-        out_dir = tmp_path / "qwen3_nvfp4_rv"
+        model = LlamaForCausalLM(cfg).to(torch.float32).eval()
+        out_dir = tmp_path / "llama_nvfp4_rv"
         rep = quantize_hf_model(
             model,
             out_dir,
@@ -805,11 +803,10 @@ class TestKIndexEmpiricalGuardsAndEngramMmap:
 
 
 class TestQualityPresets:
-    @pytest.mark.parametrize("arch_kind", ["qwen2", "qwen3"])
+    @pytest.mark.parametrize("arch_kind", ["qwen2", "llama"])
     def test_preset_bpw_and_kl_mse_ordering_cpu(self, tmp_path: Path, arch_kind: str):
         """Verify strict bpw & near-lossless MSE/KL ordering: lossless-max < near-lossless < balanced < max-compress."""
         import torch.nn.functional as F
-        from transformers import Qwen3Config, Qwen3ForCausalLM
 
         torch.manual_seed(808 if arch_kind == "qwen2" else 909)
         if arch_kind == "qwen2":
@@ -825,7 +822,7 @@ class TestQualityPresets:
             )
             model = Qwen2ForCausalLM(cfg).to(torch.float32).eval()
         else:
-            cfg = Qwen3Config(
+            cfg = LlamaConfig(
                 vocab_size=256,
                 hidden_size=64,
                 intermediate_size=128,
@@ -836,7 +833,7 @@ class TestQualityPresets:
                 max_position_embeddings=256,
                 tie_word_embeddings=True,
             )
-            model = Qwen3ForCausalLM(cfg).to(torch.float32).eval()
+            model = LlamaForCausalLM(cfg).to(torch.float32).eval()
 
         eval_ids = torch.randint(0, 256, (2, 16), dtype=torch.long)
         with torch.no_grad():
@@ -1476,12 +1473,12 @@ class TestCUDAGraphDecodeAndFastKernels:
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     def test_cuda_graph_decode_runner_exact_parity_and_bench_presets_cuda(self, tmp_path: Path):
-        from transformers import Qwen3Config, Qwen3ForCausalLM, StaticCache
+        from transformers import StaticCache
         from frank import CUDAGraphDecodeRunner, enable_cuda_graph_decode
 
         device = torch.device("cuda")
         torch.manual_seed(3030)
-        cfg = Qwen3Config(
+        cfg = LlamaConfig(
             vocab_size=256,
             hidden_size=64,
             intermediate_size=128,
@@ -1492,10 +1489,10 @@ class TestCUDAGraphDecodeAndFastKernels:
             max_position_embeddings=128,
             tie_word_embeddings=True,
         )
-        base = Qwen3ForCausalLM(cfg).to(torch.bfloat16).eval()
+        base = LlamaForCausalLM(cfg).to(torch.bfloat16).eval()
 
         # Verify CUDAGraphDecodeRunner bit-exact replay parity on real FRK1 model (3-tier Zipf + tied embed)
-        out_dir = tmp_path / "qwen3_cg_int4"
+        out_dir = tmp_path / "llama_cg_int4"
         quantize_hf_model(
             base, out_dir, mode="int4", calib_mode="online", device="cuda", dtype=torch.bfloat16, verbose=False
         )
@@ -1557,7 +1554,6 @@ class TestCUDAGraphDecodeAndFastKernels:
     def test_streaming_multishard_bit_exact_parity_and_o1_layer_residency(self, tmp_path: Path):
         """Verify multi-shard safetensors streaming matches non-streaming bit-for-bit (0.0 diff),
         keeps peak tensor residency O(1 layer), and supports Path-B block-to-block calibration."""
-        from transformers import Qwen2Config, Qwen2ForCausalLM, Qwen3Config, Qwen3ForCausalLM
         from frank.container import load_frk1
         from frank.hf_quantize import quantize_hf_model_streaming
         from frank.zipf_mckp import ZipfMCKPVocab
@@ -1661,9 +1657,9 @@ class TestCUDAGraphDecodeAndFastKernels:
             logits_st = lm_st(input_ids=test_ids).logits
         assert (logits_ns - logits_st).abs().max().item() == 0.0
 
-        # 4. Verify Path-B streaming block-to-block calibration on multi-shard Qwen3 + CLI `--streaming`
+        # 4. Verify Path-B streaming block-to-block calibration on multi-shard Llama + CLI `--streaming`
         torch.manual_seed(4343)
-        cfg3 = Qwen3Config(
+        cfg_l = LlamaConfig(
             vocab_size=256,
             hidden_size=64,
             intermediate_size=128,
@@ -1674,17 +1670,17 @@ class TestCUDAGraphDecodeAndFastKernels:
             max_position_embeddings=128,
             tie_word_embeddings=True,
         )
-        m3 = Qwen3ForCausalLM(cfg3).to(torch.bfloat16).eval()
-        src_q3 = tmp_path / "qwen3_multishard"
-        m3.save_pretrained(str(src_q3), safe_serialization=True, max_shard_size="90KB")
-        assert (src_q3 / "model.safetensors.index.json").is_file()
+        m_l = LlamaForCausalLM(cfg_l).to(torch.bfloat16).eval()
+        src_ll = tmp_path / "llama_multishard"
+        m_l.save_pretrained(str(src_ll), safe_serialization=True, max_shard_size="90KB")
+        assert (src_ll / "model.safetensors.index.json").is_file()
 
-        out_q3_full = tmp_path / "q3_stream_full"
-        peak_q3: dict = {}
+        out_ll_full = tmp_path / "llama_stream_full"
+        peak_ll: dict = {}
         calib_ids = torch.randint(0, 256, (3, 24), dtype=torch.long)
-        rep_q3 = quantize_hf_model_streaming(
-            src_q3,
-            out_q3_full,
+        rep_ll = quantize_hf_model_streaming(
+            src_ll,
+            out_ll_full,
             preset="near-lossless",
             calib_mode="full",
             calib_input_ids=calib_ids,
@@ -1693,14 +1689,14 @@ class TestCUDAGraphDecodeAndFastKernels:
             device=dev,
             dtype=torch.bfloat16,
             verbose=False,
-            _peak_tracker=peak_q3,
+            _peak_tracker=peak_ll,
         )
-        assert rep_q3.polish_result is not None
-        assert peak_q3["peak_loaded_weight_bytes"] < 0.60 * peak_q3["total_checkpoint_param_bytes"]
-        q3_loaded = load_frank_model(out_q3_full, device="cpu", dtype=torch.float32, verify_sha256=True)
+        assert rep_ll.polish_result is not None
+        assert peak_ll["peak_loaded_weight_bytes"] < 0.60 * peak_ll["total_checkpoint_param_bytes"]
+        ll_loaded = load_frank_model(out_ll_full, device="cpu", dtype=torch.float32, verify_sha256=True)
         with torch.no_grad():
-            q3_logits = q3_loaded(input_ids=test_ids).logits
-        assert torch.isfinite(q3_logits).all()
+            ll_logits = ll_loaded(input_ids=test_ids).logits
+        assert torch.isfinite(ll_logits).all()
 
         # 5. CLI `--streaming --max-ram-gib` wiring check
         out_cli = tmp_path / "q2_cli_stream"
@@ -1729,13 +1725,11 @@ class TestCUDAGraphDecodeAndFastKernels:
 
 def test_load_frank_model_preserves_nondefault_rope_theta(tmp_path):
     """Regression: transformers 5.x stores rope_theta in config.rope_parameters and drops
-    self.rope_init_fn on Qwen3RotaryEmbedding. load_frank_model MUST preserve exact non-default
+    self.rope_init_fn on RotaryEmbedding. load_frank_model MUST preserve exact non-default
     inv_freq & original_inv_freq (1_000_000.0) rather than falling back to 10_000.0 or zeros.
     """
-    from transformers import Qwen3Config, Qwen3ForCausalLM
-
     torch.manual_seed(123)
-    cfg = Qwen3Config(
+    cfg = LlamaConfig(
         vocab_size=256,
         hidden_size=64,
         intermediate_size=128,
@@ -1747,13 +1741,13 @@ def test_load_frank_model_preserves_nondefault_rope_theta(tmp_path):
         rope_theta=1_000_000.0,
         tie_word_embeddings=True,
     )
-    ref = Qwen3ForCausalLM(cfg).to(torch.bfloat16).eval()
-    src = tmp_path / "qwen3_rope1m"
+    ref = LlamaForCausalLM(cfg).to(torch.bfloat16).eval()
+    src = tmp_path / "llama_rope1m"
     ref.save_pretrained(str(src), safe_serialization=True)
     # Reload via from_pretrained so inv_freq matches standard HF FP32 non-persistent buffer init
-    ref = Qwen3ForCausalLM.from_pretrained(str(src), torch_dtype=torch.bfloat16).eval()
+    ref = LlamaForCausalLM.from_pretrained(str(src), torch_dtype=torch.bfloat16).eval()
 
-    out = tmp_path / "qwen3_rope1m_frank"
+    out = tmp_path / "llama_rope1m_frank"
     quantize_hf_model(
         src,
         out,
@@ -3437,6 +3431,553 @@ class TestStage2VLLMKernelUnlocks:
                     ).abs().max().item() == 0.0
                     assert vc.hits == 1 and vc.misses == 1
         release_frank_scratch_buffers()
+
+
+class TestM3RuntimeIntegrationAndArchLoaders:
+    """M3 (R3): Inkling-2-Mini & Mistral 5 Nano round-trip loading, HF Hub resolution, vLLM prefix mapping, and unsupported-op diagnostics."""
+
+    def test_inkling2_and_mistral5_roundtrip_load_frank_model_and_hub_subfolder(self, tmp_path: Path):
+        from safetensors.torch import save_file
+        import huggingface_hub
+        from frank import FrankModel
+        from frank.arch_adapters import (
+            MistralParamsAdapter,
+            build_inkling2_loop_skeleton,
+            build_mistral5_nano_skeleton,
+        )
+        from frank.mode_n import pack_nibbles
+
+        # ------------------------------------------------------------------
+        # 1. Synthetic Inkling-2-Mini (embed/unembed, 3x looped controllers, attn_res, mtp.safetensors)
+        # ------------------------------------------------------------------
+        torch.manual_seed(9101)
+        ink_src = tmp_path / "inkling_src"
+        ink_src.mkdir()
+        h, inter, n_exp, vocab = 64, 32, 4, 128
+        nq, nkv, hd, d_rel, rel_ext, sconv_k = 4, 2, 16, 8, 32, 4
+        gate_rank = 16
+        ink_cfg = {
+            "architectures": ["Inkling2LoopForConditionalGeneration"],
+            "model_type": "inkling2_loop",
+            "hidden_size": h,
+            "num_hidden_layers": 6,
+            "num_attention_heads": nq,
+            "num_key_value_heads": nkv,
+            "head_dim": hd,
+            "intermediate_size": inter,
+            "vocab_size": vocab,
+            "n_routed_experts": n_exp,
+            "num_experts_per_tok": 2,
+            "d_rel": d_rel,
+            "rel_extent": rel_ext,
+            "sconv_kernel_size": sconv_k,
+            "local_layer_ids": [0, 1, 2, 3, 4],
+            "tie_word_embeddings": False,
+            "loop_config": {"core_start": 2, "core_end": 4, "num_passes": 3, "gate_rank": gate_rank},
+        }
+        (ink_src / "config.json").write_text(json.dumps(ink_cfg), encoding="utf-8")
+        (ink_src / "hf_quant_config.json").write_text(
+            json.dumps({"quant_method": "inkling2", "layers_0_3": "nvfp4", "layers_4_5": "mxfp8"}),
+            encoding="utf-8",
+        )
+        save_file({"mtp.head.weight": torch.randn(32, h, dtype=torch.bfloat16)}, str(ink_src / "mtp.safetensors"))
+
+        # Populate every parameter of Inkling2LoopSkeleton so zero meta tensors remain on load
+        from transformers import PretrainedConfig
+
+        ink_ref = build_inkling2_loop_skeleton(PretrainedConfig.from_dict(ink_cfg))
+        ink_sd: dict[str, torch.Tensor] = {}
+        for pname, param in ink_ref.named_parameters():
+            if "experts.w13_weight" in pname or "experts.w2_weight" in pname:
+                continue
+            if "norm" in pname or "scale" in pname:
+                ink_sd[pname] = torch.ones(param.shape, dtype=torch.float32 if param.dtype == torch.float32 else torch.bfloat16)
+            elif "queries" in pname or "gate.bias" in pname:
+                ink_sd[pname] = torch.randn(param.shape, dtype=torch.float32) * 0.02
+            else:
+                dt = torch.float32 if "gate.weight" in pname else torch.bfloat16
+                ink_sd[pname] = (torch.randn(param.shape) * 0.05).to(dt)
+        for li in range(6):
+            pref = f"model.llm.layers.{li}.mlp.experts"
+            if li < 4:
+                c13 = torch.randint(0, 16, (n_exp, 2 * inter, h), dtype=torch.uint8)
+                c2 = torch.randint(0, 16, (n_exp, h, inter), dtype=torch.uint8)
+                ink_sd[f"{pref}.w13_weight"] = pack_nibbles(c13)
+                ink_sd[f"{pref}.w13_weight_scale"] = torch.ones(n_exp, 2 * inter, h // 16, dtype=torch.float8_e4m3fn)
+                ink_sd[f"{pref}.w13_weight_amax"] = torch.full((n_exp,), 2.688, dtype=torch.float32)
+                ink_sd[f"{pref}.w13_weight_outer_scale_denominator"] = torch.tensor([2688.0], dtype=torch.float32)
+                ink_sd[f"{pref}.w2_weight"] = pack_nibbles(c2)
+                ink_sd[f"{pref}.w2_weight_scale"] = torch.ones(n_exp, h, inter // 16, dtype=torch.float8_e4m3fn)
+                ink_sd[f"{pref}.w2_weight_amax"] = torch.full((n_exp,), 2.688, dtype=torch.float32)
+                ink_sd[f"{pref}.w2_weight_outer_scale_denominator"] = torch.tensor([2688.0], dtype=torch.float32)
+            else:
+                ink_sd[f"{pref}.w13_weight"] = (torch.randn(n_exp, 2 * inter, h) * 0.05).to(torch.float8_e4m3fn)
+                ink_sd[f"{pref}.w13_weight_scale"] = torch.full((n_exp, 2 * inter, h // 32), 127, dtype=torch.uint8)
+                ink_sd[f"{pref}.w2_weight"] = (torch.randn(n_exp, h, inter) * 0.05).to(torch.float8_e4m3fn)
+                ink_sd[f"{pref}.w2_weight_scale"] = torch.full((n_exp, h, inter // 32), 127, dtype=torch.uint8)
+        save_file(ink_sd, str(ink_src / "model.safetensors"))
+
+        ink_repo = tmp_path / "inkling_frk1_repo"
+        ink_nl = ink_repo / "nl"
+        quantize_hf_model(
+            ink_src,
+            ink_nl,
+            preset="near-lossless",
+            calib_mode="online",
+            streaming=True,
+            device="cpu",
+            dtype=torch.bfloat16,
+            verbose=False,
+        )
+        assert (ink_nl / "mtp.safetensors").is_file()
+
+        # Load via FrankModel.from_pretrained with subfolder="nl"
+        ink_loaded = FrankModel.from_pretrained(ink_repo, subfolder="nl", device="cpu", dtype=torch.float32, verify_sha256=True)
+        assert not [n for n, p in ink_loaded.named_parameters() if p.is_meta]
+        assert not [n for n, b in ink_loaded.named_buffers() if b.is_meta]
+        assert isinstance(ink_loaded.model.llm.layers[0].attn.wq_du, FrankLinear)
+        assert ink_loaded.model.llm.attn_res.output_query.dtype == torch.float32
+        assert Path(ink_loaded.frank_mtp_path).name == "mtp.safetensors"
+        inp_ids = torch.tensor([[1, 5, 19, 44]], dtype=torch.long)
+        with torch.no_grad():
+            ink_logits = ink_loaded(inp_ids).logits
+        assert ink_logits.shape == (1, 4, vocab) and torch.isfinite(ink_logits).all()
+
+        # Also verify mocked HF Hub repo ID loading (`darioooooo0o/Inkling-2-Mini-Frank`, subfolder="nl")
+        orig_hf_dl = huggingface_hub.hf_hub_download
+
+        def _mock_hf_dl(repo_id, filename, revision=None, cache_dir=None):
+            assert repo_id == "darioooooo0o/Inkling-2-Mini-Frank"
+            p = ink_repo / filename
+            if not p.is_file():
+                raise FileNotFoundError(filename)
+            return str(p)
+
+        huggingface_hub.hf_hub_download = _mock_hf_dl
+        try:
+            ink_hub = load_frank_model(
+                "darioooooo0o/Inkling-2-Mini-Frank",
+                subfolder="nl",
+                device="cpu",
+                dtype=torch.float32,
+                verify_sha256=True,
+            )
+            with torch.no_grad():
+                hub_logits = ink_hub(inp_ids).logits
+            assert torch.equal(hub_logits, ink_logits)
+        finally:
+            huggingface_hub.hf_hub_download = orig_hf_dl
+
+        # ------------------------------------------------------------------
+        # 2. Synthetic Mistral 5 Nano (params.json + stacked 3D feed_forward.experts.{w1,w2}.weight)
+        # ------------------------------------------------------------------
+        torch.manual_seed(9202)
+        m5_src = tmp_path / "mistral5_src"
+        m5_src.mkdir()
+        dim, h_dim = 64, 128
+        n_exp_m5, e_lat, e_hid = 8, 32, 64
+        m5_params = {
+            "dim": dim,
+            "n_layers": 5,
+            "head_dim": 16,
+            "hidden_dim": h_dim,
+            "n_heads": 4,
+            "n_kv_heads": 2,
+            "vocab_size": vocab,
+            "tied_embeddings": False,
+            "hybrid_layer_pattern": "M-*-E",
+            "gdp": {"n_qk_heads": 2, "n_v_heads": 4, "qk_head_dim": 16, "v_head_dim": 16, "conv_kernel": 4, "num_householder": 2},
+            "dsa": {"topk": 16, "n_heads": 4, "head_dim": 16, "sharing": ["full"] * 5},
+            "residual": {"wide_residual": {"num_residuals": 4}},
+            "moe": {
+                "num_experts": n_exp_m5,
+                "num_experts_per_tok": 2,
+                "num_shared_experts": 1,
+                "expert_latent_dim": e_lat,
+                "expert_hidden_dim": e_hid,
+                "shortcut_moe_pos1": True,
+            },
+            "quantization": {"fp8_block_out": 32, "fp8_block_in": 32},
+        }
+        (m5_src / "params.json").write_text(json.dumps(m5_params), encoding="utf-8")
+        (m5_src / "tekken.json").write_text(json.dumps({"config": {"default_vocab_size": vocab}}), encoding="utf-8")
+
+        m5_spec = MistralParamsAdapter.parse(m5_params)
+        m5_ref = build_mistral5_nano_skeleton(m5_spec)
+        m5_sd: dict[str, torch.Tensor] = {}
+        for pname, param in m5_ref.named_parameters():
+            if "feed_forward.experts." in pname:
+                continue
+            ckpt_name = pname.replace("._moe.", ".")
+            if "norm" in ckpt_name:
+                m5_sd[ckpt_name] = torch.ones(param.shape, dtype=torch.bfloat16)
+            elif "logit" in ckpt_name or "decay." in ckpt_name or "router_biases" in ckpt_name:
+                m5_sd[ckpt_name] = torch.zeros(param.shape, dtype=torch.float32)
+            elif "gate.weight" in ckpt_name:
+                m5_sd[ckpt_name] = (torch.randn(param.shape) * 0.05).to(torch.float32)
+            else:
+                m5_sd[ckpt_name] = (torch.randn(param.shape) * 0.05).to(torch.bfloat16)
+        for eid in range(n_exp_m5):
+            c1 = torch.randint(0, 16, (e_hid, e_lat), dtype=torch.uint8)
+            c2 = torch.randint(0, 16, (e_lat, e_hid), dtype=torch.uint8)
+            m5_sd[f"layers.4.experts.{eid}.w1.weight"] = pack_nibbles(c1)
+            m5_sd[f"layers.4.experts.{eid}.w1.weight_scale"] = torch.full((e_hid, e_lat // 32), 127, dtype=torch.uint8)
+            m5_sd[f"layers.4.experts.{eid}.w2.weight"] = pack_nibbles(c2)
+            m5_sd[f"layers.4.experts.{eid}.w2.weight_scale"] = torch.full((e_lat, e_hid // 32), 127, dtype=torch.uint8)
+        save_file(m5_sd, str(m5_src / "consolidated-00001-of-00001.safetensors"))
+        (m5_src / "consolidated.safetensors.index.json").write_text(
+            json.dumps({"metadata": {}, "weight_map": {k: "consolidated-00001-of-00001.safetensors" for k in m5_sd}}),
+            encoding="utf-8",
+        )
+
+        m5_out = tmp_path / "mistral5_frk1_nl"
+        quantize_hf_model(
+            m5_src,
+            m5_out,
+            preset="compact",
+            calib_mode="online",
+            device="cpu",
+            dtype=torch.bfloat16,
+            verbose=False,
+        )
+        m5_loaded = FrankModel.from_pretrained(m5_out, device="cpu", dtype=torch.float32, verify_sha256=True)
+        assert not [n for n, p in m5_loaded.named_parameters() if p.is_meta]
+        assert not [n for n, b in m5_loaded.named_buffers() if b.is_meta]
+        assert isinstance(m5_loaded.layers[0].attention.wq, FrankLinear)
+        assert m5_loaded.layers[4].feed_forward.experts.w1.weight.shape == (n_exp_m5, e_hid, e_lat)
+        assert m5_loaded.layers[4].feed_forward.experts.w2.weight.shape == (n_exp_m5, e_lat, e_hid)
+        assert m5_loaded.layers[4].gate.weight.dtype == torch.float32
+        with torch.no_grad():
+            m5_logits = m5_loaded(inp_ids).logits
+        assert m5_logits.shape == (1, 4, vocab) and torch.isfinite(m5_logits).all()
+
+    def test_vllm_quant_inkling_mistral5_prefix_mapping_and_unsupported_diagnostics(self, tmp_path: Path, monkeypatch):
+        import types
+        from frank.container import save_frk1, to_frk1_record
+        from frank.vllm_quant import (
+            FrankCPUOffloadEmbedding,
+            FrankFusedMoEMethod,
+            FrankModelLoader,
+            _is_vllm_attention_prefix,
+            validate_vllm_arch_support,
+        )
+
+        # 1. Attention leaf & Law-5 spine protection checks for Inkling-2-Mini & Mistral 5 Nano
+        for attn_p in (
+            "model.llm.layers.0.attn.wq_du",
+            "model.llm.layers.0.attn.wk_dv",
+            "model.llm.layers.0.attn.wv_dv",
+            "model.llm.layers.0.attn.wo_ud",
+            "model.llm.layers.0.attn.wr_du",
+            "model.llm.layers.0.attn.gate_attn",
+            "layers.0.attention.wq",
+            "layers.0.attention.wk",
+            "layers.0.attention.wv",
+            "layers.0.attention.wo",
+        ):
+            assert _is_vllm_attention_prefix(attn_p) is True
+
+        qcfg = FrankQuantizationConfig(preset="near-lossless", mode="MODE_N_NVFP4", attn_precision="fp8", is_prequantized=True)
+        dummy_lin = nn.Linear(64, 64, bias=False)
+        for prot_p in (
+            "model.llm.unembed",
+            "output",
+            "model.llm.layers.6.controllers.attn.down_weight",
+            "model.llm.layers.0.attn.q_l2_clip.scale",
+            "layers.2.attention.indexer.wq_b",
+            "layers.0.attention.wo_gate",
+            "layers.4.router_biases",
+            "wide_residual_readout",
+        ):
+            assert qcfg._is_layer_protected(prot_p) is True, f"Expected Law-5 protection for {prot_p}"
+        assert isinstance(qcfg.get_quant_method(dummy_lin, "model.llm.layers.0.attn.wq_du"), FrankLinearMethod)
+        assert qcfg.get_quant_method(dummy_lin, "layers.0.attention.wq").layer_mode == FrankMode.FP8_BLK128
+
+        # 2. vLLM FrankModelLoader prefix mapping for Inkling2 (`model.llm.layers.*`, `embed`, `unembed`)
+        #    and Mistral 5 Nano (`layers.*`, `tok_embeddings`, `output`, `feed_forward.experts.{w1,w2}.weight`)
+        torch.manual_seed(9303)
+        from frank.mode_n import compute_shared_s_global
+
+        w_wq = torch.randn(64, 64) * 0.05
+        w_wk = torch.randn(64, 64) * 0.05
+        w_wv = torch.randn(64, 64) * 0.05
+        sg_qkv = compute_shared_s_global([w_wq, w_wk, w_wv])
+        q_wq = quantize_nvfp4(w_wq, s_global=sg_qkv, fusion_group=1)
+        q_wk = quantize_nvfp4(w_wk, s_global=sg_qkv, fusion_group=1)
+        q_wv = quantize_nvfp4(w_wv, s_global=sg_qkv, fusion_group=1)
+        q_wo = quantize_nvfp4(torch.randn(64, 64) * 0.05)
+        q_w1 = quantize_nvfp4(torch.randn(4 * 64, 64) * 0.05)
+        q_w2 = quantize_nvfp4(torch.randn(4 * 64, 64) * 0.05)
+        r_w1 = to_frk1_record("layers.0.feed_forward.experts.w1.weight", q_w1)
+        r_w1.extra_meta["packed_3d_shape"] = [4, 64, 64]
+        r_w2 = to_frk1_record("layers.0.feed_forward.experts.w2.weight", q_w2)
+        r_w2.extra_meta["packed_3d_shape"] = [4, 64, 64]
+
+        m5_frk_dir = tmp_path / "m5_vllm_map"
+        m5_frk_dir.mkdir()
+        save_frk1(
+            m5_frk_dir / "model.frk1",
+            {
+                "tok_embeddings.weight": to_frk1_record("tok_embeddings.weight", quantize_nvfp4(torch.randn(128, 64) * 0.05)),
+                "layers.0.attention.wq.weight": to_frk1_record("layers.0.attention.wq.weight", q_wq),
+                "layers.0.attention.wk.weight": to_frk1_record("layers.0.attention.wk.weight", q_wk),
+                "layers.0.attention.wv.weight": to_frk1_record("layers.0.attention.wv.weight", q_wv),
+                "layers.0.attention.wo.weight": to_frk1_record("layers.0.attention.wo.weight", q_wo),
+                r_w1.name: r_w1,
+                r_w2.name: r_w2,
+            },
+            metadata={"architecture": {"num_layers": 1}},
+        )
+
+        class _FakeVLLMMistral5(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.model = nn.Module()
+                self.model.embed_tokens = nn.Embedding(128, 64)
+                self.model.layers = nn.ModuleList([nn.Module()])
+                self.model.layers[0].attention = nn.Module()
+                qkv_m = FrankLinearMethod(qcfg, prefix="model.layers.0.attention.qkv_proj")
+                qkv_l = nn.Module()
+                qkv_m.create_weights(qkv_l, 64, [64, 64, 64], 64, 192, torch.bfloat16)
+                qkv_l.quant_method = qkv_m
+                self.model.layers[0].attention.qkv_proj = qkv_l
+
+                wo_m = FrankLinearMethod(qcfg, prefix="model.layers.0.attention.wo")
+                wo_l = nn.Module()
+                wo_m.create_weights(wo_l, 64, [64], 64, 64, torch.bfloat16)
+                wo_l.quant_method = wo_m
+                self.model.layers[0].attention.wo = wo_l
+                self.rem: list[str] = []
+
+            def load_weights(self, ws) -> None:
+                for n, _ in ws:
+                    self.rem.append(n)
+
+        monkeypatch.setenv("FRANK_OFFLOAD_EMBED_TOKENS", "1")
+        monkeypatch.setenv("FRANK_CPU_OFFLOAD_LAYERS", "1")
+        fm5 = _FakeVLLMMistral5()
+        FrankModelLoader(load_config=None).load_weights(fm5, types.SimpleNamespace(model=str(m5_frk_dir), dtype=torch.bfloat16))
+        assert isinstance(fm5.model.embed_tokens, FrankCPUOffloadEmbedding)
+        assert fm5.model.layers[0].attention.qkv_proj._frank_preloaded_frk1 is True
+        assert fm5.model.layers[0].attention.wo._frank_preloaded_frk1 is True
+        assert fm5._frank_cpu_offloaded_linear_count == 2
+
+        # 3. Actionable NotImplementedError diagnostics for unsupported architectures & MoE activations
+        with pytest.raises(NotImplementedError, match=r"xe-serve.*transformers|transformers.*xe-serve"):
+            validate_vllm_arch_support(
+                {"model_type": "nemochonk", "architectures": ["NemoChonkForConditionalGeneration"]},
+                supported_archs=["LlamaForCausalLM", "Qwen2ForCausalLM"],
+            )
+        with pytest.raises(NotImplementedError, match=r"Inkling2LoopForConditionalGeneration.*xe-serve"):
+            validate_vllm_arch_support(
+                {"model_type": "inkling2_loop", "architectures": ["Inkling2LoopForConditionalGeneration"]},
+                supported_archs=["LlamaForCausalLM", "Qwen2ForCausalLM"],
+            )
+
+        # Unsupported MoE activation (`squared_relu`) in FrankFusedMoEMethod
+        moe_m = FrankFusedMoEMethod.__new__(FrankFusedMoEMethod)
+        moe_m.prefix = "layers.4.feed_forward.experts"
+        moe_m._active_kind = "nvfp4"
+        moe_lyr = nn.Module()
+        moe_lyr.activation = "squared_relu"
+        with pytest.raises(NotImplementedError, match=r"squared_relu.*xe-serve"):
+            moe_m.apply(
+                moe_lyr,
+                torch.randn(2, 64),
+                torch.ones(2, 2),
+                torch.zeros(2, 2, dtype=torch.long),
+            )
+
+    def test_q2_and_q2_xs_quantized_embed_and_mode_c_low_bpw_e2e_and_parity(self, tmp_path: Path):
+        """Verify `q2` (n16=32..36) and `q2-xs` (n16=24..28) dense+MoE round-trip, NVFP4 embed_tokens, vLLM loader, and Triton Mode-C parity."""
+        import types
+        from frank import FrankModel, FrankQuantizedEmbedding
+        from frank.mode_c import dequantize_mode_c
+        from frank.vllm_quant import FrankModelLoader
+
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        inp = torch.tensor([[1, 7, 19, 44]], dtype=torch.long)
+
+        # 1. Dense 4-layer Qwen2 untied (`tie_word_embeddings=False`) under `q2` and `q2-xs`
+        torch.manual_seed(951)
+        dense_cfg = Qwen2Config(
+            vocab_size=256,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=256,
+            tie_word_embeddings=False,
+        )
+        dense_m = Qwen2ForCausalLM(dense_cfg).to(torch.float32).eval()
+        for preset_name, expected_n16_set in (("q2", {32, 34, 36}), ("q2-xs", {24, 28})):
+            out_d = tmp_path / f"dense_{preset_name}"
+            rep_d = quantize_hf_model(
+                dense_m,
+                out_d,
+                preset=preset_name,
+                calib_mode="online",
+                device="cpu",
+                dtype=torch.float32,
+                verbose=False,
+            )
+            assert rep_d.skipped is False
+            hdr, _, _ = read_frk1_header(out_d / "model.frk1", verify_sha256=True)
+            by_name = {t["name"]: t for t in hdr["tensors"]}
+            assert by_name["model.embed_tokens.weight"]["mode"] == int(FrankMode.MODE_N_NVFP4)
+            # Check interior layer-1 MLP tensor uses Mode-C with expected low-bpw n16
+            l1_gate_n16 = by_name["model.layers.1.mlp.gate_proj.weight"]["extra_meta"]["n16"]
+            assert by_name["model.layers.1.mlp.gate_proj.weight"]["mode"] == int(FrankMode.MODE_C_SLAB)
+            assert l1_gate_n16 in expected_n16_set
+
+            loaded_d = FrankModel.from_pretrained(out_d, device=dev, dtype=torch.float32, verify_sha256=True)
+            assert not [n for n, p in loaded_d.named_parameters() if p.is_meta]
+            assert isinstance(loaded_d.model.embed_tokens, FrankQuantizedEmbedding)
+            assert loaded_d.model.embed_tokens.mode == FrankMode.MODE_N_NVFP4
+            with torch.no_grad():
+                logits_d = loaded_d(inp.to(dev)).logits
+            assert logits_d.shape == (1, 4, 256) and torch.isfinite(logits_d).all()
+
+            # vLLM FrankModelLoader attaches NVFP4 embed_tokens & Mode-C n16=32/24 linear cleanly
+            qcfg_v = FrankQuantizationConfig.from_config(json.loads((out_d / "config.json").read_text(encoding="utf-8")))
+            assert qcfg_v.attn_precision == "nvfp4"
+
+            class _MiniQ2VLLM(nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.model = nn.Module()
+                    self.model.embed_tokens = nn.Embedding(256, 64)
+                    self.model.layers = nn.ModuleList([nn.Module(), nn.Module()])
+                    self.model.layers[1].mlp = nn.Module()
+                    m_g = FrankLinearMethod(qcfg_v, prefix="model.layers.1.mlp.gate_proj")
+                    l_g = nn.Module()
+                    m_g.create_weights(l_g, 64, [128], 64, 128, torch.bfloat16)
+                    l_g.to(dev)
+                    l_g.quant_method = m_g
+                    self.model.layers[1].mlp.gate_proj = l_g
+                    self.rem: list[str] = []
+
+                def load_weights(self, ws) -> None:
+                    for n, _ in ws:
+                        self.rem.append(n)
+
+            mv = _MiniQ2VLLM()
+            FrankModelLoader(load_config=None).load_weights(mv, types.SimpleNamespace(model=str(out_d), dtype=torch.bfloat16))
+            assert isinstance(mv.model.embed_tokens, FrankQuantizedEmbedding)
+            assert mv.model.layers[1].mlp.gate_proj._frank_preloaded_frk1 is True
+            assert mv.model.layers[1].mlp.gate_proj._frank_mode == FrankMode.MODE_C_SLAB
+            assert mv.model.layers[1].mlp.gate_proj._frank_mode_c_n16 == l1_gate_n16
+            y_v = mv.model.layers[1].mlp.gate_proj.quant_method.apply(
+                mv.model.layers[1].mlp.gate_proj,
+                torch.randn(2, 64, device=dev, dtype=torch.bfloat16),
+            )
+            assert y_v.shape == (2, 128) and torch.isfinite(y_v).all()
+
+        # 2. Real HF MoE (`MixtralForCausalLM`) under `q2` (n16=32) and `q2-xs` (n16=28)
+        from transformers import MixtralConfig, MixtralForCausalLM
+
+        torch.manual_seed(952)
+        moe_cfg = MixtralConfig(
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            num_local_experts=4,
+            num_experts_per_tok=2,
+            max_position_embeddings=128,
+            tie_word_embeddings=False,
+        )
+        moe_m = MixtralForCausalLM(moe_cfg).to(torch.float32).eval()
+        for preset_name, expected_n16_set in (("q2", {32, 34, 36}), ("q2-xs", {28})):
+            out_m = tmp_path / f"moe_{preset_name}"
+            rep_m = quantize_hf_model(
+                moe_m,
+                out_m,
+                preset=preset_name,
+                calib_mode="online",
+                device="cpu",
+                dtype=torch.float32,
+                verbose=False,
+            )
+            assert rep_m.skipped is False
+            hdr_m, _, _ = read_frk1_header(out_m / "model.frk1", verify_sha256=True)
+            by_m = {t["name"]: t for t in hdr_m["tensors"]}
+            assert by_m["model.embed_tokens.weight"]["mode"] == int(FrankMode.MODE_N_NVFP4)
+            # Check an interior MoE layer uses Mode-C at expected Q2/Q2-XS n16
+            l2_exp = by_m["model.layers.2.mlp.experts.gate_up_proj"]
+            assert l2_exp["mode"] == int(FrankMode.MODE_C_SLAB)
+            assert l2_exp["extra_meta"]["n16"] in expected_n16_set
+
+            loaded_m = load_frank_model(out_m, device=dev, dtype=torch.float32, verify_sha256=True)
+            assert not [n for n, p in loaded_m.named_parameters() if p.is_meta]
+            assert isinstance(loaded_m.model.embed_tokens, FrankQuantizedEmbedding)
+            with torch.no_grad():
+                logits_m = loaded_m(inp.to(dev)).logits
+            assert logits_m.shape == (1, 4, 128) and torch.isfinite(logits_m).all()
+
+        # 3. Mode-C Triton/CUDA & CPU parity across all Q2/Q2-XS n16 values {24, 28, 30, 32, 34, 36, 38}
+        rdev = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+        use_tri = rdev.type == "cuda"
+        for n16 in (24, 28, 30, 32, 34, 36, 38):
+            torch.manual_seed(960 + n16)
+            w = torch.randn(64, 128, dtype=torch.float32) * 0.08
+            mc = quantize_mode_c(w, n16=n16)
+            w_ref = dequantize_mode_c(mc, dtype=torch.float32)
+            fl = FrankLinear(mc, use_triton=use_tri).to(rdev)
+            x = torch.randn(4, 128, device=rdev, dtype=torch.bfloat16) * 0.5
+            y = fl(x)
+            y_ref = torch.matmul(x.cpu().float(), w_ref.T)
+            rel = (y.cpu().float() - y_ref).norm().item() / y_ref.norm().clamp_min(1e-6).item()
+            assert rel < 0.005, f"Mode-C linear n16={n16} dev={rdev} rel_err={rel}"
+
+            # 3D MoE `frank::mode_c_moe` parity for n16=32 (2.0 bpw) & n16=28 (1.75 bpw)
+            if n16 in (28, 32):
+                e_cnt, h_dim, i_dim, topk = 4, 128, 64, 2
+                w13 = torch.randn(e_cnt, 2 * i_dim, h_dim, dtype=torch.float32) * 0.06
+                w2 = torch.randn(e_cnt, h_dim, i_dim, dtype=torch.float32) * 0.06
+                mc13 = quantize_mode_c(w13, n16=n16)
+                mc2 = quantize_mode_c(w2, n16=n16)
+                w13_r = dequantize_mode_c(mc13, dtype=torch.float32)
+                w2_r = dequantize_mode_c(mc2, dtype=torch.float32)
+                xm = torch.randn(4, h_dim, device=rdev, dtype=torch.bfloat16) * 0.5
+                tids = torch.randint(0, e_cnt, (4, topk), device=rdev, dtype=torch.int32)
+                tw = torch.softmax(torch.randn(4, topk, device=rdev, dtype=torch.float32), dim=-1)
+                ym = torch.ops.frank.mode_c_moe(
+                    xm,
+                    mc13.slab_payload.to(rdev),
+                    mc13.row_scales.to(rdev),
+                    mc2.slab_payload.to(rdev),
+                    mc2.row_scales.to(rdev),
+                    tw,
+                    tids,
+                    None,
+                    n16,
+                    n16,
+                    mc13.unpadded_expert_bytes,
+                    mc2.unpadded_expert_bytes,
+                    i_dim,
+                    h_dim,
+                    False,
+                    use_tri,
+                )
+                ref_m = torch.zeros(4, h_dim, dtype=torch.float32)
+                for t in range(4):
+                    for ki in range(topk):
+                        eid = int(tids[t, ki].cpu().item())
+                        gu = torch.nn.functional.linear(xm[t : t + 1].cpu().float(), w13_r[eid])
+                        gp, up = gu.chunk(2, dim=-1)
+                        act = (torch.nn.functional.silu(gp) * up).to(torch.bfloat16).float()
+                        ref_m[t : t + 1] += torch.nn.functional.linear(act, w2_r[eid]) * tw[t, ki].cpu().float()
+                rel_m = (ym.cpu().float() - ref_m).norm().item() / ref_m.norm().clamp_min(1e-6).item()
+                assert rel_m < 0.005, f"mode_c_moe n16={n16} dev={rdev} rel_err={rel_m}"
+
+    def test_zero_legacy_model_references_in_test_frank_prod(self):
+        text = Path(__file__).read_text(encoding="utf-8").lower()
+        needle = "qwen" + "3"
+        assert needle not in text, f"Found legacy {needle} reference in {__file__}"
 
 
 

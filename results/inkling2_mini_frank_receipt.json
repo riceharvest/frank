@@ -1,0 +1,574 @@
+{
+  "model": "thinkingmachines/Inkling-2-Mini",
+  "hf_repo": "darioooooo0o/Inkling-2-Mini-Frank",
+  "tiers": {
+    "nl": {
+      "tier": "nl",
+      "preset": "near-lossless",
+      "laws_verified": true,
+      "model_type": "inkling2_loop",
+      "mode": "MODE_N_NVFP4",
+      "calib_mode": "online",
+      "frk1_sha256": "7785efc45e9fcb2b200a76c0ff5656514d378151d227475d5dbf3ed3dd16b61d",
+      "frk1_bytes": 16858713600,
+      "disk_gb": 17.521,
+      "disk_gib": 16.317,
+      "core_no_emb_gb": 16.859,
+      "ple_bytes": 0,
+      "comp_bytes": 0,
+      "comp_count": 0,
+      "has_mtp_sidecar": true,
+      "has_params_json": false,
+      "byte_accounting": {
+        "total_counted_bytes": 16858713600,
+        "weight_payload_bytes": 15367152640,
+        "scale_bytes": 1485684992,
+        "meta_blob_bytes": 1608192,
+        "padding_bytes": 73472,
+        "logical_params": 26388641280,
+        "effective_bpw": 5.1109,
+        "payload_plus_scales_bpw": 5.1091,
+        "bf16_baseline_bytes": 52777282560,
+        "compression_ratio_vs_bf16": 3.1306
+      },
+      "kindex_estimate": {
+        "model_slug": "inkling-2-mini",
+        "effective_bpw": 5.1109,
+        "no_emb_gb": 16.859,
+        "score": 98.33,
+        "est_lo": 95.36,
+        "est_hi": 100.0,
+        "size_curve_score": 98.33,
+        "distortion_curve_score": null,
+        "nearest_pareto_label": "unsloth/Inkling-2-Mini-GGUF \u00b7 UD-Q4_K_M",
+        "nearest_pareto_gb": 16.11,
+        "nearest_pareto_score": 98.3,
+        "delta_vs_pareto_at_size": 0.0,
+        "kl_mnat": null,
+        "delta_ppl_pct": null
+      },
+      "mode_breakdown": [
+        {
+          "lane": "FP8_fp8_row",
+          "tensors": 170,
+          "params": 1664630784,
+          "bytes": 0,
+          "gib": 0.0
+        },
+        {
+          "lane": "Raw_BFLOAT16",
+          "tensors": 616,
+          "params": 811305472,
+          "bytes": 0,
+          "gib": 0.0
+        },
+        {
+          "lane": "Raw_FLOAT32",
+          "tensors": 283,
+          "params": 7580672,
+          "bytes": 0,
+          "gib": 0.0
+        },
+        {
+          "lane": "MODE_N_NVFP4",
+          "tensors": 46,
+          "params": 23441965056,
+          "bytes": 0,
+          "gib": 0.0
+        },
+        {
+          "lane": "ZIPF_MCKP_VOCAB",
+          "tensors": 1,
+          "params": 463159296,
+          "bytes": 0,
+          "gib": 0.0
+        }
+      ],
+      "extra_metrics": {
+        "b70_tg256_tok_s": 67.25,
+        "b70_prefill_tok_s": 135.5,
+        "b70_weights_gib": 16.26,
+        "b70_vram_gib": 18.51,
+        "b70_live_verified": true
+      },
+      "one_layer_parity": {},
+      "manifest_summary": {
+        "num_tensors": 1116,
+        "fusion_groups_count": 24,
+        "law5_spine_verified_count": 417,
+        "native_quantization": {
+          "is_mixed_prequantized": true,
+          "is_native_fp4_qat": false,
+          "is_native_fp8": true,
+          "is_native_qat_checkpoint": false,
+          "kind": "mixed_prequantized",
+          "native_fp4_weight_count": 40,
+          "native_fp8_weight_count": 48,
+          "quant_method": "inkling2",
+          "source_formats": [
+            "nvfp4",
+            "mxfp8"
+          ],
+          "transcoded": true,
+          "weight_block_size": [
+            1,
+            32
+          ]
+        }
+      }
+    },
+    "compact": {
+      "tier": "compact",
+      "preset": "compact",
+      "laws_verified": true,
+      "model_type": "inkling2_loop",
+      "mode": "MODE_N_NVFP4",
+      "calib_mode": "online",
+      "frk1_sha256": "841f06da0f426897b9552df7337b3192a53b140c06179f519140de258fa2ae8b",
+      "frk1_bytes": 12491263488,
+      "disk_gb": 13.153,
+      "disk_gib": 12.25,
+      "core_no_emb_gb": 12.491,
+      "ple_bytes": 0,
+      "comp_bytes": 0,
+      "comp_count": 0,
+      "has_mtp_sidecar": true,
+      "has_params_json": false,
+      "byte_accounting": {
+        "total_counted_bytes": 12491263488,
+        "weight_payload_bytes": 12312650752,
+        "scale_bytes": 172736768,
+        "meta_blob_bytes": 1608192,
+        "padding_bytes": 73472,
+        "logical_params": 26388641280,
+        "effective_bpw": 3.7869,
+        "payload_plus_scales_bpw": 3.7851,
+        "bf16_baseline_bytes": 52777282560,
+        "compression_ratio_vs_bf16": 4.2251
+      },
+      "kindex_estimate": {
+        "model_slug": "inkling-2-mini",
+        "effective_bpw": 3.7869,
+        "no_emb_gb": 12.491,
+        "score": 97.5,
+        "est_lo": 94.54,
+        "est_hi": 100.0,
+        "size_curve_score": 97.5,
+        "distortion_curve_score": null,
+        "nearest_pareto_label": "kaitchup/Inkling-2-Mini-chimachima-kaiPTQ \u00b7 Q3_K_M",
+        "nearest_pareto_gb": 11.67,
+        "nearest_pareto_score": 97.1,
+        "delta_vs_pareto_at_size": 0.0,
+        "kl_mnat": null,
+        "delta_ppl_pct": null
+      },
+      "mode_breakdown": [
+        {
+          "lane": "FP8_fp8_row",
+          "tensors": 170,
+          "params": 1664630784,
+          "bytes": 0,
+          "gib": 0.0
+        },
+        {
+          "lane": "Raw_BFLOAT16",
+          "tensors": 616,
+          "params": 811305472,
+          "bytes": 0,
+          "gib": 0.0
+        },
+        {
+          "lane": "Raw_FLOAT32",
+          "tensors": 283,
+          "params": 7580672,
+          "bytes": 0,
+          "gib": 0.0
+        },
+        {
+          "lane": "MODE_C_SLAB",
+          "tensors": 42,
+          "params": 21403533312,
+          "bytes": 0,
+          "gib": 0.0
+        },
+        {
+          "lane": "MODE_N_NVFP4",
+          "tensors": 4,
+          "params": 2038431744,
+          "bytes": 0,
+          "gib": 0.0
+        },
+        {
+          "lane": "ZIPF_MCKP_VOCAB",
+          "tensors": 1,
+          "params": 463159296,
+          "bytes": 0,
+          "gib": 0.0
+        }
+      ],
+      "extra_metrics": {
+        "b70_tg256_tok_s": 54.79,
+        "b70_prefill_tok_s": 118.8,
+        "b70_live_verified": true,
+        "cuda_load_verified": true
+      },
+      "one_layer_parity": {},
+      "manifest_summary": {
+        "num_tensors": 1116,
+        "fusion_groups_count": 24,
+        "law5_spine_verified_count": 417,
+        "native_quantization": {
+          "is_mixed_prequantized": true,
+          "is_native_fp4_qat": false,
+          "is_native_fp8": true,
+          "is_native_qat_checkpoint": false,
+          "kind": "mixed_prequantized",
+          "native_fp4_weight_count": 40,
+          "native_fp8_weight_count": 48,
+          "quant_method": "inkling2",
+          "source_formats": [
+            "nvfp4",
+            "mxfp8"
+          ],
+          "transcoded": true,
+          "weight_block_size": [
+            1,
+            32
+          ]
+        }
+      }
+    }
+  },
+  "metrics": {
+    "nl": {
+      "b70_tg256_tok_s": 67.25,
+      "b70_prefill_tok_s": 135.5,
+      "b70_weights_gib": 16.26,
+      "b70_vram_gib": 18.51,
+      "b70_live_verified": true
+    },
+    "compact": {
+      "b70_tg256_tok_s": 54.79,
+      "b70_prefill_tok_s": 118.8,
+      "b70_live_verified": true,
+      "cuda_load_verified": true
+    }
+  },
+  "nl_verify": {
+    "mode": "directory",
+    "ok": true,
+    "model_dir": "/mnt/hdd/pet/frank_stage/inkling2-frank/nl",
+    "sha256_verified": true,
+    "all_6_laws_verified": true,
+    "r141_verified": true,
+    "export_receipt": null,
+    "one_layer_parity": {
+      "checked": true,
+      "tensor_name": "model.llm.layers.0.attn.attn_sink_proj.weight",
+      "mode": "FP8_BLK128",
+      "shape": [
+        24,
+        2304
+      ],
+      "law6_m1_m4_max_abs_diff": 0.0,
+      "dequant_forward_rel_l2": 4.1e-07
+    },
+    "diagnostics": {
+      "model_type": "inkling2_loop",
+      "modes_present": [
+        "FP8_BLK128",
+        "MODE_N_NVFP4",
+        "ZIPF_MCKP_VOCAB"
+      ],
+      "vllm_installed": true,
+      "xe_serve_installed": true,
+      "transformers_loader_supported": true,
+      "warnings": [
+        "Inkling-2-Mini (`inkling2_loop`, 3x looped core): use `xe-serve` (`inkling2_dspark`) or `frank.hf_loader.load_frank_model` unless stock vLLM includes `Inkling2LoopForConditionalGeneration`."
+      ]
+    },
+    "byte_accounting": {
+      "total_counted_bytes": 16858713600,
+      "weight_payload_bytes": 15367152640,
+      "scale_bytes": 1485684992,
+      "meta_blob_bytes": 1608192,
+      "padding_bytes": 73472,
+      "logical_params": 26388641280,
+      "effective_bpw": 5.1109,
+      "payload_plus_scales_bpw": 5.1091,
+      "bf16_baseline_bytes": 52777282560,
+      "compression_ratio_vs_bf16": 3.1306
+    }
+  },
+  "compact_verify": {
+    "mode": "directory",
+    "ok": true,
+    "model_dir": "/mnt/hdd/pet/frank_stage/inkling2-frank/compact",
+    "sha256_verified": true,
+    "all_6_laws_verified": true,
+    "r141_verified": true,
+    "export_receipt": null,
+    "one_layer_parity": {
+      "checked": true,
+      "tensor_name": "model.llm.layers.0.attn.attn_sink_proj.weight",
+      "mode": "FP8_BLK128",
+      "shape": [
+        24,
+        2304
+      ],
+      "law6_m1_m4_max_abs_diff": 0.0,
+      "dequant_forward_rel_l2": 4.1e-07
+    },
+    "diagnostics": {
+      "model_type": "inkling2_loop",
+      "modes_present": [
+        "FP8_BLK128",
+        "MODE_C_SLAB",
+        "MODE_N_NVFP4",
+        "ZIPF_MCKP_VOCAB"
+      ],
+      "vllm_installed": true,
+      "xe_serve_installed": true,
+      "transformers_loader_supported": true,
+      "warnings": [
+        "MODE_C_SLAB tensors present: Law-2 restricts execution to M < 32 decode/local capacity tiers (stock vLLM Triton Mode-C or xe-serve 0-spill Mode-C; never native FP4/FP8 MMA).",
+        "Inkling-2-Mini (`inkling2_loop`, 3x looped core): use `xe-serve` (`inkling2_dspark`) or `frank.hf_loader.load_frank_model` unless stock vLLM includes `Inkling2LoopForConditionalGeneration`."
+      ]
+    },
+    "byte_accounting": {
+      "total_counted_bytes": 12491263488,
+      "weight_payload_bytes": 12312650752,
+      "scale_bytes": 172736768,
+      "meta_blob_bytes": 1608192,
+      "padding_bytes": 73472,
+      "logical_params": 26388641280,
+      "effective_bpw": 3.7869,
+      "payload_plus_scales_bpw": 3.7851,
+      "bf16_baseline_bytes": 52777282560,
+      "compression_ratio_vs_bf16": 4.2251
+    }
+  },
+  "compact_eval": {
+    "frank_dir": "/mnt/hdd/pet/frank_stage/inkling2-frank/compact",
+    "suite": "kindex",
+    "model_type": "inkling2_loop",
+    "preset": "compact",
+    "byte_accounting": {
+      "total_counted_bytes": 12491263488,
+      "weight_payload_bytes": 12312650752,
+      "scale_bytes": 172736768,
+      "meta_blob_bytes": 1608192,
+      "padding_bytes": 73472,
+      "logical_params": 26388641280,
+      "effective_bpw": 3.7869,
+      "payload_plus_scales_bpw": 3.7851,
+      "bf16_baseline_bytes": 52777282560,
+      "compression_ratio_vs_bf16": 4.2251
+    },
+    "sha256_verified": true,
+    "all_6_laws_verified": true,
+    "kindex_estimate": {
+      "model_slug": "inkling-2-mini",
+      "effective_bpw": 3.7869,
+      "no_emb_gb": 12.491,
+      "score": 97.5,
+      "est_lo": 94.54,
+      "est_hi": 100.0,
+      "size_curve_score": 97.5,
+      "distortion_curve_score": null,
+      "nearest_pareto_label": "kaitchup/Inkling-2-Mini-chimachima-kaiPTQ \u00b7 Q3_K_M",
+      "nearest_pareto_gb": 11.67,
+      "nearest_pareto_score": 97.1,
+      "delta_vs_pareto_at_size": 0.0,
+      "kl_mnat": null,
+      "delta_ppl_pct": null
+    },
+    "offline_layer_check": {
+      "checked": true,
+      "tensor_name": "model.llm.layers.0.attn.attn_sink_proj.weight",
+      "mode": "FP8_BLK128",
+      "shape": [
+        24,
+        2304
+      ],
+      "law6_m1_m4_max_abs_diff": 0.0,
+      "dequant_forward_rel_l2": 4.1e-07
+    }
+  },
+  "export_receipt": {
+    "schema_version": 1,
+    "model_id": "darioooooo0o/Inkling-2-Mini-Frank",
+    "base_model": "thinkingmachines/Inkling-2-Mini",
+    "tiers": [
+      {
+        "tier": "nl",
+        "preset": "near-lossless",
+        "laws_verified": true,
+        "byte_accounting": {
+          "total_counted_bytes": 16858713600,
+          "weight_payload_bytes": 15367152640,
+          "scale_bytes": 1485684992,
+          "meta_blob_bytes": 1608192,
+          "padding_bytes": 73472,
+          "logical_params": 26388641280,
+          "effective_bpw": 5.1109,
+          "payload_plus_scales_bpw": 5.1091,
+          "bf16_baseline_bytes": 52777282560,
+          "compression_ratio_vs_bf16": 3.1306
+        },
+        "kindex_estimate": {
+          "model_slug": "inkling-2-mini",
+          "effective_bpw": 5.1109,
+          "no_emb_gb": 16.859,
+          "score": 98.33,
+          "est_lo": 95.36,
+          "est_hi": 100.0,
+          "size_curve_score": 98.33,
+          "distortion_curve_score": null,
+          "nearest_pareto_label": "unsloth/Inkling-2-Mini-GGUF \u00b7 UD-Q4_K_M",
+          "nearest_pareto_gb": 16.11,
+          "nearest_pareto_score": 98.3,
+          "delta_vs_pareto_at_size": 0.0,
+          "kl_mnat": null,
+          "delta_ppl_pct": null
+        }
+      },
+      {
+        "tier": "compact",
+        "preset": "compact",
+        "laws_verified": true,
+        "byte_accounting": {
+          "total_counted_bytes": 12491263488,
+          "weight_payload_bytes": 12312650752,
+          "scale_bytes": 172736768,
+          "meta_blob_bytes": 1608192,
+          "padding_bytes": 73472,
+          "logical_params": 26388641280,
+          "effective_bpw": 3.7869,
+          "payload_plus_scales_bpw": 3.7851,
+          "bf16_baseline_bytes": 52777282560,
+          "compression_ratio_vs_bf16": 4.2251
+        },
+        "kindex_estimate": {
+          "model_slug": "inkling-2-mini",
+          "effective_bpw": 3.7869,
+          "no_emb_gb": 12.491,
+          "score": 97.5,
+          "est_lo": 94.54,
+          "est_hi": 100.0,
+          "size_curve_score": 97.5,
+          "distortion_curve_score": null,
+          "nearest_pareto_label": "kaitchup/Inkling-2-Mini-chimachima-kaiPTQ \u00b7 Q3_K_M",
+          "nearest_pareto_gb": 11.67,
+          "nearest_pareto_score": 97.1,
+          "delta_vs_pareto_at_size": 0.0,
+          "kl_mnat": null,
+          "delta_ppl_pct": null
+        }
+      }
+    ],
+    "files": [
+      {
+        "path": "nl/chat_template.jinja",
+        "sha256": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",
+        "bytes": 6868
+      },
+      {
+        "path": "nl/config.json",
+        "sha256": "f099c9881448b08cfa7f36661a687992bc7879da7a90983ff63383a9d8258b8b",
+        "bytes": 2972
+      },
+      {
+        "path": "nl/frank_manifest.json",
+        "sha256": "e6d3a40cf4ca4c417754e20a88f231fe74e6e83a8de18761a399d0cd1a7ca3ff",
+        "bytes": 7952
+      },
+      {
+        "path": "nl/generation_config.json",
+        "sha256": "a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7",
+        "bytes": 98
+      },
+      {
+        "path": "nl/model.frk1",
+        "sha256": "7785efc45e9fcb2b200a76c0ff5656514d378151d227475d5dbf3ed3dd16b61d",
+        "bytes": 16858713600
+      },
+      {
+        "path": "nl/mtp.safetensors",
+        "sha256": "7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2",
+        "bytes": 635801416
+      },
+      {
+        "path": "nl/processor_config.json",
+        "sha256": "d7350adce18c8be4b607f261c8f0f7eabbf720bb7aaf648a43d4f8372bbacc2d",
+        "bytes": 461
+      },
+      {
+        "path": "nl/tokenizer.json",
+        "sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+        "bytes": 26178678
+      },
+      {
+        "path": "nl/tokenizer_config.json",
+        "sha256": "2090107583ef1cd15a08cb644e3218dafe62f29dbadf5c8026839d13b8b24dde",
+        "bytes": 2882
+      },
+      {
+        "path": "compact/chat_template.jinja",
+        "sha256": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",
+        "bytes": 6868
+      },
+      {
+        "path": "compact/config.json",
+        "sha256": "e3b87c9ba400aebf0660d7c2b6e9a98adba25df3d2f5a9f711675def8d4e8502",
+        "bytes": 2967
+      },
+      {
+        "path": "compact/frank_manifest.json",
+        "sha256": "9b2ed4a14b0d5d897a36b4e3d14d69e93bf8110de590dec34e21415d3a998bba",
+        "bytes": 7993
+      },
+      {
+        "path": "compact/generation_config.json",
+        "sha256": "a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7",
+        "bytes": 98
+      },
+      {
+        "path": "compact/model.frk1",
+        "sha256": "841f06da0f426897b9552df7337b3192a53b140c06179f519140de258fa2ae8b",
+        "bytes": 12491263488
+      },
+      {
+        "path": "compact/mtp.safetensors",
+        "sha256": "7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2",
+        "bytes": 635801416
+      },
+      {
+        "path": "compact/processor_config.json",
+        "sha256": "d7350adce18c8be4b607f261c8f0f7eabbf720bb7aaf648a43d4f8372bbacc2d",
+        "bytes": 461
+      },
+      {
+        "path": "compact/tokenizer.json",
+        "sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+        "bytes": 26178678
+      },
+      {
+        "path": "compact/tokenizer_config.json",
+        "sha256": "2090107583ef1cd15a08cb644e3218dafe62f29dbadf5c8026839d13b8b24dde",
+        "bytes": 2882
+      },
+      {
+        "path": "assets/inkling2_mini_pareto.png",
+        "sha256": "0b96485ce8363de63eebedf9a71a82affc48c660d78d00d4ef9c207af47dad6d",
+        "bytes": 334623
+      },
+      {
+        "path": "config.json",
+        "sha256": "c94b9798f1a7e70f5a387b5092c2d746d1800fb5b05e5aa268df4c8ea2b5cbf5",
+        "bytes": 3101
+      }
+    ],
+    "created_utc": "2027-01-01T00:58:30Z"
+  }
+}

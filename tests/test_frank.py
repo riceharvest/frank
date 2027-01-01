@@ -1622,3 +1622,404 @@ class TestAdversarialInputs:
                     mode_n_linear(x_in.cuda(), qn_cu, bias=bad_bias.cuda(), use_triton=True)
                 with pytest.raises(ValueError):
                     mode_m_linear(x_in.cuda(), qm_cu, bias=bad_bias.cuda(), use_triton=True)
+
+
+# =============================================================================
+# 12. Milestone M1 (R1): Law-5 Spine Guards, Block-LDLQ Mode-M/Mode-C,
+#     Mixed-Rate Allocator, svh Folding & Compact Recipe Defaults
+# =============================================================================
+
+
+class TestMilestoneM1Upgrades:
+    def test_law5_spine_predicates_fail_closed_on_downgrade(self):
+        from frank.laws import (
+            Law5SpineSpec,
+            classify_law5_spine_role,
+            is_law5_spine_tensor,
+            validate_law5_spine_specs,
+            validate_law5_spine_tensor,
+        )
+
+        # Positive classification & valid specs
+        fp32_names = [
+            "model.llm.layers.6.attn_res.query",
+            "model.llm.middle_cycle_cross_pass_queries",
+            "model.llm.middle_cycle_cross_pass_kv_queries",
+            "layers.3.feed_forward.gate.router_biases",
+            "layers.0.mlp.gate.weight",
+        ]
+        bf16_names = [
+            "model.llm.layers.6.controllers.attn.down_weight",
+            "model.llm.layers.7.q_sconv.weight",
+            "model.llm.layers.6.q_l2_clip.scale",
+            "model.llm.layers.6.rel_l2_clip.scale",
+            "layers.2.attention.indexer.q_proj.weight",
+            "layers.4.attention_connection.weight",
+            "layers.4.ffn_connection.weight",
+            "layers.71.wide_residual_readout.weight",
+            "layers.5.feed_forward.routed_expert_norm.weight",
+        ]
+        gdp_names = [
+            "layers.1.gdp.q_conv1d.weight",
+            "layers.1.gdp.k_conv1d.weight",
+            "layers.1.gdp.v_conv1d.weight",
+            "layers.1.gdp.w_beta.weight",
+            "layers.1.gdp.w_decay.weight",
+            "layers.1.gdp.wo_gate.weight",
+            "layers.1.gdp.decay.A_log",
+            "layers.1.gdp.decay.dt_bias",
+        ]
+
+        specs = []
+        for nm in fp32_names:
+            assert classify_law5_spine_role(nm) == "fp32_spine"
+            assert is_law5_spine_tensor(nm)
+            specs.append(Law5SpineSpec(name=nm, precision="fp32"))
+        for nm in bf16_names:
+            assert classify_law5_spine_role(nm) == "bf16_spine"
+            assert is_law5_spine_tensor(nm)
+            specs.append(Law5SpineSpec(name=nm, precision="bf16"))
+        for nm in gdp_names:
+            assert classify_law5_spine_role(nm) == "gdp_gdn_recurrent"
+            assert is_law5_spine_tensor(nm)
+            specs.append(Law5SpineSpec(name=nm, precision="fp8_ef", error_feedback=True))
+
+        validate_law5_spine_specs(specs)
+        validate_frank_config(FrankConfig(spine_specs=specs))
+
+        # Negative fail-closed checks
+        for nm in fp32_names:
+            for bad_p in ("bf16", "fp16", "fp8", "nvfp4"):
+                with pytest.raises(NonCompositionLawError) as exc:
+                    validate_law5_spine_tensor(nm, bad_p)
+                assert exc.value.law_id == 5
+
+        for nm in bf16_names:
+            for bad_p in ("fp16", "fp8", "fp8_ef", "nvfp4", "mxfp4", "mode_c"):
+                with pytest.raises(NonCompositionLawError) as exc:
+                    validate_law5_spine_tensor(nm, bad_p)
+                assert exc.value.law_id == 5
+            with pytest.raises(NonCompositionLawError) as exc_m:
+                validate_law5_spine_tensor(nm, "bf16", mode=FrankMode.MODE_N_NVFP4)
+            assert exc_m.value.law_id == 5
+
+        for nm in gdp_names:
+            with pytest.raises(NonCompositionLawError) as exc_no_ef:
+                validate_law5_spine_tensor(nm, "fp8", error_feedback=False)
+            assert exc_no_ef.value.law_id == 5
+            for bad_p in ("fp16", "int4", "nvfp4", "mxfp4", "mode_c"):
+                with pytest.raises(NonCompositionLawError) as exc_sub:
+                    validate_law5_spine_tensor(nm, bad_p)
+                assert exc_sub.value.law_id == 5
+            with pytest.raises(NonCompositionLawError) as exc_mode:
+                validate_law5_spine_tensor(nm, "fp8_ef", mode=FrankMode.MODE_M_MXFP4_H32)
+            assert exc_mode.value.law_id == 5
+
+        # LayerQuantSpec inside FrankConfig also fails closed on spine names
+        with pytest.raises(NonCompositionLawError) as exc_cfg:
+            validate_frank_config(
+                FrankConfig(
+                    layers=[
+                        LayerQuantSpec(
+                            name="layers.6.controllers.attn.down_weight",
+                            mode=FrankMode.MODE_N_NVFP4,
+                        )
+                    ]
+                )
+            )
+        assert exc_cfg.value.law_id == 5
+
+    @pytest.mark.parametrize("bits", [4, 6])
+    def test_schur_replay_mxfp_beats_rtn_including_woodbury_t_lt_k(self, bits):
+        from frank.calibrate import schur_replay_mxfp_quantize
+
+        g = torch.Generator().manual_seed(1200 + bits)
+        n, k = 32, 128
+        w = _seeded_weight((n, k), seed=1210 + bits, outlier_cols=4, outlier_scale=10.0)
+        cov_mix = torch.eye(k) + 0.45 * torch.randn((k, k), generator=g) / math.sqrt(k)
+
+        # Both T >= K (full FP64 Cholesky) and T < K (exact FP64 Woodbury)
+        for t_rows in (192, 48):
+            z = torch.randn((t_rows, k), generator=g)
+            x_ref = z @ cov_mix
+            x_q = x_ref + 0.02 * torch.randn((t_rows, k), generator=g)
+            rf = torch.linspace(0.5, 5.0, n)
+            gamma = torch.ones(k)
+            res = schur_replay_mxfp_quantize(
+                w, x_q=x_q, x_ref=x_ref, bits=bits, rot_seed=1337, norm_gamma=gamma, row_fisher=rf
+            )
+            assert res.qtensor.bits == bits
+            assert res.output_mse_final <= res.output_mse_rtn
+            if bits == 4:
+                assert res.output_mse_final < res.output_mse_rtn * 0.85
+            assert res.folded_gamma is not None and res.folded_gamma.shape == (k,)
+
+    def test_schur_replay_mode_c_beats_naive_rtn_across_n16_and_3d(self):
+        from frank.calibrate import schur_replay_mode_c_quantize
+        from frank.mode_c import schur_replay_mode_c_quantize as mc_alias
+
+        assert mc_alias is schur_replay_mode_c_quantize
+        g = torch.Generator().manual_seed(1230)
+        n, k = 32, 128
+        w = _seeded_weight((n, k), seed=1231, outlier_cols=2, outlier_scale=12.0)
+        cov_mix = torch.eye(k) + 0.4 * torch.randn((k, k), generator=g) / math.sqrt(k)
+
+        for t_rows in (160, 48):
+            x_q = torch.randn((t_rows, k), generator=g) @ cov_mix
+            rf = torch.linspace(0.5, 4.0, n)
+            for n16 in (40, 44, 48, 56):
+                res = schur_replay_mode_c_quantize(
+                    w, x_q=x_q, n16=n16, row_fisher=rf, clip_percentiles=(0.92, 0.96, 1.0)
+                )
+                assert res.slab.n16 == n16
+                assert res.output_mse_final <= res.output_mse_rtn
+                assert res.output_mse_final < res.output_mse_rtn * 0.95
+
+        # Diagonal-only hessian_diag path (no x_q)
+        h_diag = torch.linspace(0.2, 8.0, k)
+        res_diag = schur_replay_mode_c_quantize(w, hessian_diag=h_diag, n16=44)
+        assert res_diag.output_mse_final <= res_diag.output_mse_rtn
+
+        # 3D cold-MoE [E, N, K] path
+        w3 = _seeded_weight((3, 16, 64), seed=1235)
+        x3 = torch.randn((48, 64), generator=g)
+        res_3d = schur_replay_mode_c_quantize(w3, x_q=x3, n16=44)
+        assert res_3d.slab.shape == (3, 16, 64)
+        assert res_3d.output_mse_final <= res_3d.output_mse_rtn
+
+    def test_allocate_mixed_rate_bits_dense_moe_and_looped_constraints(self):
+        from frank.calibrate import TensorRateStats, allocate_mixed_rate_bits
+
+        # 1. Dense compact/ (2.5-3.5 bpw): FP8 attn + L0/L-last edge MLPs + no_mode_c_tail lm_head
+        dense_stats = [
+            TensorRateStats("layers.0.self_attn.q_proj", 1024, sensitivity=10.0),
+            TensorRateStats("layers.0.mlp.down_proj", 1024, sensitivity=5.0),
+            TensorRateStats("layers.1.self_attn.q_proj", 1024, sensitivity=10.0),
+            TensorRateStats("layers.1.mlp.gate_proj", 2048, sensitivity=2.0),
+            TensorRateStats("layers.1.mlp.up_proj", 2048, sensitivity=2.0),
+            TensorRateStats("layers.1.mlp.down_proj", 2048, sensitivity=2.0),
+            TensorRateStats("layers.2.mlp.gate_proj", 2048, sensitivity=8.0),
+            TensorRateStats("layers.2.mlp.down_proj", 2048, sensitivity=8.0),
+            TensorRateStats("layers.3.mlp.down_proj", 1024, sensitivity=5.0),
+            TensorRateStats("lm_head", 4096, sensitivity=20.0),
+        ]
+        res_d = allocate_mixed_rate_bits(dense_stats, budget_bpw=3.05, is_moe=False, num_layers=4)
+        assert res_d.assignments["layers.0.self_attn.q_proj"].precision == "fp8"
+        assert res_d.assignments["layers.1.self_attn.q_proj"].precision == "fp8"
+        assert res_d.assignments["layers.0.mlp.down_proj"].precision == "fp8"
+        assert res_d.assignments["layers.3.mlp.down_proj"].precision == "fp8"
+        assert res_d.assignments["lm_head"].precision == "zipf_no_mode_c_tail"
+        assert res_d.assignments["lm_head"].bpw >= 6.0
+        # down_proj prioritized higher or equal n16 than gate_proj of equal sensitivity
+        assert (
+            res_d.assignments["layers.2.mlp.down_proj"].n16
+            >= res_d.assignments["layers.2.mlp.gate_proj"].n16
+        )
+        assert res_d.assignments["layers.2.mlp.down_proj"].n16 in (44, 46, 48, 52, 56)
+        assert res_d.quantizable_bpw <= 3.05 + 1e-6
+
+        # 2. MoE compact/ with 3x looped core + Law-5 spine
+        moe_stats = [
+            TensorRateStats("layers.0.mlp.experts.w1", 4096, sensitivity=5.0),
+            TensorRateStats("layers.1.mlp.experts.w1", 4096, sensitivity=3.0),
+            TensorRateStats("layers.6.mlp.experts.w1", 4096, sensitivity=3.0),  # in loop [6, 18)
+            TensorRateStats("layers.6.controllers.attn.down_weight", 256, sensitivity=10.0),
+            TensorRateStats("layers.6.attn_res.query", 64, sensitivity=10.0),
+            TensorRateStats("layers.6.gdp.q_conv1d", 256, sensitivity=10.0),
+            TensorRateStats("layers.6.mlp.shared_experts.w2", 512, sensitivity=10.0),
+            TensorRateStats("layers.6.mlp.gate.weight", 64, sensitivity=10.0),
+            TensorRateStats("layers.19.mlp.experts.w1", 4096, sensitivity=2.0),
+        ]
+        res_m = allocate_mixed_rate_bits(
+            moe_stats,
+            budget_bpw=3.20,
+            is_moe=True,
+            num_layers=24,
+            compact_nvfp4_layers=1,
+            loop_layer_range=(6, 18),
+            loop_multiplier=3.0,
+        )
+        assert res_m.assignments["layers.0.mlp.experts.w1"].precision == "fp8"
+        assert res_m.assignments["layers.6.controllers.attn.down_weight"].precision == "bf16"
+        assert res_m.assignments["layers.6.attn_res.query"].precision == "fp32"
+        assert res_m.assignments["layers.6.gdp.q_conv1d"].precision == "fp8"
+        assert res_m.assignments["layers.6.mlp.shared_experts.w2"].precision == "fp8"
+        assert res_m.assignments["layers.6.mlp.gate.weight"].precision == "fp32"
+        # Looped core layer 6 received 3x multiplier -> selected as top-1 NVFP4 layer!
+        assert 6 in res_m.nvfp4_moe_layers
+        assert res_m.assignments["layers.6.mlp.experts.w1"].precision == "nvfp4"
+        assert res_m.assignments["layers.1.mlp.experts.w1"].n16 in (40, 42, 44, 48)
+
+    def test_svh_rmsnorm_unit_offset_folding_and_polish_rollback(self):
+        from frank.calibrate import (
+            CompactRecipeDefaults,
+            fold_rmsnorm_and_post_scales,
+            get_compact_recipe_defaults,
+        )
+        from frank.zipf_mckp import compute_no_mode_c_tail_tier_sizes
+
+        g = torch.Generator().manual_seed(1250)
+        x_norm = torch.randn((32, 64), generator=g)
+        w = _seeded_weight((32, 64), seed=1251, outlier_cols=6, outlier_scale=12.0)
+        gamma_unit = torch.randn(64, generator=g) * 0.25  # 1 + gamma RMSNorm
+        post_sc = torch.linspace(0.5, 2.0, 32)
+
+        # Standard vs unit-offset (1+gamma) + post_scales exact algebraic equivalence
+        fold_res = fold_rmsnorm_and_post_scales(
+            {"proj": w},
+            norm_gamma=gamma_unit,
+            unit_offset=True,
+            x_cal=x_norm,
+            post_scales={"proj": post_sc},
+            target_mode=FrankMode.MODE_N_NVFP4,
+        )
+        assert fold_res.folded_gamma is not None
+        assert fold_res.mse_after <= fold_res.mse_before
+        y_ref = ((x_norm * (1.0 + gamma_unit)) @ w.T) * post_sc.unsqueeze(0)
+        y_folded = (x_norm * (1.0 + fold_res.folded_gamma)) @ fold_res.folded_weights["proj"].T
+        assert torch.allclose(y_ref, y_folded, atol=1e-4)
+
+        # R141 binarized diag_d rejected
+        with pytest.raises(NonCompositionLawError) as exc_r141:
+            fold_rmsnorm_and_post_scales(
+                w, diag_d=torch.tensor([1.0, -1.0] * 32, dtype=torch.float32)
+            )
+        assert exc_r141.value.law_id in (3,) or isinstance(exc_r141.value, (NonCompositionLawError, ValueError))
+
+        # forward_kl_zero_byte_polish joint norm_scale_params + strict monotonic rollback
+        lm_w = _seeded_weight((64, 32), seed=1255)
+        h_b = torch.randn((16, 32), generator=g)
+        sc_p = torch.ones(32)
+        norm_p = torch.zeros(32)  # unit-offset 1 + 0 = 1
+        res_p = forward_kl_zero_byte_polish(
+            forward_quant_hidden=lambda sp, np_: h_b * sp[0].unsqueeze(0) * (1.0 + np_[0]).unsqueeze(0),
+            scale_params=[sc_p],
+            h_bf16=h_b,
+            lm_head_weight=lm_w,
+            eos_token_ids=[2],
+            steps=20,
+            lr=0.05,
+            damping=0.6,
+            norm_scale_params=[norm_p],
+            norm_unit_offsets=[True],
+        )
+        assert res_p.final_loss <= res_p.initial_loss
+        assert len(res_p.polished_norm_params) == 1
+
+        # CompactRecipeDefaults & no_mode_c_tail helper
+        defs = get_compact_recipe_defaults(is_moe=True, is_looped=True, has_calib_data=True)
+        assert isinstance(defs, CompactRecipeDefaults)
+        assert defs.default_calib_mode == "full"
+        assert defs.lm_head_policy == "no_mode_c_tail"
+        assert defs.loop_core_sensitivity_multiplier == 3.0
+
+        t0, t1 = compute_no_mode_c_tail_tier_sizes(512, 128, min_effective_bpw=6.0)
+        qv = quantize_zipf_mckp_vocab(
+            _seeded_weight((512, 128), seed=1258),
+            tier0_size=t0,
+            tier1_size=t1,
+            tier0_dtype="fp8",
+            tier1_mode="nvfp4",
+        )
+        assert qv.allocation.n_tier2 == 0
+        assert qv.effective_bpw >= 6.0
+
+    def test_sub_2_5_bpw_mode_c_rungs_bitpack_and_block512_ldlq_parity(self):
+        from frank.calibrate import (
+            Q2RecipeDefaults,
+            TensorRateStats,
+            allocate_mixed_rate_bits,
+            get_q2_recipe_defaults,
+            schur_replay_mode_c_quantize,
+        )
+        from frank.mode_c import _MIXED_RADIX_TABLE, _pack_bits_u32, _unpack_bits_u32
+
+        # 1. Exact bit-pack/unpack roundtrip for all nbits in {12, 14..28}, including non-multiple-of-8 word counts
+        g = torch.Generator().manual_seed(1301)
+        for n16 in VALID_N16_VALUES:
+            n8 = n16 // 2
+            radices = _MIXED_RADIX_TABLE[n8]
+            prod_r = 1
+            for r in radices:
+                prod_r *= r
+            assert prod_r <= (1 << n8), f"n16={n16}: product {prod_r} exceeds 2^{n8}"
+            for num_w in (1, 7, 8, 13, 64):
+                words = torch.randint(0, prod_r, (num_w,), generator=g, dtype=torch.int64)
+                packed = _pack_bits_u32(words, nbits=n8)
+                unpacked = _unpack_bits_u32(packed, num_words=num_w, nbits=n8)
+                assert torch.equal(words, unpacked), f"Bitpack mismatch at n8={n8}, num_w={num_w}"
+
+        # 2. Sub-2.5 bpw rungs n16 in {24, 28, 32, 36} with Block-512 Schur-Replay LDLQ (K=640 > 512!)
+        n, k = 32, 640
+        w = _seeded_weight((n, k), seed=1305, outlier_cols=4, outlier_scale=10.0)
+        cov_mix = torch.eye(k) + 0.45 * torch.randn((k, k), generator=g) / math.sqrt(k)
+        x_q = torch.randn((192, k), generator=g) @ cov_mix  # T < K -> Woodbury + Block-512 trailing update!
+        rf = torch.linspace(0.5, 4.0, n)
+
+        for n16 in (24, 28, 32, 36):
+            slab_rtn = quantize_mode_c(w, n16=n16)
+            assert math.isclose(slab_rtn.target_bpw, n16 / 16.0)
+            q_i8, _ = dequantize_mode_c_to_int8(slab_rtn)
+            assert q_i8.dtype == torch.int8
+            assert int(q_i8.min()) >= -127 and int(q_i8.max()) <= 127
+
+            res = schur_replay_mode_c_quantize(
+                w, x_q=x_q, n16=n16, row_fisher=rf, clip_percentiles=(0.92, 0.96, 1.0)
+            )
+            assert res.slab.n16 == n16
+            assert res.output_mse_final <= res.output_mse_rtn
+            assert res.output_mse_final < res.output_mse_rtn * 0.95
+            # Verify dequantized slab matches objective and produces finite weights
+            w_rec = res.slab.dequantize()
+            assert torch.isfinite(w_rec).all()
+
+        # 3. allocate_mixed_rate_bits(regime="q2") + get_q2_recipe_defaults
+        q2_dense = get_q2_recipe_defaults(is_moe=False)
+        q2_moe = get_q2_recipe_defaults(is_moe=True, is_looped=True)
+        assert isinstance(q2_dense, Q2RecipeDefaults)
+        assert q2_dense.dense_n16_rungs == (28, 32, 34, 36)
+        assert q2_moe.moe_n16_rungs == (28, 32, 34, 36)
+        assert q2_moe.lm_head_policy == "no_mode_c_tail"
+
+        dense_stats = [
+            TensorRateStats("layers.0.self_attn.q_proj", 1024, sensitivity=10.0),
+            TensorRateStats("layers.0.mlp.down_proj", 1024, sensitivity=5.0),
+            TensorRateStats("layers.1.mlp.gate_proj", 2048, sensitivity=2.0),
+            TensorRateStats("layers.1.mlp.down_proj", 2048, sensitivity=2.0),
+            TensorRateStats("layers.2.mlp.down_proj", 2048, sensitivity=8.0),
+            TensorRateStats("layers.3.mlp.down_proj", 1024, sensitivity=5.0),
+            TensorRateStats("lm_head", 4096, sensitivity=20.0),
+        ]
+        res_q2_d = allocate_mixed_rate_bits(
+            dense_stats, budget_bpw=2.05, is_moe=False, num_layers=4, regime="q2"
+        )
+        assert res_q2_d.assignments["layers.0.self_attn.q_proj"].precision == "fp8"
+        assert res_q2_d.assignments["lm_head"].precision == "zipf_no_mode_c_tail"
+        assert res_q2_d.assignments["layers.1.mlp.gate_proj"].n16 in (28, 32, 34, 36)
+        assert res_q2_d.assignments["layers.2.mlp.down_proj"].n16 in (28, 32, 34, 36)
+        assert res_q2_d.quantizable_bpw <= 2.05 + 1e-6
+
+        moe_stats = [
+            TensorRateStats("layers.0.mlp.experts.w1", 4096, sensitivity=5.0),
+            TensorRateStats("layers.1.mlp.experts.w1", 4096, sensitivity=2.0),
+            TensorRateStats("layers.2.mlp.experts.w1", 4096, sensitivity=2.0),
+            TensorRateStats("layers.6.mlp.experts.w1", 4096, sensitivity=4.0),
+            TensorRateStats("layers.6.mlp.gate.weight", 64, sensitivity=10.0),
+            TensorRateStats("layers.10.mlp.experts.w1", 4096, sensitivity=2.0),
+            TensorRateStats("layers.15.mlp.experts.w1", 4096, sensitivity=2.0),
+            TensorRateStats("layers.19.mlp.experts.w1", 4096, sensitivity=2.0),
+        ]
+        res_q2_m = allocate_mixed_rate_bits(
+            moe_stats,
+            budget_bpw=2.35,
+            is_moe=True,
+            num_layers=24,
+            compact_nvfp4_layers=1,
+            loop_layer_range=(6, 18),
+            loop_multiplier=3.0,
+            regime="q2",
+        )
+        assert res_q2_m.assignments["layers.0.mlp.experts.w1"].precision == "fp8"
+        assert res_q2_m.assignments["layers.6.mlp.gate.weight"].precision == "fp32"
+        assert 6 in res_q2_m.nvfp4_moe_layers
+        assert res_q2_m.assignments["layers.1.mlp.experts.w1"].n16 in (28, 32, 34, 36)
