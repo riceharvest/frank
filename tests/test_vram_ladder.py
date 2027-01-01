@@ -1087,7 +1087,28 @@ def test_inkling2_compact_savings_override_and_mistral5_serve_matrix():
     arts_small = deduplicate_ladder_artifacts(ladder_small)
     assert [r.artifact_name for r in arts_small] == ["nl"]
 
-    m5_prof = BUILTIN_MODEL_PROFILES["mistral-5-nano"]
+    m5_prof = load_model_profile("mistral-5-nano")
+    # Default serve matrix for >=40B MoE automatically starts at 64GB+ -> 48GB -> 32GB -> 24/16/12GB!
+    matrix_default = build_serve_matrix(m5_prof, shippable_only=False)
+    by_m5_def = {r.tier_label: r for r in matrix_default}
+    assert [r.tier_label for r in matrix_default] == ["64GB", "48GB", "32GB", "24GB", "16GB", "12GB"]
+    assert by_m5_def["64GB"].feasible is True
+    assert by_m5_def["64GB"].artifact_name == "nl"
+    assert by_m5_def["64GB"].offload_embed_tokens is False
+    assert by_m5_def["64GB"].cold_moe_cpu_offload_frac == 0.0
+
+    assert by_m5_def["48GB"].feasible is True
+    assert by_m5_def["48GB"].artifact_name == "compact"
+    assert by_m5_def["48GB"].cold_mode_c_n16 == 40
+    assert by_m5_def["48GB"].offload_embed_tokens is False
+    assert by_m5_def["48GB"].cold_moe_cpu_offload_frac == 0.0
+    assert (by_m5_def["48GB"].weights_gpu_gib + by_m5_def["48GB"].vision_gpu_gib) <= 40.5
+
+    assert by_m5_def["32GB"].feasible is True
+    assert by_m5_def["32GB"].artifact_name == "q2-xs"
+    assert by_m5_def["32GB"].offload_embed_tokens is False
+    assert by_m5_def["32GB"].cold_moe_cpu_offload_frac == 0.0
+
     matrix = build_serve_matrix(m5_prof, brackets_gb=(8.0, 12.0, 16.0, 24.0, 32.0))
     assert len(matrix) == 5
     by_m5 = {r.tier_label: r for r in matrix}

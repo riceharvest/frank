@@ -61,6 +61,8 @@ BYTES_PER_PARAM: Dict[str, float] = {
     "int4": 0.5160,        # 4b uint4b8 + FP16 / 128 (4.125 bpw) + align
     "mode_c_n48": 0.3760,  # 3.008 bpw Mode-C 0x3600 slab (exact measured)
     "mode_c_n44": 0.3450,  # 2.758 bpw Mode-C 0x3600 slab (exact measured)
+    "mode_c_n42": 0.3294,  # 2.635 bpw Mode-C 0x3600 slab
+    "mode_c_n40": 0.3137,  # 2.510 bpw Mode-C 0x3600 slab
     "mode_c_n36": 0.2825,  # 2.260 bpw Mode-C 0x3600 slab
     "mode_c_n34": 0.2669,  # 2.135 bpw Mode-C 0x3600 slab
     "mode_c_n32": 0.2512,  # 2.010 bpw Mode-C 0x3600 slab
@@ -83,6 +85,8 @@ KV_MODES: Tuple[Tuple[str, float, float, float, float, bool], ...] = (
 
 DEFAULT_VRAM_TIERS_GB: Tuple[float, ...] = (48.0, 32.0, 24.0, 16.0, 12.0, 8.0)
 DEFAULT_SERVE_BRACKETS_GB: Tuple[float, ...] = (32.0, 24.0, 16.0, 12.0, 8.0)
+DEFAULT_VRAM_TIERS_LARGE: Tuple[float, ...] = (64.0, 48.0, 32.0, 24.0, 16.0, 12.0)
+LARGE_MODEL_CORE_PARAMS_THRESHOLD: int = 40_000_000_000
 ARTIFACT_DEDUP_MIN_SAVINGS_GIB: float = 2.5
 VALID_LM_HEAD_MODES: Tuple[str, ...] = ("zipf_native", "vllm_bf16_dequant")
 
@@ -991,8 +995,42 @@ def _compensator_bytes(profile: ModelArchitectureProfile, rank: int) -> int:
     return int(round(profile.compensable_linear_count * eff_r * profile.compensable_avg_n_plus_k * 2.0))
 
 
+def _resolve_compact_regime_for_profile(profile: ModelArchitectureProfile, regime: _WeightRegime) -> _WeightRegime:
+    """For >=40B MoE models (e.g. Mistral 5 Nano 95B), tune `compact/` to n16=40 + 1 NVFP4 layer +
+    NVFP4 embed/vision so `compact/` fits <= 41-43 GB (48 GB GPU pure-VRAM), leaving <=35B MoEs untouched.
+    """
+    if (
+        regime.name == "compact"
+        and profile.is_moe
+        and profile.lm_core_params >= LARGE_MODEL_CORE_PARAMS_THRESHOLD
+    ):
+        return _WeightRegime(
+            name=regime.name,
+            artifact_name=regime.artifact_name,
+            preset=regime.preset,
+            base_mode=regime.base_mode,
+            attn_precision=regime.attn_precision,
+            interior_codec_moe="mode_c_n40",
+            interior_codec_dense=regime.interior_codec_dense,
+            spine_codec=regime.spine_codec,
+            lm_head_policy=regime.lm_head_policy,
+            allow_cold_mode_c=regime.allow_cold_mode_c,
+            cold_mode_c_n16_moe=40,
+            cold_mode_c_n16_dense=regime.cold_mode_c_n16_dense,
+            quality_score=regime.quality_score,
+            marlin_pure=regime.marlin_pure,
+            requires_compact_kernel=regime.requires_compact_kernel,
+            compact_nvfp4_layers_cap=1,
+            quantize_embed_vision=True,
+            dense_edge_codec=regime.dense_edge_codec,
+            dense_attn_codec=regime.dense_attn_codec,
+        )
+    return regime
+
+
 def _interior_codec_bpp(profile: ModelArchitectureProfile, regime: _WeightRegime) -> float:
     """Effective bytes-per-parameter for interior MLP / routed MoE layers under `regime`."""
+    regime = _resolve_compact_regime_for_profile(profile, regime)
     if profile.is_moe:
         codec = regime.interior_codec_moe
         if codec.startswith("mode_c"):
@@ -1023,6 +1061,7 @@ def _compute_gpu_weight_bytes(
     compensator_rank: int = 0,
 ) -> Tuple[int, int, int, int, int]:
     """Return `(lm_weights_gpu, comp_gpu, vision_gpu, ple_gpu, ple_host)` in exact bytes."""
+    regime = _resolve_compact_regime_for_profile(profile, regime)
     eff_int_bpp = _interior_codec_bpp(profile, regime)
     gpu_int_frac = 1.0 - max(0.0, min(0.95, float(cold_moe_cpu_offload_frac))) if profile.is_moe else 1.0
 
@@ -1608,8 +1647,9 @@ def plan_vram_tier(
         cpu_offload_layers=0,
         compensator_rank=art_comp_rank,
     )
+    eff_reg = _resolve_compact_regime_for_profile(profile, reg)
     eff_bpw = ((art_lm_b + art_comp_b) * 8.0) / float(max(1, profile.lm_core_params))
-    eff_n16 = reg.cold_mode_c_n16_moe if profile.is_moe else reg.cold_mode_c_n16_dense
+    eff_n16 = eff_reg.cold_mode_c_n16_moe if profile.is_moe else eff_reg.cold_mode_c_n16_dense
 
     # Promoted FP8 layers are ONLY the fixed Law-5 spine (never upward FP8 promotion above `nl`)
     if profile.is_moe:
@@ -1782,7 +1822,7 @@ def plan_vram_tier(
 def build_vram_ladder(
     model_or_profile: str | Path | Mapping[str, Any] | ModelArchitectureProfile,
     *,
-    vram_tiers_gb: Sequence[float] = DEFAULT_VRAM_TIERS_GB,
+    vram_tiers_gb: Optional[Sequence[float]] = None,
     target_ctx: Optional[int] = None,
     min_ctx_ratio: float = 0.75,
     min_ctx_floor: int = 8192,
@@ -1802,7 +1842,12 @@ def build_vram_ladder(
 ) -> List[VRAMTierRecipe]:
     """Generate an ordered strictly-downward VRAM ladder across GPU memory tiers."""
     profile = load_model_profile(model_or_profile)
-    tiers = sorted({float(g) for g in vram_tiers_gb}, reverse=True)
+    raw_tiers = (
+        vram_tiers_gb
+        if vram_tiers_gb is not None
+        else (DEFAULT_VRAM_TIERS_LARGE if profile.lm_core_params >= LARGE_MODEL_CORE_PARAMS_THRESHOLD else DEFAULT_VRAM_TIERS_GB)
+    )
+    tiers = sorted({float(g) for g in raw_tiers}, reverse=True)
     return [
         plan_vram_tier(
             profile,
@@ -1858,7 +1903,7 @@ def deduplicate_ladder_artifacts(recipes: Sequence[VRAMTierRecipe]) -> List[VRAM
 def build_serve_matrix(
     model_or_profile: str | Path | Mapping[str, Any] | ModelArchitectureProfile,
     *,
-    brackets_gb: Sequence[float] = DEFAULT_SERVE_BRACKETS_GB,
+    brackets_gb: Optional[Sequence[float]] = None,
     gpu_memory_utilization: float = 0.90,
     lm_head_mode: str = "zipf_native",
     shippable_only: bool = False,
@@ -1866,10 +1911,16 @@ def build_serve_matrix(
     allow_manifold_kv: bool = True,
     compact_min_savings_gib: Optional[float] = None,
 ) -> List[VRAMTierRecipe]:
-    """Build the canonical 5-Bracket Serve Matrix (`32GB+ / 24GB / 16GB / 12GB / 8GB`)."""
+    """Build the canonical Serve Matrix (`32GB+ / 24 / 16 / 12 / 8 GB`, or `64GB+ / 48 / 32 / 24 / 16 / 12 GB` for >=40B models)."""
+    profile = load_model_profile(model_or_profile)
+    eff_brackets = (
+        brackets_gb
+        if brackets_gb is not None
+        else (DEFAULT_VRAM_TIERS_LARGE if profile.lm_core_params >= LARGE_MODEL_CORE_PARAMS_THRESHOLD else DEFAULT_SERVE_BRACKETS_GB)
+    )
     return build_vram_ladder(
-        model_or_profile,
-        vram_tiers_gb=brackets_gb,
+        profile,
+        vram_tiers_gb=eff_brackets,
         batch_size=batch_size,
         allow_manifold_kv=allow_manifold_kv,
         gpu_memory_utilization=gpu_memory_utilization,
@@ -2034,7 +2085,7 @@ def build_hf_ladder_release(
     model_or_path: str | Path,
     out_root: str | Path,
     *,
-    vram_tiers_gb: Sequence[float] = DEFAULT_SERVE_BRACKETS_GB,
+    vram_tiers_gb: Optional[Sequence[float]] = None,
     target_ctx: Optional[int] = None,
     calib_mode: str = "online",
     calib_data: Optional[str | Path] = None,
@@ -2063,9 +2114,18 @@ def build_hf_ladder_release(
     eff_dtype = torch.bfloat16 if dtype is None else dtype
     root = Path(out_root)
     root.mkdir(parents=True, exist_ok=True)
+    eff_tiers = (
+        vram_tiers_gb
+        if vram_tiers_gb is not None
+        else (
+            DEFAULT_VRAM_TIERS_LARGE
+            if load_model_profile(model_or_path).lm_core_params >= LARGE_MODEL_CORE_PARAMS_THRESHOLD
+            else DEFAULT_SERVE_BRACKETS_GB
+        )
+    )
     all_recipes = build_vram_ladder(
         model_or_path,
-        vram_tiers_gb=vram_tiers_gb,
+        vram_tiers_gb=eff_tiers,
         target_ctx=target_ctx,
         gpu_memory_utilization=gpu_memory_utilization,
         lm_head_mode=lm_head_mode,

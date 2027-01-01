@@ -2656,6 +2656,22 @@ def quantize_hf_model(
             loop_layer_range = (c_start, c_end)
             loop_num_passes = max(1.0, c_passes)
 
+    lm_core_param_count = sum(
+        int(w.numel()) for n, w in work_params.items()
+        if not _is_engram_or_ple(n) and not _is_vision_tensor(n)
+    )
+    is_large_moe_compact = bool(
+        preset_name == "compact"
+        and arch.is_moe
+        and lm_core_param_count >= 40_000_000_000
+    )
+    if is_large_moe_compact:
+        if cold_mode_c_n16 is None:
+            eff_mc_n16 = 40
+        compact_nvfp4_k = min(compact_nvfp4_k, 1)
+        quantize_embed_tokens_opt = True
+        quantize_vision_linears_opt = True
+
     compact_defaults = (
         get_q2_recipe_defaults(
             is_moe=arch.is_moe,
@@ -2764,7 +2780,7 @@ def quantize_hf_model(
                 rate_stats,
                 budget_bpw=float(mixed_rate_bpw)
                 if mixed_rate_bpw is not None
-                else (default_q2_bpw if is_q2_preset else (3.15 if not arch.is_moe else 3.0)),
+                else (2.55 if is_large_moe_compact else (default_q2_bpw if is_q2_preset else (3.15 if not arch.is_moe else 3.0))),
                 is_moe=arch.is_moe,
                 num_layers=arch.num_layers,
                 compact_nvfp4_layers=eff_nvfp4_layers_mra,
@@ -2773,9 +2789,9 @@ def quantize_hf_model(
                 dense_rungs=(eff_dense_mc_n16,)
                 if (use_uniform_dense_mc or cold_mode_c_n16 is not None or preset_name == "q2-xs")
                 else compact_defaults.dense_n16_rungs,
-                moe_rungs=(eff_mc_n16,)
-                if (cold_mode_c_n16 is not None or preset_name == "q2-xs")
-                else compact_defaults.moe_n16_rungs,
+                moe_rungs=(40,)
+                if (is_large_moe_compact and cold_mode_c_n16 is None and mixed_rate_bpw is None)
+                else ((eff_mc_n16,) if (cold_mode_c_n16 is not None or preset_name == "q2-xs") else compact_defaults.moe_n16_rungs),
                 regime=("q2" if is_q2_preset else "compact"),
             )
             for tname_a, t_assign in mra.assignments.items():
@@ -3522,10 +3538,10 @@ def quantize_hf_model(
             frk1_tensors[pname] = rec_nv
             continue
 
-        # 8. Optionally quantize untied embed_tokens / vision linears under Q2 / Q2-XS,
+        # 8. Optionally quantize untied embed_tokens / vision linears under Q2 / Q2-XS (or >=40B MoE compact),
         #    and keep all remaining norms, biases, embeddings, non-32-div linears, int buffers raw-protected.
         if (
-            is_q2_preset
+            (quantize_embed_tokens_opt or quantize_vision_linears_opt)
             and w.ndim == 2
             and (w.shape[1] % 32 == 0)
             and min(int(w.shape[0]), int(w.shape[1])) >= 32
@@ -5015,10 +5031,26 @@ def quantize_hf_model_streaming(
         return n_el
 
     bf16_baseline_bytes = 0
+    lm_core_param_count = 0
     for k in all_param_keys:
         if arch.tie_word_embeddings and lm_head_weight_name and embed_weight_name and k == lm_head_weight_name:
             continue
-        bf16_baseline_bytes += _logical_numel(k) * 2
+        kn = _logical_numel(k)
+        bf16_baseline_bytes += kn * 2
+        if not _is_engram_or_ple(k) and not _is_vision_tensor(k):
+            lm_core_param_count += kn
+
+    is_large_moe_compact = bool(
+        preset_name == "compact"
+        and arch.is_moe
+        and lm_core_param_count >= 40_000_000_000
+    )
+    if is_large_moe_compact:
+        if cold_mode_c_n16 is None:
+            eff_mc_n16 = 40
+        compact_nvfp4_k = min(compact_nvfp4_k, 1)
+        quantize_embed_tokens_opt = True
+        quantize_vision_linears_opt = True
 
     # Peak residency tracking across every streaming step (proves O(1 layer) peak RAM!)
     peak_loaded_weight_bytes = 0
@@ -5380,7 +5412,7 @@ def quantize_hf_model_streaming(
                 rate_stats,
                 budget_bpw=float(mixed_rate_bpw)
                 if mixed_rate_bpw is not None
-                else (default_q2_bpw if is_q2_preset else (3.15 if not arch.is_moe else 3.0)),
+                else (2.55 if is_large_moe_compact else (default_q2_bpw if is_q2_preset else (3.15 if not arch.is_moe else 3.0))),
                 is_moe=arch.is_moe,
                 num_layers=arch.num_layers,
                 compact_nvfp4_layers=eff_nvfp4_layers_mra,
@@ -5389,9 +5421,9 @@ def quantize_hf_model_streaming(
                 dense_rungs=(eff_dense_mc_n16,)
                 if (use_uniform_dense_mc or cold_mode_c_n16 is not None or preset_name == "q2-xs")
                 else compact_defaults.dense_n16_rungs,
-                moe_rungs=(eff_mc_n16,)
-                if (cold_mode_c_n16 is not None or preset_name == "q2-xs")
-                else compact_defaults.moe_n16_rungs,
+                moe_rungs=(40,)
+                if (is_large_moe_compact and cold_mode_c_n16 is None and mixed_rate_bpw is None)
+                else ((eff_mc_n16,) if (cold_mode_c_n16 is not None or preset_name == "q2-xs") else compact_defaults.moe_n16_rungs),
                 regime=("q2" if is_q2_preset else "compact"),
             )
             for tname_a, t_assign in mra.assignments.items():
@@ -6501,10 +6533,10 @@ def quantize_hf_model_streaming(
             )
             return rec_nv
 
-        # 8. Optionally quantize untied embed_tokens / vision linears under Q2 / Q2-XS,
+        # 8. Optionally quantize untied embed_tokens / vision linears under Q2 / Q2-XS (or >=40B MoE compact),
         #    and keep all other parameters (norms, biases, embeddings, non-32-div linears, int buffers) raw.
         if (
-            is_q2_preset
+            (quantize_embed_tokens_opt or quantize_vision_linears_opt)
             and w.ndim == 2
             and (w.shape[1] % 32 == 0)
             and min(int(w.shape[0]), int(w.shape[1])) >= 32
@@ -7899,10 +7931,14 @@ def quantize_hf_model_multi_tier(
         if not k.endswith(".weight_scale_inv") and not k.endswith(".scale_inv")
     ]
     bf16_baseline_bytes = 0
+    lm_core_param_count_mt = 0
     for k in all_param_keys:
         if arch.tie_word_embeddings and lm_head_weight_name and embed_weight_name and k == lm_head_weight_name:
             continue
-        bf16_baseline_bytes += math.prod(reader.shapes[k]) * 2
+        kn = math.prod(reader.shapes[k])
+        bf16_baseline_bytes += kn * 2
+        if not _is_engram_or_ple(k) and not _is_vision_tensor(k):
+            lm_core_param_count_mt += kn
 
     # 1. Single shared sensitivity ranking pass (or load from calib_cache)
     cache_dir: Optional[Path] = None
@@ -8921,9 +8957,12 @@ def quantize_hf_model_multi_tier(
                 )
                 return qt, []
 
-        # Optionally quantize untied embed_tokens / vision linears under Q2 / Q2-XS
+        # Optionally quantize untied embed_tokens / vision linears under Q2 / Q2-XS (or >=40B MoE compact)
         if (
-            st["preset_name"] in ("q2", "ultra-compact", "q2-xs")
+            (
+                st["preset_name"] in ("q2", "ultra-compact", "q2-xs")
+                or (st["preset_name"] == "compact" and arch.is_moe and lm_core_param_count_mt >= 40_000_000_000)
+            )
             and w.ndim == 2
             and (w.shape[1] % 32 == 0)
             and min(int(w.shape[0]), int(w.shape[1])) >= 32
