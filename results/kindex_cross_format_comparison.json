@@ -23,8 +23,8 @@
         "48GB": {
           "artifact": "nl",
           "effective_gpu_bpw": 4.7568,
-          "total_gpu_gib": 23.209,
-          "weights_gpu_gib": 20.801,
+          "total_gpu_gib": 23.207,
+          "weights_gpu_gib": 20.799,
           "achieved_ctx": 65536,
           "kv_cache_dtype": "bf16",
           "serve_speed_tier": "marlin_100pct",
@@ -34,8 +34,8 @@
         "32GB": {
           "artifact": "nl",
           "effective_gpu_bpw": 4.7568,
-          "total_gpu_gib": 23.209,
-          "weights_gpu_gib": 20.801,
+          "total_gpu_gib": 23.207,
+          "weights_gpu_gib": 20.799,
           "achieved_ctx": 65536,
           "kv_cache_dtype": "bf16",
           "serve_speed_tier": "marlin_100pct",
@@ -45,8 +45,8 @@
         "24GB": {
           "artifact": "nl",
           "effective_gpu_bpw": 4.7568,
-          "total_gpu_gib": 21.43,
-          "weights_gpu_gib": 19.854,
+          "total_gpu_gib": 21.427,
+          "weights_gpu_gib": 19.851,
           "achieved_ctx": 65536,
           "kv_cache_dtype": "bf16",
           "serve_speed_tier": "marlin_100pct",
@@ -54,23 +54,23 @@
           "moe_cache_slots": 0
         },
         "16GB": {
-          "artifact": "compact",
-          "effective_gpu_bpw": 3.9812,
-          "total_gpu_gib": 14.359,
-          "weights_gpu_gib": 13.702,
+          "artifact": "q2-xs",
+          "effective_gpu_bpw": 3.1069,
+          "total_gpu_gib": 12.292,
+          "weights_gpu_gib": 10.482,
           "achieved_ctx": 65536,
-          "kv_cache_dtype": "manifold_4b4b",
-          "serve_speed_tier": "compact_mode_c",
+          "kv_cache_dtype": "bf16",
+          "serve_speed_tier": "q2_mode_c",
           "cold_moe_cpu_offload_frac": 0.0,
           "moe_cache_slots": 0
         },
         "12GB": {
           "artifact": "q2-xs",
           "effective_gpu_bpw": 3.1069,
-          "total_gpu_gib": 10.75,
-          "weights_gpu_gib": 9.799,
+          "total_gpu_gib": 10.707,
+          "weights_gpu_gib": 10.216,
           "achieved_ctx": 32768,
-          "kv_cache_dtype": "bf16",
+          "kv_cache_dtype": "manifold_4b4b",
           "serve_speed_tier": "q2_mode_c",
           "cold_moe_cpu_offload_frac": 0.0,
           "moe_cache_slots": 0
@@ -78,13 +78,13 @@
         "8GB": {
           "artifact": "q2-xs",
           "effective_gpu_bpw": 3.1069,
-          "total_gpu_gib": 7.079,
-          "weights_gpu_gib": 6.587,
+          "total_gpu_gib": 7.108,
+          "weights_gpu_gib": 6.616,
           "achieved_ctx": 32768,
           "kv_cache_dtype": "manifold_4b4b",
           "serve_speed_tier": "hybrid_moe_cache",
-          "cold_moe_cpu_offload_frac": 0.45,
-          "moe_cache_slots": 141
+          "cold_moe_cpu_offload_frac": 0.55,
+          "moe_cache_slots": 115
         }
       },
       "frank_tiers": [

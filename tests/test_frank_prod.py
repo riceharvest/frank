@@ -2259,8 +2259,9 @@ class TestMarlinPTXAndLinearSVDCompensator:
                     assert r.achieved_ctx >= 8192
                     assert r.quantize_cmd and r.serve_cmd
 
-        # Qwen4-35B-A3B must offload its 9.84 GiB 4-bit Engram/PLE to host on 24GB/32GB/48GB and stay Marlin-pure on >=24GB!
-        q4_ladder = {r.tier_label: r for r in build_vram_ladder("qwen4-35b-a3b", vram_tiers_gb=(48, 32, 24, 16))}
+        # Qwen4-35B-A3B must offload its 9.84 GiB 4-bit Engram/PLE to host on >=12GB and stay Marlin-pure on >=24GB!
+        # Reconciled Q2-XS fits 16GB all-in-VRAM (offload_vision=False, offload_embed_tokens=False), while 12GB offloads vision+embed_tokens.
+        q4_ladder = {r.tier_label: r for r in build_vram_ladder("qwen4-35b-a3b", vram_tiers_gb=(48, 32, 24, 16, 12))}
         assert q4_ladder["24GB"].feasible is True
         assert q4_ladder["24GB"].marlin_pure is True
         assert q4_ladder["32GB"].marlin_pure is True
@@ -2268,7 +2269,13 @@ class TestMarlinPTXAndLinearSVDCompensator:
         assert q4_ladder["24GB"].offload_engram_ple is True
         assert q4_ladder["24GB"].ple_gpu_gib == 0.0
         assert q4_ladder["24GB"].ple_host_gib > 9.0
-        assert q4_ladder["16GB"].offload_vision is True
+        assert q4_ladder["16GB"].artifact_name == "q2-xs"
+        assert q4_ladder["16GB"].offload_engram_ple is True
+        assert q4_ladder["16GB"].offload_vision is False
+        assert q4_ladder["16GB"].offload_embed_tokens is False
+        assert q4_ladder["12GB"].artifact_name == "q2-xs"
+        assert q4_ladder["12GB"].offload_vision is True
+        assert q4_ladder["12GB"].offload_embed_tokens is True
         assert q4_ladder["24GB"].achieved_ctx >= 65536
         assert q4_ladder["24GB"].max_ctx_manifold >= 262144  # >=256k max context on 24GB via PLE offload + ManifoldKV!
         assert q4_ladder["48GB"].quality_score >= q4_ladder["32GB"].quality_score >= q4_ladder["24GB"].quality_score
@@ -2282,7 +2289,7 @@ class TestMarlinPTXAndLinearSVDCompensator:
         assert q4_24_novis.weights_gpu_gib <= q4_24_vis.weights_gpu_gib + 1e-6
 
         # CLI `frank ladder` smoke check
-        assert frank_cli_main(["ladder", "qwen4-35b-a3b", "--vram-tiers", "48,32,24,16"]) == 0
+        assert frank_cli_main(["ladder", "qwen4-35b-a3b", "--vram-tiers", "48,32,24,16,12"]) == 0
 
         # 2. Verify `quantize_hf_model(..., target_vram_gb=24)` writes `vram_recipe` ledger into manifest
         torch.manual_seed(7)
