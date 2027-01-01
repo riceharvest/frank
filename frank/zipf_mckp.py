@@ -548,8 +548,10 @@ def quantize_zipf_mckp_vocab(
     else:
         compute_dev = torch.device("cpu")
 
-    # Tier 0: FP8 or BF16
-    w0 = weight[perm[o0:o1]].to(device=compute_dev, dtype=torch.float32)
+    # Tier 0: FP8 or BF16 (keep native BF16/FP16 directly on GPU — Triton FP8 reads BF16 directly!)
+    w0 = weight[perm[o0:o1]]
+    if w0.device != compute_dev:
+        w0 = w0.to(device=compute_dev)
     if tier0_dtype == "bf16":
         t0_w = w0.to(device=w_dev, dtype=torch.bfloat16).contiguous()
         t0_s = None
@@ -565,7 +567,7 @@ def quantize_zipf_mckp_vocab(
         n1 = o2 - o1
         if tier1_mode == "nvfp4":
             if n1 <= row_chunk:
-                t1_w = quantize_nvfp4(weight[p1].to(device=compute_dev, dtype=torch.float32))
+                t1_w = quantize_nvfp4(weight[p1].to(device=compute_dev))
                 t1_w = NVFP4Tensor(
                     w_packed=t1_w.w_packed.to(w_dev),
                     w_scales=t1_w.w_scales.to(w_dev),
@@ -575,18 +577,21 @@ def quantize_zipf_mckp_vocab(
             else:
                 from .mode_n import compute_shared_s_global
 
-                max_abs = 0.0
-                for r0 in range(0, n1, row_chunk):
-                    r1 = min(r0 + row_chunk, n1)
-                    cm = float(weight[p1[r0:r1]].to(torch.float32).abs().amax().item())
-                    if cm > max_abs:
-                        max_abs = cm
+                if weight.device == compute_dev:
+                    max_abs = float(weight[p1].abs().amax().to(torch.float32).item())
+                else:
+                    max_abs = 0.0
+                    for r0 in range(0, n1, row_chunk):
+                        r1 = min(r0 + row_chunk, n1)
+                        cm = float(weight[p1[r0:r1]].to(device=compute_dev).abs().amax().to(torch.float32).item())
+                        if cm > max_abs:
+                            max_abs = cm
                 sg = compute_shared_s_global([torch.tensor([max_abs], dtype=torch.float32)], ct_divisor_snap=True)
                 wp_out = torch.empty((n1, h // 2), device=w_dev, dtype=torch.uint8)
                 ws_out = torch.empty((n1, h // 16), device=w_dev, dtype=torch.uint8)
                 for r0 in range(0, n1, row_chunk):
                     r1 = min(r0 + row_chunk, n1)
-                    q_c = quantize_nvfp4(weight[p1[r0:r1]].to(device=compute_dev, dtype=torch.float32), s_global=sg)
+                    q_c = quantize_nvfp4(weight[p1[r0:r1]].to(device=compute_dev), s_global=sg)
                     wp_out[r0:r1] = q_c.w_packed.to(w_dev)
                     ws_out[r0:r1] = q_c.w_scales.to(w_dev)
                 t1_w = NVFP4Tensor(
@@ -598,7 +603,7 @@ def quantize_zipf_mckp_vocab(
         else:
             gs = 128 if h % 128 == 0 else 32
             if n1 <= row_chunk:
-                t1_w = quantize_int4_uint4b8(weight[p1].to(device=compute_dev, dtype=torch.float32), group_size=gs)
+                t1_w = quantize_int4_uint4b8(weight[p1].to(device=compute_dev), group_size=gs)
                 t1_w = INT4Uint4b8Tensor(
                     w_packed=t1_w.w_packed.to(w_dev),
                     w_scales=t1_w.w_scales.to(w_dev),

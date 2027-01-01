@@ -254,6 +254,77 @@ def quantize_mode_c(
     unpadded_expert_bytes = (num_words_per_expert * n8 + 7) // 8
     slab_stride_bytes = pad_to_4kib(unpadded_expert_bytes)
 
+    from .quant_triton import quant_triton_available, triton_quantize_mode_c_pack
+
+    if quant_triton_available(compute_dev):
+        elem_b = max(2, int(w3.element_size()))
+        # Bound GPU working chunk to ~1 GiB (fits comfortably on 12 GB RTX 3060 & 32 GB B70)
+        max_elems_chunk = (1024 * 1024 * 1024) // elem_b
+        e_chunk = max(1, min(e_cold, max(1, max_elems_chunk // max(1, n * k))))
+        if e_chunk >= e_cold and w3.device == compute_dev:
+            w_dev = w3.contiguous()
+            row_amax = w_dev.abs().amax(dim=-1).to(torch.float32) * float(clip_percentile)
+            rs_eval = row_amax.clamp(min=0.0, max=fp16_max).to(torch.float16).to(torch.float32)
+            nonzero_row = row_amax > 0.0
+            rs_eval = torch.where(nonzero_row & (rs_eval == 0.0), torch.full_like(rs_eval, fp16_tiny), rs_eval)
+            rs_fp16 = rs_eval.to(torch.float16).contiguous()
+            slabs = triton_quantize_mode_c_pack(
+                w_dev,
+                rs_fp16,
+                n16=n16,
+                unpadded_expert_bytes=unpadded_expert_bytes,
+                slab_stride_bytes=slab_stride_bytes,
+            )
+            return ModeCSlabTensor(
+                slab_payload=slabs,
+                row_scales=rs_fp16,
+                shape=orig_shape,
+                n16=n16,
+                magic=MODE_C_MAGIC,
+                unpadded_expert_bytes=unpadded_expert_bytes,
+                slab_stride_bytes=slab_stride_bytes,
+            )
+
+        row_scales_fp16 = torch.empty((e_cold, n), device=weight.device, dtype=torch.float16)
+        slabs = torch.empty((e_cold, slab_stride_bytes), device=weight.device, dtype=torch.uint8)
+        for e0 in range(0, e_cold, e_chunk):
+            e1 = min(e_cold, e0 + e_chunk)
+            w_src = w3[e0:e1].contiguous()
+            if w_src.device.type == "cpu":
+                if w_src.numel() * elem_b >= 1_048_576:
+                    try:
+                        w_dev = w_src.pin_memory().to(device=compute_dev, non_blocking=True)
+                    except Exception:
+                        w_dev = w_src.to(device=compute_dev)
+                else:
+                    w_dev = w_src.to(device=compute_dev)
+            else:
+                w_dev = w_src.to(device=compute_dev)
+            row_amax = w_dev.abs().amax(dim=-1).to(torch.float32) * float(clip_percentile)
+            rs_eval = row_amax.clamp(min=0.0, max=fp16_max).to(torch.float16).to(torch.float32)
+            nonzero_row = row_amax > 0.0
+            rs_eval = torch.where(nonzero_row & (rs_eval == 0.0), torch.full_like(rs_eval, fp16_tiny), rs_eval)
+            rs_fp16_c = rs_eval.to(torch.float16).contiguous()
+            slabs_c = triton_quantize_mode_c_pack(
+                w_dev,
+                rs_fp16_c,
+                n16=n16,
+                unpadded_expert_bytes=unpadded_expert_bytes,
+                slab_stride_bytes=slab_stride_bytes,
+            )
+            row_scales_fp16[e0:e1].copy_(rs_fp16_c.to(device=weight.device))
+            slabs[e0:e1].copy_(slabs_c.to(device=weight.device))
+            del w_dev, rs_fp16_c, slabs_c
+        return ModeCSlabTensor(
+            slab_payload=slabs,
+            row_scales=row_scales_fp16,
+            shape=orig_shape,
+            n16=n16,
+            magic=MODE_C_MAGIC,
+            unpadded_expert_bytes=unpadded_expert_bytes,
+            slab_stride_bytes=slab_stride_bytes,
+        )
+
     row_scales_fp16 = torch.empty((e_cold, n), device=weight.device, dtype=torch.float16)
     slabs = torch.zeros((e_cold, slab_stride_bytes), device=weight.device, dtype=torch.uint8)
 
@@ -364,6 +435,23 @@ def dequantize_mode_c_to_int8(slab: ModeCSlabTensor) -> Tuple[torch.Tensor, torc
 
 def dequantize_mode_c(slab: ModeCSlabTensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
     """Dequantize Mode-C 0x3600 slab to dense float tensor."""
+    if slab.magic != MODE_C_MAGIC:
+        raise ValueError(f"Invalid Mode-C magic 0x{slab.magic:04x}, expected 0x{MODE_C_MAGIC:04x}")
+    if slab.slab_payload.shape[-1] % SLAB_ALIGNMENT_BYTES != 0:
+        raise ValueError(
+            f"Mode-C slab payload stride {slab.slab_payload.shape[-1]} is not 4 KiB aligned"
+        )
+    from .quant_triton import quant_triton_available, triton_dequant_mode_c
+
+    if quant_triton_available(slab.slab_payload.device) and dtype in (torch.float32, torch.bfloat16, torch.float16):
+        return triton_dequant_mode_c(
+            slab.slab_payload,
+            slab.row_scales,
+            shape=slab.shape,
+            n16=slab.n16,
+            unpadded_expert_bytes=slab.unpadded_expert_bytes,
+            dtype=dtype,
+        )
     q_i8, scales = dequantize_mode_c_to_int8(slab)
     w = (q_i8.to(torch.float32) / 127.0) * scales.to(torch.float32).unsqueeze(-1)
     return w.to(dtype)

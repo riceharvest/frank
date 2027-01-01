@@ -589,7 +589,12 @@ def fit_moe_outer_svd_compensator(
     lam = max(1e-5, float(ridge_rel) * float(gram.diagonal().mean().item()))
     gram_reg = gram + lam * torch.eye(h_dim, device=dev, dtype=torch.float32)
     try:
-        chol = torch.linalg.cholesky(gram_reg)
+        if dev.type == "xpu":
+            chol_cpu = torch.linalg.cholesky(gram_reg.to("cpu", dtype=torch.float32))
+            proj_ridge = torch.cholesky_solve(x32.T.to("cpu", dtype=torch.float32), chol_cpu).to(device=dev)
+        else:
+            chol = torch.linalg.cholesky(gram_reg)
+            proj_ridge = torch.cholesky_solve(x32.T, chol)  # [H, T]
     except RuntimeError:
         return None, {"accepted_experts": 0.0, "total_experts": float(e_cnt), "rel_reduction": 0.0}
 
@@ -599,8 +604,7 @@ def fit_moe_outer_svd_compensator(
     tot_after = 0.0
     accepted = 0
 
-    # Pre-solve (X^T X + lam I)^{-1} X^T ONCE -> [H, T] so every expert's ridge solution is ONE GEMM!
-    proj_ridge = torch.cholesky_solve(x32.T, chol)  # [H, T]
+    # Pre-solved (X^T X + lam I)^{-1} X^T ONCE -> [H, T] so every expert's ridge solution is ONE GEMM!
     chunk_e = min(e_cnt, 16)
     x_exp = x32.unsqueeze(0)  # [1, T, H]
 

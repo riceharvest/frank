@@ -39,6 +39,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from frank.calibrate import schur_replay_mode_c_quantize
 from frank.compensator import fit_linear_svd_compensator
 from frank.container import (
     FRK1BlobSpec,
@@ -47,8 +48,12 @@ from frank.container import (
     make_fp8_row_frk1_record,
     read_frk1_header,
 )
-from frank.hf_quantize import _quantize_engram_gaterq_4bit
+from frank.hf_quantize import (
+    _quantize_engram_gaterq_4bit,
+    dequantize_source_mxfp4,
+)
 from frank.laws import FrankMode
+from frank.mode_c import dequantize_mode_c, quantize_mode_c
 from frank.mode_m import quantize_mxfp4, quantize_mxfp6
 from frank.mode_n import (
     NVFP4Tensor,
@@ -447,6 +452,86 @@ def run_benchmark(
     _empty_cache(dev)
 
     # ------------------------------------------------------------------
+    # 2b. Mode-C Slab (Dense + 3D MoE + Schur Replay) & MXFP4 Source Dequant
+    # ------------------------------------------------------------------
+    w_mc_dense_dev = _make_weight((6656, 19968), seed=251).to(dev)
+    h_diag_mc_dev = (torch.rand((19968,), generator=torch.Generator().manual_seed(252), dtype=torch.float32) + 0.1).to(dev)
+    results.append(
+        _time_fn(
+            "dense_30b_6656x19968_mode_c_n16_44",
+            dev,
+            lambda: quantize_mode_c(w_mc_dense_dev, n16=44),
+            num_params=6656 * 19968,
+            warmup=warmup,
+            iters=iters,
+        )
+    )
+    q_mc_ref = quantize_mode_c(w_mc_dense_dev, n16=44)
+    results.append(
+        _time_fn(
+            "dense_30b_6656x19968_mode_c_dequant",
+            dev,
+            lambda: dequantize_mode_c(q_mc_ref, dtype=torch.bfloat16),
+            num_params=6656 * 19968,
+            warmup=warmup,
+            iters=iters,
+        )
+    )
+    del q_mc_ref
+    results.append(
+        _time_fn(
+            "dense_30b_6656x19968_schur_mode_c_hdiag",
+            dev,
+            lambda: schur_replay_mode_c_quantize(w_mc_dense_dev, n16=44, hessian_diag=h_diag_mc_dev),
+            num_params=6656 * 19968,
+            warmup=warmup,
+            iters=iters,
+        )
+    )
+    del w_mc_dense_dev, h_diag_mc_dev
+    _empty_cache(dev)
+
+    w_moe_mc_dev = _make_weight((256, 1024, 2048), seed=253).to(dev)
+    h_diag_moe_dev = (torch.rand((2048,), generator=torch.Generator().manual_seed(254), dtype=torch.float32) + 0.1).to(dev)
+    results.append(
+        _time_fn(
+            "moe_256x1024x2048_mode_c_n16_32",
+            dev,
+            lambda: quantize_mode_c(w_moe_mc_dev.reshape(-1, 2048), n16=32),
+            num_params=256 * 1024 * 2048,
+            warmup=warmup,
+            iters=iters,
+        )
+    )
+    results.append(
+        _time_fn(
+            "moe_256x1024x2048_schur_mode_c_hdiag",
+            dev,
+            lambda: schur_replay_mode_c_quantize(w_moe_mc_dev, n16=32, hessian_diag=h_diag_moe_dev),
+            num_params=256 * 1024 * 2048,
+            warmup=warmup,
+            iters=iters,
+        )
+    )
+    del w_moe_mc_dev, h_diag_moe_dev
+    _empty_cache(dev)
+
+    mx_p_dev = torch.randint(0, 256, (128, 4096, 384), dtype=torch.uint8, device=dev)
+    mx_s_dev = torch.randint(115, 130, (128, 4096, 24), dtype=torch.uint8, device=dev)
+    results.append(
+        _time_fn(
+            "mistral_128x4096x768_mxfp4_source_dequant",
+            dev,
+            lambda: dequantize_source_mxfp4(mx_p_dev, mx_s_dev, dtype=torch.bfloat16),
+            num_params=128 * 4096 * 768,
+            warmup=warmup,
+            iters=iters,
+        )
+    )
+    del mx_p_dev, mx_s_dev
+    _empty_cache(dev)
+
+    # ------------------------------------------------------------------
     # 3. 4-bit GateRQ PLE Shard [1250028, 128]
     # ------------------------------------------------------------------
     w_ple_cpu = _make_weight((1250028, 128), seed=301)
@@ -476,9 +561,9 @@ def run_benchmark(
     try:
         out_frk = Path(tmp_ctx.name) / "bench_io.frk1"
         n_blobs = 4 if quick else 8
-        # Each blob: [16384, 4096] uint8 = 64 MiB + scales [16384, 256] uint8 = 4 MiB
+        # Each blob: [16384, 4096] uint8 = 64 MiB + scales [16384, 512] uint8 = 8 MiB (K=8192, group=16)
         sample_p = torch.randint(0, 255, (16384, 4096), dtype=torch.uint8)
-        sample_s = torch.randint(1, 126, (16384, 256), dtype=torch.uint8)
+        sample_s = torch.randint(1, 126, (16384, 512), dtype=torch.uint8)
         total_io_bytes = n_blobs * (sample_p.numel() + sample_s.numel())
 
         def _bench_writer() -> int:

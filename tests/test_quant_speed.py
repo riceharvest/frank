@@ -402,3 +402,299 @@ def test_streaming_writer_async_multi_blob_error_no_deadlock(tmp_path: Path):
     assert not th.is_alive(), "StreamingFRK1Writer DEADLOCKED on multi-blob worker error!"
     assert exc_box and isinstance(exc_box[0], ValueError), f"Expected closed-file ValueError, got {exc_box}"
 
+
+def test_triton_mode_c_pack_and_dequant_bit_exact_all_16_widths_and_hostile():
+    """Verify fused Triton Mode-C pack & dequant kernels are bit-exact to PyTorch reference across
+    all 16 n16 widths (24..56), BF16/FP32 dtypes, and hostile shapes/values on XPU/CUDA.
+    """
+    devs = _avail_accel_devices()
+    if not devs:
+        pytest.skip("No XPU/CUDA device available")
+
+    from frank.mode_c import VALID_N16_VALUES, dequantize_mode_c, quantize_mode_c
+
+    for dev in devs:
+        gen = torch.Generator(device="cpu").manual_seed(777)
+        # 1. All 16 n16 widths on realistic BF16 weights
+        w_bf16 = (torch.randn((65, 192), generator=gen, dtype=torch.float32) * 0.05).to(torch.bfloat16)
+        w_dev = w_bf16.to(dev)
+        for n16 in VALID_N16_VALUES:
+            ref = quantize_mode_c(w_bf16, n16=n16, clip_percentile=1.0)
+            gpu = quantize_mode_c(w_dev, n16=n16, clip_percentile=1.0)
+            assert torch.equal(gpu.slab_payload.cpu(), ref.slab_payload), f"{dev} n16={n16} slab_payload mismatch"
+            assert torch.equal(gpu.row_scales.cpu(), ref.row_scales), f"{dev} n16={n16} row_scales mismatch"
+
+            ref_deq = dequantize_mode_c(ref, dtype=torch.float32)
+            tri_deq = dequantize_mode_c(gpu, dtype=torch.float32)
+            max_diff = float((ref_deq - tri_deq.cpu()).abs().max().item())
+            assert max_diff <= 1e-6, f"{dev} n16={n16} dequant max_diff={max_diff}"
+
+        # 2. Hostile inputs: K=32, K=96, odd N=7, zero rows, constant rows, exact midpoints, subnormals, huge values
+        for k_dim in (32, 96, 128):
+            w_h = torch.zeros((7, k_dim), dtype=torch.float32)
+            w_h[1].fill_(0.25)
+            w_h[2] = torch.linspace(-2.5, 2.5, k_dim)
+            w_h[3] = torch.tensor([(-1.0) ** i * 1e-12 for i in range(k_dim)], dtype=torch.float32)
+            w_h[4] = torch.tensor([(-1.0) ** i * 1e4 for i in range(k_dim)], dtype=torch.float32)
+            w_h[5] = torch.tensor([0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 0.0, 3.5] * (k_dim // 8), dtype=torch.float32)
+            w_h[6] = torch.randn((k_dim,), generator=gen, dtype=torch.float32) * 0.01
+            for n16 in (24, 32, 44, 56):
+                ref = quantize_mode_c(w_h, n16=n16, clip_percentile=0.92)
+                gpu = quantize_mode_c(w_h.to(dev), n16=n16, clip_percentile=0.92)
+                assert torch.equal(gpu.slab_payload.cpu(), ref.slab_payload), f"{dev} hostile K={k_dim} n16={n16} payload mismatch"
+                assert torch.equal(gpu.row_scales.cpu(), ref.row_scales), f"{dev} hostile K={k_dim} n16={n16} scales mismatch"
+
+
+def test_triton_schur_mode_c_batched_3d_parity_and_monotonic():
+    """Verify fused batched Triton schur_replay_mode_c_quantize (x_q=None) matches CPU reference
+    and never degrades weighted MSE relative to unclipped RTN.
+    """
+    devs = _avail_accel_devices()
+    if not devs:
+        pytest.skip("No XPU/CUDA device available")
+
+    from frank.calibrate import schur_replay_mode_c_quantize
+    from frank.mode_c import dequantize_mode_c, quantize_mode_c
+
+    gen = torch.Generator(device="cpu").manual_seed(808)
+    w_3d = (torch.randn((8, 64, 128), generator=gen, dtype=torch.float32) * 0.04).to(torch.bfloat16)
+    h_diag = torch.rand((128,), generator=gen, dtype=torch.float32) + 0.1
+
+    ref_res = schur_replay_mode_c_quantize(
+        w_3d.float(), x_q=None, n16=32, hessian_diag=h_diag, clip_percentiles=(0.90, 0.94, 0.97, 1.0)
+    )
+    ref_q = ref_res.slab
+    rtn_q = quantize_mode_c(w_3d, n16=32, clip_percentile=1.0)
+    w_f = w_3d.float()
+    rtn_wmse = float(((w_f - dequantize_mode_c(rtn_q, dtype=torch.float32)).pow(2) * h_diag).mean().item())
+    ref_wmse = float(((w_f - dequantize_mode_c(ref_q, dtype=torch.float32).cpu()).pow(2) * h_diag).mean().item())
+
+    for dev in devs:
+        gpu_res = schur_replay_mode_c_quantize(
+            w_3d.to(dev), x_q=None, n16=32, hessian_diag=h_diag.to(dev), clip_percentiles=(0.90, 0.94, 0.97, 1.0)
+        )
+        gpu_q = gpu_res.slab
+        assert gpu_q.slab_payload.shape == ref_q.slab_payload.shape
+        assert gpu_q.row_scales.shape == ref_q.row_scales.shape
+        gpu_wmse = float(((w_f - dequantize_mode_c(gpu_q, dtype=torch.float32).cpu()).pow(2) * h_diag).mean().item())
+        assert gpu_wmse <= rtn_wmse * (1.0 + 1e-5), f"{dev} clip search worse than RTN: {gpu_wmse} vs {rtn_wmse}"
+        assert abs(gpu_wmse - ref_wmse) / max(ref_wmse, 1e-12) < 1e-3, (
+            f"{dev} batched Triton schur_mode_c MSE drift vs CPU ref: {gpu_wmse} vs {ref_wmse}"
+        )
+
+
+def test_triton_mxfp4_and_nvfp4_source_dequant_bit_exact():
+    """Verify Triton GPU dequantizers for Mistral MXFP4 (E8M0+FP4) and ModelOpt NVFP4 (FP8+scale2)
+    are bit-exact to CPU reference across all 16 nibble codes and hostile exponents.
+    """
+    devs = _avail_accel_devices()
+    if not devs:
+        pytest.skip("No XPU/CUDA device available")
+
+    from frank.hf_quantize import dequantize_source_mxfp4, dequantize_source_nvfp4_modelopt
+
+    gen = torch.Generator(device="cpu").manual_seed(909)
+    # 1. MXFP4 (2D & 3D, including hostile E8M0 exponents 0, 1, 127, 254)
+    packed_mx = torch.randint(0, 256, (17, 64), generator=gen, dtype=torch.uint8)
+    packed_mx[0, :16] = torch.arange(0, 256, 16, dtype=torch.uint8) + torch.arange(0, 16, dtype=torch.uint8)
+    scales_mx = torch.randint(100, 140, (17, 4), generator=gen, dtype=torch.uint8)
+    scales_mx[0] = torch.tensor([0, 1, 127, 254], dtype=torch.uint8)
+    ref_mx = dequantize_source_mxfp4(packed_mx, scales_mx, dtype=torch.bfloat16)
+
+    # 2. NVFP4 ModelOpt (FP8 E4M3 block scales + scalar tensor scale2)
+    packed_nv = torch.randint(0, 256, (19, 48), generator=gen, dtype=torch.uint8)
+    packed_nv[0, :16] = torch.arange(0, 256, 16, dtype=torch.uint8) + torch.arange(0, 16, dtype=torch.uint8)
+    scales_nv = (torch.rand((19, 6), generator=gen, dtype=torch.float32) * 3.0 + 0.05).to(torch.float8_e4m3fn)
+    scale2 = torch.tensor(0.03125, dtype=torch.float32)
+    ref_nv = dequantize_source_nvfp4_modelopt(packed_nv, scales_nv, w_amax_f32=scale2, dtype=torch.bfloat16)
+
+    for dev in devs:
+        out_mx = dequantize_source_mxfp4(packed_mx.to(dev), scales_mx.to(dev), dtype=torch.bfloat16).cpu()
+        assert torch.equal(out_mx, ref_mx), f"{dev} MXFP4 dequant mismatch: max={(out_mx.float()-ref_mx.float()).abs().max()}"
+
+        out_nv = dequantize_source_nvfp4_modelopt(
+            packed_nv.to(dev), scales_nv.to(dev), w_amax_f32=scale2.to(dev), dtype=torch.bfloat16
+        ).cpu()
+        assert torch.equal(out_nv, ref_nv), f"{dev} NVFP4 dequant mismatch: max={(out_nv.float()-ref_nv.float()).abs().max()}"
+
+
+def test_safetensors_reader_slice_and_handle_cache(tmp_path: Path):
+    """Verify SafetensorsShardReader.load_tensor_slice and LRU safe_open handle cache."""
+    import json
+    from safetensors.torch import save_file
+    from frank.hf_quantize import SafetensorsShardReader
+
+    torch.manual_seed(111)
+    src = tmp_path / "sharded_slice"
+    src.mkdir()
+    wmap = {}
+    t_all = {}
+    for si in range(4):
+        fname = f"model-0000{si+1}-of-00004.safetensors"
+        t = torch.randn((16, 8, 16), dtype=torch.bfloat16)
+        k = f"layers.{si}.moe.weight"
+        save_file({k: t}, str(src / fname))
+        wmap[k] = fname
+        t_all[k] = t
+    (src / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": wmap}), encoding="utf-8"
+    )
+
+    reader = SafetensorsShardReader(src, max_open_handles=2)
+    try:
+        for si in range(4):
+            k = f"layers.{si}.moe.weight"
+            sl = reader.load_tensor_slice(k, slice(None, None, 4))
+            assert torch.equal(sl, t_all[k][::4])
+            assert len(reader._handle_cache) <= 2
+    finally:
+        reader.close()
+    assert len(reader._handle_cache) == 0
+
+
+def test_multitier_single_pass_mistral_mxfp4_and_inkling_nvfp4(tmp_path: Path):
+    """Verify single-pass quantize_hf_model_multi_tier works end-to-end on BOTH:
+    (a) Mistral 5 Nano 2D MXFP4 per-expert stacked checkpoint, and
+    (b) Inkling-2-Mini NVFP4 ModelOpt + MXFP8 pre-quantized checkpoint.
+    """
+    import json
+    from dataclasses import replace
+    from safetensors.torch import save_file
+    from frank.cli import inspect_frank_dir
+    from frank.vram_ladder import load_model_profile, plan_vram_tier
+
+    devs = _avail_accel_devices()
+    dev_str = str(devs[0]) if devs else "cpu"
+
+    # (a) Synthetic Mistral 5 Nano 2D MXFP4 per-expert checkpoint
+    torch.manual_seed(1201)
+    src_m5 = tmp_path / "src_m5_mxfp4"
+    src_m5.mkdir()
+    h, n_exp, e_lat, e_hid, vocab = 64, 4, 64, 32, 128
+    m5_params = {
+        "dim": h,
+        "n_layers": 2,
+        "head_dim": 16,
+        "hidden_dim": 128,
+        "n_heads": 4,
+        "n_kv_heads": 2,
+        "vocab_size": vocab,
+        "hybrid_layer_pattern": "ME",
+        "gdp": {"n_qk_heads": 2, "n_v_heads": 4, "qk_head_dim": 16, "v_head_dim": 16, "conv_kernel": 2, "num_householder": 1},
+        "dsa": {"topk": 16, "n_heads": 4, "head_dim": 16, "sharing": "full,full"},
+        "residual": {"wide_residual": {"num_residuals": 3}},
+        "moe": {"num_experts": n_exp, "num_experts_per_tok": 2, "num_shared_experts": 1, "expert_latent_dim": e_lat, "expert_hidden_dim": e_hid},
+    }
+    (src_m5 / "params.json").write_text(json.dumps(m5_params), encoding="utf-8")
+    (src_m5 / "tekken.json").write_text(json.dumps({"vocab_size": vocab}), encoding="utf-8")
+    t_m5 = {
+        "tok_embeddings.weight": torch.randn(vocab, h, dtype=torch.bfloat16) * 0.05,
+        "norm.weight": torch.ones(h, dtype=torch.bfloat16),
+        "output.weight": torch.randn(vocab, h, dtype=torch.bfloat16) * 0.05,
+        "layers.0.attention_norm.weight": torch.ones(h, dtype=torch.bfloat16),
+        "layers.0.attention.wo_gate.weight": torch.randn(h, h, dtype=torch.bfloat16) * 0.05,
+        "layers.0.attention.decay.A_log": torch.randn(4, dtype=torch.float32),
+        "layers.1.attention_norm.weight": torch.ones(h, dtype=torch.bfloat16),
+        "layers.1.ffn_norm.weight": torch.ones(h, dtype=torch.bfloat16),
+        "layers.1.gate.weight": torch.randn(n_exp, h, dtype=torch.float32) * 0.05,
+        "layers.1.router_biases": torch.zeros(n_exp, dtype=torch.float32),
+        "layers.1.shared_experts.w1.weight": torch.randn(e_hid, h, dtype=torch.bfloat16) * 0.05,
+    }
+    for e in range(n_exp):
+        t_m5[f"layers.1.experts.{e}.w1.weight"] = torch.randint(0, 256, (e_hid, e_lat // 2), dtype=torch.uint8)
+        t_m5[f"layers.1.experts.{e}.w1.weight_scale"] = torch.randint(120, 128, (e_hid, e_lat // 32), dtype=torch.uint8)
+        t_m5[f"layers.1.experts.{e}.w2.weight"] = torch.randint(0, 256, (e_lat, e_hid // 2), dtype=torch.uint8)
+        t_m5[f"layers.1.experts.{e}.w2.weight_scale"] = torch.randint(120, 128, (e_lat, e_hid // 32), dtype=torch.uint8)
+    save_file(t_m5, str(src_m5 / "consolidated-00001-of-00001.safetensors"))
+    (src_m5 / "consolidated.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": {k: "consolidated-00001-of-00001.safetensors" for k in t_m5}}),
+        encoding="utf-8",
+    )
+    prof_m5 = load_model_profile(src_m5)
+    base_m5 = plan_vram_tier(prof_m5, 32.0, shippable_only=False)
+    rec_nl = replace(base_m5, regime_name="nl", artifact_name="nl", preset="near-lossless", attn_precision="fp8", allow_cold_mode_c=False)
+    rec_cmp = replace(base_m5, regime_name="compact", artifact_name="compact", preset="compact", attn_precision="fp8", allow_cold_mode_c=True, cold_mode_c_n16=44)
+    rec_q2 = replace(base_m5, regime_name="q2-xs", artifact_name="q2-xs", preset="q2-xs", attn_precision="nvfp4", allow_cold_mode_c=True, cold_mode_c_n16=28)
+    reps_m5 = quantize_hf_model_multi_tier(
+        src_m5,
+        [
+            {"tier_label": "nl", "out_dir": tmp_path / "m5_nl", "recipe": rec_nl},
+            {"tier_label": "compact", "out_dir": tmp_path / "m5_compact", "recipe": rec_cmp},
+            {"tier_label": "q2-xs", "out_dir": tmp_path / "m5_q2xs", "recipe": rec_q2},
+        ],
+        calib_mode="online",
+        device=dev_str,
+        verbose=False,
+    )
+    assert set(reps_m5.keys()) == {"nl", "compact", "q2-xs"}
+    for lbl in ("nl", "compact", "q2-xs"):
+        insp = inspect_frank_dir(tmp_path / f"m5_{lbl.replace('-', '')}")
+        assert insp["sha256_verified"] is True and insp["all_6_laws_verified"] is True
+        hdr, _, _ = read_frk1_header(tmp_path / f"m5_{lbl.replace('-', '')}" / "model.frk1", verify_sha256=True)
+        names = {t["name"] for t in hdr["tensors"]}
+        assert "layers.1.feed_forward.experts.w1.weight" in names
+        assert "layers.1.feed_forward.experts.w2.weight" in names
+
+    # (b) Synthetic Inkling-2-Mini NVFP4 ModelOpt checkpoint
+    torch.manual_seed(1202)
+    src_ink = tmp_path / "src_ink_nvfp4"
+    src_ink.mkdir()
+    ink_cfg = {
+        "model_type": "inkling2_loop",
+        "architectures": ["Inkling2LoopForConditionalGeneration"],
+        "text_config": {
+            "model_type": "inkling2_loop_text",
+            "vocab_size": 128,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "tie_word_embeddings": False,
+        },
+        "quantization_config": {"quant_method": "modelopt"},
+    }
+    (src_ink / "config.json").write_text(json.dumps(ink_cfg), encoding="utf-8")
+    t_ink = {
+        "model.language_model.embed_tokens.weight": torch.randn(128, 64, dtype=torch.bfloat16) * 0.05,
+        "model.language_model.norm.weight": torch.ones(64, dtype=torch.bfloat16),
+        "lm_head.weight": torch.randn(128, 64, dtype=torch.bfloat16) * 0.05,
+    }
+    for li in range(4):
+        p = f"model.language_model.layers.{li}"
+        t_ink[f"{p}.input_layernorm.weight"] = torch.ones(64, dtype=torch.bfloat16)
+        t_ink[f"{p}.post_attention_layernorm.weight"] = torch.ones(64, dtype=torch.bfloat16)
+        for proj, (n_r, k_c) in (
+            ("self_attn.q_proj", (64, 64)),
+            ("self_attn.k_proj", (32, 64)),
+            ("self_attn.v_proj", (32, 64)),
+            ("self_attn.o_proj", (64, 64)),
+            ("mlp.gate_proj", (128, 64)),
+            ("mlp.up_proj", (128, 64)),
+            ("mlp.down_proj", (64, 128)),
+        ):
+            t_ink[f"{p}.{proj}.weight"] = torch.randint(0, 256, (n_r, k_c // 2), dtype=torch.uint8)
+            t_ink[f"{p}.{proj}.weight_scale"] = (torch.rand((n_r, k_c // 16)) * 2.0 + 0.1).to(torch.float8_e4m3fn)
+            t_ink[f"{p}.{proj}.weight_scale_2"] = torch.tensor(0.02, dtype=torch.float32)
+    save_file(t_ink, str(src_ink / "model.safetensors"))
+    prof_ink = load_model_profile(src_ink)
+    base_ink = plan_vram_tier(prof_ink, 16.0, shippable_only=False)
+    rec_ink_nl = replace(base_ink, regime_name="nl", artifact_name="nl", preset="near-lossless", attn_precision="fp8", allow_cold_mode_c=False)
+    rec_ink_q2 = replace(base_ink, regime_name="q2-xs", artifact_name="q2-xs", preset="q2-xs", attn_precision="nvfp4", allow_cold_mode_c=True, cold_mode_c_n16=32)
+    reps_ink = quantize_hf_model_multi_tier(
+        src_ink,
+        [
+            {"tier_label": "nl", "out_dir": tmp_path / "ink_nl", "recipe": rec_ink_nl},
+            {"tier_label": "q2-xs", "out_dir": tmp_path / "ink_q2xs", "recipe": rec_ink_q2},
+        ],
+        calib_mode="online",
+        device=dev_str,
+        verbose=False,
+    )
+    assert set(reps_ink.keys()) == {"nl", "q2-xs"}
+    for lbl in ("nl", "q2xs"):
+        insp = inspect_frank_dir(tmp_path / f"ink_{lbl}")
+        assert insp["sha256_verified"] is True and insp["all_6_laws_verified"] is True
+
+

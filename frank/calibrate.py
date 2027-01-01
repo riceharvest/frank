@@ -485,19 +485,21 @@ def _compute_damped_hessian_inv_with_lam(
     x_q: torch.Tensor, damping: float = 1e-2
 ) -> Tuple[torch.Tensor, torch.Tensor, float]:
     """Compute damped Hessian H = 2 X_q^T X_q + lambda I, its Cholesky inverse H^{-1}, and exact lambda."""
-    x64 = x_q.to(torch.float64)
+    orig_dev = x_q.device
+    calc_dev = torch.device("cpu") if orig_dev.type == "xpu" else orig_dev
+    x64 = x_q.to(device=calc_dev, dtype=torch.float64)
     k = x64.shape[-1]
     h = 2.0 * (x64.T @ x64) / max(1, x64.shape[0])
     diag_mean = torch.diag(h).mean().item()
     lam = max(1e-6, float(damping) * max(diag_mean, 1e-6))
-    eye = torch.eye(k, device=x64.device, dtype=torch.float64)
+    eye = torch.eye(k, device=calc_dev, dtype=torch.float64)
     h_damped = h + lam * eye
     # Guaranteed SPD via progressive damping if ill-conditioned
     for _ in range(6):
         try:
             chol = torch.linalg.cholesky(h_damped)
             h_inv = torch.cholesky_inverse(chol)
-            return h_damped, h_inv, float(lam)
+            return h_damped.to(orig_dev), h_inv.to(orig_dev), float(lam)
         except RuntimeError:
             lam *= 10.0
             h_damped = h + lam * eye
@@ -521,14 +523,16 @@ def _compute_woodbury_hessian_factors(
         H^{-1} = (1 / lam) * I_K - alpha * (Z^T @ Z)
     to full 1e-15 FP64 machine precision, using O(T^2 + T*K) memory instead of O(K^2)!
     """
-    x64 = x_q.to(torch.float64)
+    orig_dev = x_q.device
+    calc_dev = torch.device("cpu") if orig_dev.type == "xpu" else orig_dev
+    x64 = x_q.to(device=calc_dev, dtype=torch.float64)
     t_rows = max(1, int(x64.shape[0]))
     scale = 2.0 / float(t_rows)
     # Exact diag_mean = (1/K) * sum_{t,k} scale * x_{t,k}^2 without forming [K, K]
     diag_mean = float((scale * x64.pow(2).sum(dim=0)).mean().item())
     lam = max(1e-6, float(damping) * max(diag_mean, 1e-6))
     xxt = torch.matmul(x64, x64.T)  # [T, T] FP64 (tiny!)
-    eye_t = torch.eye(x64.shape[0], device=x64.device, dtype=torch.float64)
+    eye_t = torch.eye(x64.shape[0], device=calc_dev, dtype=torch.float64)
     for _ in range(6):
         try:
             m_mat = eye_t + (scale / lam) * xxt
@@ -536,7 +540,7 @@ def _compute_woodbury_hessian_factors(
             # Z = L^{-1} X_q -> Z^T Z = X_q^T M^{-1} X_q
             z = torch.linalg.solve_triangular(chol_t, x64, upper=False)
             alpha = scale / (lam * lam)
-            return float(lam), float(alpha), z
+            return float(lam), float(alpha), z.to(orig_dev)
         except RuntimeError:
             lam *= 10.0
     raise RuntimeError("Failed to Cholesky-factorize Woodbury Gram matrix even after damping")
@@ -1790,6 +1794,7 @@ def _schur_replay_mode_c_2d_with_plan(
     w_mse_rtn = _total_obj(w_err_rtn_rows)
 
     best_err_rows = err_rtn_rows.clone()
+    best_w_err_rows = w_err_rtn_rows.clone()
     best_reg_rows = torch.ones_like(err_rtn_rows)
     best_rs = rs_rtn.clone()
     best_pw = pw_rtn.clone()
@@ -1819,6 +1824,7 @@ def _schur_replay_mode_c_2d_with_plan(
             imp = err_c < best_err_rows
         if imp.any():
             best_err_rows = torch.where(imp, err_c, best_err_rows)
+            best_w_err_rows = torch.where(imp, w_err_c, best_w_err_rows)
             if is_rank_deficient and hessian_plan is not None:
                 best_reg_rows = torch.where(imp, reg_c, best_reg_rows)
             best_rs = torch.where(imp, rs_c, best_rs)
@@ -1849,19 +1855,15 @@ def _schur_replay_mode_c_2d_with_plan(
                 imp = err_c < best_err_rows
             if imp.any():
                 best_err_rows = torch.where(imp, err_c, best_err_rows)
+                best_w_err_rows = torch.where(imp, w_err_c, best_w_err_rows)
                 if is_rank_deficient:
                     best_reg_rows = torch.where(imp, reg_c, best_reg_rows)
                 best_rs = torch.where(imp, rs_c, best_rs)
                 best_pw = torch.where(imp.unsqueeze(-1), pw_c, best_pw)
                 best_clip_rows = torch.where(imp, torch.full_like(best_clip_rows, cp), best_clip_rows)
 
-    slab_cand = pack_mode_c_2d_rows(best_rs, best_pw, n16=n16, shape=(n, k))
-    w_dec = slab_cand.dequantize()
-    err_dec_rows = _per_row_obj(w_dec)
-    w_err_dec_rows = _per_row_weight_mse(w_dec)
-    del w_dec
-    mse_cand = _total_obj(err_dec_rows)
-    w_mse_cand = _total_obj(w_err_dec_rows)
+    mse_cand = _total_obj(best_err_rows)
+    w_mse_cand = _total_obj(best_w_err_rows)
 
     generalization_fail = is_rank_deficient and (hessian_plan is not None) and (w_mse_cand > 1.25 * max(w_mse_rtn, 1e-18))
     if not math.isfinite(mse_cand) or mse_cand > mse_rtn or generalization_fail:
@@ -1874,6 +1876,7 @@ def _schur_replay_mode_c_2d_with_plan(
             used_fallback_rtn=True,
         )
 
+    slab_cand = pack_mode_c_2d_rows(best_rs, best_pw, n16=n16, shape=(n, k))
     modal_clip = float(best_clip_rows.mean().item())
     return ModeCSchurReplayResult(
         slab=slab_cand,
@@ -1957,6 +1960,89 @@ def schur_replay_mode_c_quantize(
                 use_float64_cpu=(dev.type == "cpu" and (n_rows_per * k) <= 16_000_000),
             )
             del h_inv, woodbury_fac
+
+    # Fast fused Triton batched path when dense off-diagonal LDLQ is inactive (h_diag / online clip search)
+    # Handles BOTH 2D [N, K] and 3D [E, N, K] in ONE GPU pass (zero per-expert Python loop, zero dequant roundtrip!)
+    if hessian_plan is None:
+        from .mode_c import MODE_C_MAGIC, pad_to_4kib
+        from .quant_triton import quant_triton_available, triton_mode_c_clip_search, triton_quantize_mode_c_pack
+
+        uniq_clips = tuple(sorted(set(float(c) for c in clip_percentiles), reverse=True))
+        if quant_triton_available(dev) and len(uniq_clips) <= 4:
+            orig_shape = tuple(weight.shape)
+            w3 = weight.unsqueeze(0) if weight.ndim == 2 else weight
+            e_cnt, n_out, _ = w3.shape
+            rf_norm_3d: Optional[torch.Tensor] = None
+            if row_fisher is not None:
+                assert_finite_weight(row_fisher, "row_fisher")
+                if weight.ndim == 2:
+                    if row_fisher.shape != (n_out,):
+                        raise ValueError(f"row_fisher must have shape ({n_out},), got {tuple(row_fisher.shape)}")
+                    rf = row_fisher.to(device=dev, dtype=torch.float32).reshape(1, n_out)
+                else:
+                    if row_fisher.shape not in ((e_cnt, n_out), (e_cnt * n_out,)):
+                        raise ValueError(f"3D row_fisher must match ({e_cnt}, {n_out}), got {tuple(row_fisher.shape)}")
+                    rf = row_fisher.to(device=dev, dtype=torch.float32).reshape(e_cnt, n_out)
+                if (rf < 0).any():
+                    raise ValueError("row_fisher must be non-negative")
+                rf_norm_3d = rf / rf.mean(dim=-1, keepdim=True).clamp(min=1e-8)
+
+            n8 = int(n16) // 2
+            unpadded_bytes = (n_out * (k // 8) * n8 + 7) // 8
+            slab_stride = pad_to_4kib(unpadded_bytes)
+            h_arg = h_diag_f if (hessian_diag is not None or xq_f is not None) else None
+
+            elem_b = max(2, int(w3.element_size()))
+            e_chunk = max(1, min(e_cnt, max(1, (1024 * 1024 * 1024 // elem_b) // max(1, n_out * k))))
+            if e_chunk >= e_cnt:
+                rs_best, err_best, err_rtn, clip_best = triton_mode_c_clip_search(
+                    w3, n16=n16, clip_percentiles=uniq_clips, hessian_diag=h_arg
+                )
+                slabs_out = triton_quantize_mode_c_pack(
+                    w3, rs_best, n16=n16, unpadded_expert_bytes=unpadded_bytes, slab_stride_bytes=slab_stride
+                )
+            else:
+                rs_best = torch.empty((e_cnt, n_out), device=dev, dtype=torch.float16)
+                err_best = torch.empty((e_cnt, n_out), device=dev, dtype=torch.float32)
+                err_rtn = torch.empty((e_cnt, n_out), device=dev, dtype=torch.float32)
+                clip_best = torch.empty((e_cnt, n_out), device=dev, dtype=torch.float32)
+                slabs_out = torch.empty((e_cnt, slab_stride), device=dev, dtype=torch.uint8)
+                for e0 in range(0, e_cnt, e_chunk):
+                    e1 = min(e_cnt, e0 + e_chunk)
+                    rs_c, eb_c, er_c, cb_c = triton_mode_c_clip_search(
+                        w3[e0:e1], n16=n16, clip_percentiles=uniq_clips, hessian_diag=h_arg
+                    )
+                    rs_best[e0:e1] = rs_c
+                    err_best[e0:e1] = eb_c
+                    err_rtn[e0:e1] = er_c
+                    clip_best[e0:e1] = cb_c
+                    slabs_out[e0:e1] = triton_quantize_mode_c_pack(
+                        w3[e0:e1], rs_c, n16=n16, unpadded_expert_bytes=unpadded_bytes, slab_stride_bytes=slab_stride
+                    )
+
+            if rf_norm_3d is not None:
+                mse_rtn = float((err_rtn * rf_norm_3d).mean().item())
+                mse_fin = float((err_best * rf_norm_3d).mean().item())
+            else:
+                mse_rtn = float(err_rtn.mean().item())
+                mse_fin = float(err_best.mean().item())
+            modal_clip = float(clip_best.mean().item())
+            slab_obj = ModeCSlabTensor(
+                slab_payload=slabs_out.contiguous(),
+                row_scales=rs_best.contiguous(),
+                shape=orig_shape,
+                n16=n16,
+                magic=MODE_C_MAGIC,
+                unpadded_expert_bytes=unpadded_bytes,
+                slab_stride_bytes=slab_stride,
+            )
+            return ModeCSchurReplayResult(
+                slab=slab_obj,
+                clip_percentile=modal_clip,
+                output_mse_rtn=mse_rtn,
+                output_mse_final=mse_fin,
+                used_fallback_rtn=False,
+            )
 
     if weight.ndim == 3:
         e_cnt, n_out, _ = weight.shape

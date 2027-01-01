@@ -573,6 +573,389 @@ if HAVE_QUANT_TRITON:
         code = tl.where(nonzero & (mag != 0), sign | mag, 0).to(tl.uint8)
         tl.store(OUT_P_ptr + base, code, mask=k_mask)
 
+    # -------------------------------------------------------------------------
+    # 6. Fused E2M1 / E4M3FN Source Dequantization Kernels (MXFP4 & ModelOpt NVFP4)
+    #    Transfers compact uint8 payloads to GPU and unpacks in registers at HBM BW.
+    # -------------------------------------------------------------------------
+    @triton.jit
+    def _e2m1_decode_code(code):
+        """Bit-exact signed E2M1 4-bit code [0..15] -> float32 (zero LUT)."""
+        mag = code & 7
+        val = (
+            tl.where(mag == 1, 0.5, 0.0)
+            + tl.where(mag == 2, 1.0, 0.0)
+            + tl.where(mag == 3, 1.5, 0.0)
+            + tl.where(mag == 4, 2.0, 0.0)
+            + tl.where(mag == 5, 3.0, 0.0)
+            + tl.where(mag == 6, 4.0, 0.0)
+            + tl.where(mag == 7, 6.0, 0.0)
+        )
+        return tl.where((code & 8) != 0, -val, val)
+
+    @triton.jit
+    def _e4m3fn_decode_u8(code):
+        """Bit-exact signed FP8 E4M3FN uint8 -> float32 (zero LUT)."""
+        sign_bit = (code & 128).to(tl.uint32) << 24
+        mag = code & 127
+        exp = mag >> 3
+        mant = mag & 7
+        sub_val = mant.to(tl.float32) * (1.0 / 512.0)
+        norm_bits = sign_bit | ((exp + 120).to(tl.uint32) << 23) | (mant.to(tl.uint32) << 20)
+        norm_val = tl.cast(norm_bits, tl.float32, bitcast=True)
+        signed_sub = tl.where((code & 128) != 0, -sub_val, sub_val)
+        return tl.where(exp == 0, signed_sub, norm_val)
+
+    @triton.jit
+    def _dequant_mxfp4_kernel(
+        W_U8_ptr,
+        SC_U8_ptr,
+        OUT_ptr,
+        total_blocks,
+        B_PER_PROG: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        b_offs = pid * B_PER_PROG + tl.arange(0, B_PER_PROG)
+        b_mask = b_offs < total_blocks
+
+        sc_u8 = tl.load(SC_U8_ptr + b_offs.to(tl.int64), mask=b_mask, other=127).to(tl.int32)
+        sc = _ue8m0_decode(sc_u8)[:, None]
+
+        p_offs = tl.arange(0, 16)
+        in_idx = b_offs[:, None].to(tl.int64) * 16 + p_offs[None, :].to(tl.int64)
+        mask_2d = b_mask[:, None]
+        packed = tl.load(W_U8_ptr + in_idx, mask=mask_2d, other=0).to(tl.int32)
+
+        lo = _e2m1_decode_code(packed & 0xF) * sc
+        hi = _e2m1_decode_code((packed >> 4) & 0xF) * sc
+
+        out_base = b_offs[:, None].to(tl.int64) * 32 + p_offs[None, :].to(tl.int64) * 2
+        tl.store(OUT_ptr + out_base, lo, mask=mask_2d)
+        tl.store(OUT_ptr + out_base + 1, hi, mask=mask_2d)
+
+    @triton.jit
+    def _dequant_nvfp4_modelopt_kernel(
+        W_U8_ptr,
+        SC_U8_ptr,
+        OUTER_ptr,
+        OUT_ptr,
+        total_blocks,
+        blocks_per_outer,
+        OUTER_SCALAR: tl.constexpr,
+        B_PER_PROG: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        b_offs = pid * B_PER_PROG + tl.arange(0, B_PER_PROG)
+        b_mask = b_offs < total_blocks
+
+        sc_u8 = tl.load(SC_U8_ptr + b_offs.to(tl.int64), mask=b_mask, other=0).to(tl.int32)
+        sc_micro = _e4m3fn_decode_u8(sc_u8)
+        if OUTER_SCALAR:
+            outer_val = tl.load(OUTER_ptr).to(tl.float32)
+            sc = (sc_micro * outer_val)[:, None]
+        else:
+            outer_idx = b_offs.to(tl.int64) // blocks_per_outer
+            outer_val = tl.load(OUTER_ptr + outer_idx, mask=b_mask, other=1.0).to(tl.float32)
+            sc = (sc_micro * outer_val)[:, None]
+
+        p_offs = tl.arange(0, 8)
+        in_idx = b_offs[:, None].to(tl.int64) * 8 + p_offs[None, :].to(tl.int64)
+        mask_2d = b_mask[:, None]
+        packed = tl.load(W_U8_ptr + in_idx, mask=mask_2d, other=0).to(tl.int32)
+
+        lo = _e2m1_decode_code(packed & 0xF) * sc
+        hi = _e2m1_decode_code((packed >> 4) & 0xF) * sc
+
+        out_base = b_offs[:, None].to(tl.int64) * 16 + p_offs[None, :].to(tl.int64) * 2
+        tl.store(OUT_ptr + out_base, lo, mask=mask_2d)
+        tl.store(OUT_ptr + out_base + 1, hi, mask=mask_2d)
+
+    # -------------------------------------------------------------------------
+    # 7. Fused Register-Level Mode-C 0x3600 Quantize + Mixed-Radix Bit-Pack
+    #    ONE universal kernel for all 16 n16 widths (fast <0.5s JIT compile!).
+    #    Directly reads BF16/FP16/FP32 and writes 4 KiB-aligned slab_payload!
+    # -------------------------------------------------------------------------
+    @triton.jit
+    def _horner_code_dyn(wn, MID_ptr, r_minus_1):
+        """Bit-exact `torch.bucketize(wn, mid_R, right=False)` with dynamic radix (<=12)."""
+        code = tl.zeros_like(wn).to(tl.int32)
+        for m in range(0, r_minus_1):
+            mid_v = tl.load(MID_ptr + m)
+            code += (wn > mid_v).to(tl.int32)
+        return code
+
+    @triton.jit
+    def _mode_c_pack_8words_kernel(
+        W_ptr,
+        RS_ptr,
+        MID_HI_ptr,
+        MID_LO_ptr,
+        OUT_SLAB_ptr,
+        N,
+        K,
+        SLAB_STRIDE,
+        UNPADDED_BYTES,
+        n8,
+        r_hi,
+        r_lo,
+        k_hi,
+        G_PER_PROG: tl.constexpr,
+    ):
+        e = tl.program_id(1).to(tl.int64)
+        g_offs = tl.program_id(0) * G_PER_PROG + tl.arange(0, G_PER_PROG)
+        words_per_row = K // 8
+        num_words = N * words_per_row
+        num_groups = (num_words + 7) // 8
+        g_mask = g_offs < num_groups
+
+        e_w_base = e * N * K
+        e_rs_base = e * N
+        e_slab_base = e * SLAB_STRIDE
+        g8 = g_offs * 8
+
+        bit_buf = tl.zeros((G_PER_PROG,), dtype=tl.uint64)
+        bit_cnt = 0
+        out_byte_off = g_offs.to(tl.int64) * n8
+        r_hi_m1 = r_hi - 1
+        r_lo_m1 = r_lo - 1
+        r_hi_u = r_hi.to(tl.uint32)
+        r_lo_u = r_lo.to(tl.uint32)
+
+        for wi in range(0, 8):
+            word_idx = g8 + wi
+            valid = g_mask & (word_idx < num_words)
+            safe_wi = tl.where(valid, word_idx, 0)
+            row = safe_wi // words_per_row
+            tile = safe_wi - row * words_per_row
+
+            rs_f = tl.load(RS_ptr + e_rs_base + row.to(tl.int64), mask=valid, other=0.0).to(tl.float32)
+            nz = valid & (rs_f > 0.0)
+            safe_rs = tl.where(nz, rs_f, 1.0)
+            w_base = e_w_base + (row.to(tl.int64) * words_per_row + tile.to(tl.int64)) * 8
+
+            acc = tl.zeros((G_PER_PROG,), dtype=tl.uint32)
+            for lane_rev in range(0, 8):
+                lane = 7 - lane_rev
+                wv = tl.load(W_ptr + w_base + lane, mask=nz, other=0.0).to(tl.float32)
+                wn = tl.minimum(tl.maximum(tl.div_rn(wv, safe_rs), -1.0), 1.0)
+                if lane < k_hi:
+                    c = _horner_code_dyn(wn, MID_HI_ptr, r_hi_m1)
+                    acc = acc * r_hi_u + tl.where(nz, c, 0).to(tl.uint32)
+                else:
+                    c = _horner_code_dyn(wn, MID_LO_ptr, r_lo_m1)
+                    acc = acc * r_lo_u + tl.where(nz, c, 0).to(tl.uint32)
+
+            w_val = tl.where(nz, acc, tl.cast(0, tl.uint32)).to(tl.uint64)
+            bit_buf = bit_buf | (w_val << bit_cnt)
+            bit_cnt += n8
+
+            # Flush all complete bytes (at most 4 bytes per word since n8 <= 28 -> bit_cnt <= 35)
+            for _ in tl.static_range(0, 4):
+                if bit_cnt >= 8:
+                    byte_v = (bit_buf & 0xFF).to(tl.uint8)
+                    b_mask = g_mask & (out_byte_off < UNPADDED_BYTES)
+                    tl.store(OUT_SLAB_ptr + e_slab_base + out_byte_off, byte_v, mask=b_mask)
+                    bit_buf = bit_buf >> 8
+                    bit_cnt -= 8
+                    out_byte_off += 1
+
+    # -------------------------------------------------------------------------
+    # 8. Fused Mode-C Per-Row Multi-Clip Search Kernel (with optional H_diag)
+    #    ONE universal kernel for all 16 n16 widths; evaluates up to 4 clips in 1 pass!
+    # -------------------------------------------------------------------------
+    @triton.jit
+    def _mode_c_clip_search_kernel(
+        W_ptr,          # [R_total, K] BF16/FP16/FP32
+        AMAX_ptr,       # [R_total] float32 row amax
+        H_ptr,          # [K] float32 (or dummy)
+        MID_HI_ptr,     # [R_HI - 1] float32
+        LEV_HI_ptr,     # [R_HI] float32
+        MID_LO_ptr,     # [R_LO - 1] float32
+        LEV_LO_ptr,     # [R_LO] float32
+        CLIP0,
+        CLIP1,
+        CLIP2,
+        CLIP3,
+        OUT_RS_ptr,     # [R_total] float16 winning row scale
+        OUT_BEST_ERR_ptr,  # [R_total] float32 winning row mean error
+        OUT_RTN_ERR_ptr,   # [R_total] float32 clip=1.0 row mean error
+        OUT_BEST_CLIP_ptr, # [R_total] float32 winning clip factor
+        R_total,
+        K,
+        r_hi,
+        r_lo,
+        k_hi,
+        N_CLIPS: tl.constexpr,
+        HAS_HDIAG: tl.constexpr,
+        BLOCK_TILES: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        if row >= R_total:
+            return
+        amax = tl.load(AMAX_ptr + row).to(tl.float32)
+        if amax <= 0.0:
+            tl.store(OUT_RS_ptr + row, tl.cast(0.0, tl.float16))
+            tl.store(OUT_BEST_ERR_ptr + row, 0.0)
+            tl.store(OUT_RTN_ERR_ptr + row, 0.0)
+            tl.store(OUT_BEST_CLIP_ptr + row, 1.0)
+            return
+
+        fp16_max = 65504.0
+        fp16_tiny = 6.103515625e-05
+
+        s0 = tl.cast(tl.minimum(tl.maximum(amax * CLIP0, 0.0), fp16_max), tl.float16).to(tl.float32)
+        s0 = tl.where(s0 == 0.0, fp16_tiny, s0)
+        s1 = tl.cast(tl.minimum(tl.maximum(amax * CLIP1, 0.0), fp16_max), tl.float16).to(tl.float32)
+        s1 = tl.where(s1 == 0.0, fp16_tiny, s1)
+        s2 = tl.cast(tl.minimum(tl.maximum(amax * CLIP2, 0.0), fp16_max), tl.float16).to(tl.float32)
+        s2 = tl.where(s2 == 0.0, fp16_tiny, s2)
+        s3 = tl.cast(tl.minimum(tl.maximum(amax * CLIP3, 0.0), fp16_max), tl.float16).to(tl.float32)
+        s3 = tl.where(s3 == 0.0, fp16_tiny, s3)
+
+        err0 = 0.0
+        err1 = 0.0
+        err2 = 0.0
+        err3 = 0.0
+
+        row_base = row * K
+        num_tiles = K // 8
+        t_offs = tl.arange(0, BLOCK_TILES)
+        r_hi_m1 = r_hi - 1
+        r_lo_m1 = r_lo - 1
+
+        for t0 in range(0, num_tiles, BLOCK_TILES):
+            t_idx = t0 + t_offs
+            t_mask = t_idx < num_tiles
+            base_k = t_idx.to(tl.int64) * 8
+
+            for lane in range(0, 8):
+                k_pos = base_k + lane
+                wv = tl.load(W_ptr + row_base + k_pos, mask=t_mask, other=0.0).to(tl.float32)
+                if HAS_HDIAG:
+                    hv = tl.load(H_ptr + k_pos, mask=t_mask, other=0.0).to(tl.float32)
+                else:
+                    hv = 1.0
+
+                is_hi = lane < k_hi
+                mid_p = MID_HI_ptr if is_hi else MID_LO_ptr
+                lev_p = LEV_HI_ptr if is_hi else LEV_LO_ptr
+                rm1 = r_hi_m1 if is_hi else r_lo_m1
+
+                c0 = _horner_code_dyn(tl.minimum(tl.maximum(tl.div_rn(wv, s0), -1.0), 1.0), mid_p, rm1)
+                d0 = tl.where(t_mask, wv - tl.load(lev_p + c0) * s0, 0.0)
+                err0 += tl.sum(d0 * d0 * hv, axis=0)
+
+                if N_CLIPS >= 2:
+                    c1 = _horner_code_dyn(tl.minimum(tl.maximum(tl.div_rn(wv, s1), -1.0), 1.0), mid_p, rm1)
+                    d1 = tl.where(t_mask, wv - tl.load(lev_p + c1) * s1, 0.0)
+                    err1 += tl.sum(d1 * d1 * hv, axis=0)
+
+                if N_CLIPS >= 3:
+                    c2 = _horner_code_dyn(tl.minimum(tl.maximum(tl.div_rn(wv, s2), -1.0), 1.0), mid_p, rm1)
+                    d2 = tl.where(t_mask, wv - tl.load(lev_p + c2) * s2, 0.0)
+                    err2 += tl.sum(d2 * d2 * hv, axis=0)
+
+                if N_CLIPS >= 4:
+                    c3 = _horner_code_dyn(tl.minimum(tl.maximum(tl.div_rn(wv, s3), -1.0), 1.0), mid_p, rm1)
+                    d3 = tl.where(t_mask, wv - tl.load(lev_p + c3) * s3, 0.0)
+                    err3 += tl.sum(d3 * d3 * hv, axis=0)
+
+        inv_k = 1.0 / tl.cast(K, tl.float32)
+        m0 = err0 * inv_k
+        best_m = m0
+        best_s = s0
+        best_c = CLIP0
+
+        if N_CLIPS >= 2:
+            m1 = err1 * inv_k
+            imp1 = m1 < best_m
+            best_m = tl.where(imp1, m1, best_m)
+            best_s = tl.where(imp1, s1, best_s)
+            best_c = tl.where(imp1, CLIP1, best_c)
+
+        if N_CLIPS >= 3:
+            m2 = err2 * inv_k
+            imp2 = m2 < best_m
+            best_m = tl.where(imp2, m2, best_m)
+            best_s = tl.where(imp2, s2, best_s)
+            best_c = tl.where(imp2, CLIP2, best_c)
+
+        if N_CLIPS >= 4:
+            m3 = err3 * inv_k
+            imp3 = m3 < best_m
+            best_m = tl.where(imp3, m3, best_m)
+            best_s = tl.where(imp3, s3, best_s)
+            best_c = tl.where(imp3, CLIP3, best_c)
+
+        tl.store(OUT_RS_ptr + row, tl.cast(best_s, tl.float16))
+        tl.store(OUT_BEST_ERR_ptr + row, best_m)
+        tl.store(OUT_RTN_ERR_ptr + row, m0)
+        tl.store(OUT_BEST_CLIP_ptr + row, best_c)
+
+    # -------------------------------------------------------------------------
+    # 9. Fused Register-Level Mode-C 0x3600 Unpack + Horner Dequant Kernel
+    #    ONE universal kernel for all 16 n16 widths -> directly writes float32/bf16!
+    # -------------------------------------------------------------------------
+    @triton.jit
+    def _mode_c_dequant_kernel(
+        SLAB_ptr,       # [E, SLAB_STRIDE] uint8
+        RS_ptr,         # [E, N] float16
+        LEV_HI_ptr,     # [R_HI] float32
+        LEV_LO_ptr,     # [R_LO] float32
+        OUT_ptr,        # [E, N, K] float32/bf16
+        N,
+        K,
+        SLAB_STRIDE,
+        UNPADDED_BYTES,
+        n8,
+        r_hi,
+        r_lo,
+        k_hi,
+        W_PER_PROG: tl.constexpr,
+    ):
+        e = tl.program_id(1).to(tl.int64)
+        w_offs = tl.program_id(0) * W_PER_PROG + tl.arange(0, W_PER_PROG)
+        words_per_row = K // 8
+        num_words = N * words_per_row
+        w_mask = w_offs < num_words
+        safe_wi = tl.where(w_mask, w_offs, 0)
+
+        # Unpack n8-bit word from packed uint8 stream using exact bit position
+        bit_off = safe_wi.to(tl.int64) * n8
+        byte_start = bit_off >> 3
+        bit_shift = (bit_off & 7).to(tl.uint32)
+        e_slab_base = e * SLAB_STRIDE
+
+        # Read up to 5 bytes (since bit_shift <= 7 and n8 <= 28 -> bit_shift + n8 <= 35 <= 40 bits)
+        b0 = tl.load(SLAB_ptr + e_slab_base + byte_start + 0, mask=w_mask & (byte_start + 0 < UNPADDED_BYTES), other=0).to(tl.uint64)
+        b1 = tl.load(SLAB_ptr + e_slab_base + byte_start + 1, mask=w_mask & (byte_start + 1 < UNPADDED_BYTES), other=0).to(tl.uint64)
+        b2 = tl.load(SLAB_ptr + e_slab_base + byte_start + 2, mask=w_mask & (byte_start + 2 < UNPADDED_BYTES), other=0).to(tl.uint64)
+        b3 = tl.load(SLAB_ptr + e_slab_base + byte_start + 3, mask=w_mask & (byte_start + 3 < UNPADDED_BYTES), other=0).to(tl.uint64)
+        b4 = tl.load(SLAB_ptr + e_slab_base + byte_start + 4, mask=w_mask & (byte_start + 4 < UNPADDED_BYTES), other=0).to(tl.uint64)
+
+        raw64 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32)
+        mask_n8 = (tl.cast(1, tl.uint64) << n8) - tl.cast(1, tl.uint64)
+        rem = ((raw64 >> bit_shift.to(tl.uint64)) & mask_n8).to(tl.uint32)
+
+        row = safe_wi // words_per_row
+        tile = safe_wi - row * words_per_row
+        rs_f = tl.load(RS_ptr + e * N + row.to(tl.int64), mask=w_mask, other=0.0).to(tl.float32)
+        out_base = e * N * K + (row.to(tl.int64) * words_per_row + tile.to(tl.int64)) * 8
+        r_hi_u = r_hi.to(tl.uint32)
+        r_lo_u = r_lo.to(tl.uint32)
+
+        for lane in range(0, 8):
+            if lane < k_hi:
+                q = rem // r_hi_u
+                code = (rem - q * r_hi_u).to(tl.int32)
+                rem = q
+                val = tl.load(LEV_HI_ptr + code) * rs_f
+            else:
+                q = rem // r_lo_u
+                code = (rem - q * r_lo_u).to(tl.int32)
+                rem = q
+                val = tl.load(LEV_LO_ptr + code) * rs_f
+            tl.store(OUT_ptr + out_base + lane, val, mask=w_mask)
+
 
 # =============================================================================
 # Python Launchers (Clean API for mode_n.py, mode_m.py, zipf_mckp.py)
@@ -720,3 +1103,270 @@ def triton_quantize_fp8_row(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.T
     grid = (n, (k + block_k - 1) // block_k)
     _fp8_row_quant_apply_kernel[grid](w_c, row_amax, out_p, out_s, n, k, BLOCK_K=block_k)
     return out_p, out_s
+
+
+# =============================================================================
+# Mode-C 0x3600 & Source Dequantization Launchers
+# =============================================================================
+
+# (r_hi, r_lo, k_hi) for every valid n8 = n16 // 2 in mode_c._MIXED_RADIX_TABLE
+_MODE_C_RADIX_SPEC = {
+    12: (3, 2, 6),
+    14: (4, 3, 3),
+    15: (4, 3, 5),
+    16: (4, 4, 8),
+    17: (5, 4, 3),
+    18: (5, 4, 5),
+    19: (5, 5, 8),
+    20: (6, 5, 5),
+    21: (6, 6, 8),
+    22: (7, 6, 5),
+    23: (7, 7, 8),
+    24: (8, 8, 8),
+    25: (9, 8, 5),
+    26: (10, 9, 3),
+    27: (11, 10, 2),
+    28: (12, 11, 2),
+}
+
+_HORNER_TABLE_CACHE: dict[Tuple[str, int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_horner_tables(radix: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return cached `(levels [radix], midpoints [radix-1])` float32 tensors on `device`."""
+    key = (device.type, device.index if device.index is not None else 0, int(radix))
+    cached = _HORNER_TABLE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    codes = torch.arange(radix, device=device, dtype=torch.int32)
+    u = (2.0 * codes.to(torch.float32) / float(radix - 1)) - 1.0
+    lv = torch.round(u * (54.0 + 73.0 * (u * u))).clamp(-127, 127).to(torch.int8).to(torch.float32) / 127.0
+    mid = (0.5 * (lv[:-1] + lv[1:])).contiguous()
+    lv = lv.contiguous()
+    _HORNER_TABLE_CACHE[key] = (lv, mid)
+    return lv, mid
+
+
+def triton_quantize_mode_c_pack(
+    w3: torch.Tensor,
+    row_scales_fp16: torch.Tensor,
+    n16: int,
+    unpadded_expert_bytes: int,
+    slab_stride_bytes: int,
+) -> torch.Tensor:
+    """Fused Mode-C 0x3600 quantize + mixed-radix bit-pack directly into `[E, slab_stride_bytes]` uint8."""
+    e_cnt, n, k = int(w3.shape[0]), int(w3.shape[1]), int(w3.shape[2])
+    n8 = int(n16) // 2
+    r_hi, r_lo, k_hi = _MODE_C_RADIX_SPEC[n8]
+    dev = w3.device
+    _ensure_triton_driver(dev.type)
+    w_c = w3.contiguous()
+    rs_c = row_scales_fp16.to(device=dev, dtype=torch.float16).contiguous()
+    _, mid_hi = _get_horner_tables(r_hi, dev)
+    _, mid_lo = _get_horner_tables(r_lo, dev)
+
+    slabs = torch.zeros((e_cnt, slab_stride_bytes), device=dev, dtype=torch.uint8)
+    num_words = n * (k // 8)
+    num_groups = (num_words + 7) // 8
+    g_per_prog = 64 if num_groups >= 1024 else 16
+    grid = ((num_groups + g_per_prog - 1) // g_per_prog, e_cnt)
+    _mode_c_pack_8words_kernel[grid](
+        w_c,
+        rs_c,
+        mid_hi,
+        mid_lo,
+        slabs,
+        n,
+        k,
+        slab_stride_bytes,
+        unpadded_expert_bytes,
+        n8,
+        r_hi,
+        r_lo,
+        k_hi,
+        G_PER_PROG=g_per_prog,
+    )
+    return slabs
+
+
+def triton_dequant_mode_c(
+    slab_payload: torch.Tensor,
+    row_scales_fp16: torch.Tensor,
+    shape: Tuple[int, ...],
+    n16: int,
+    unpadded_expert_bytes: int,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Fused GPU Mode-C 0x3600 unpack + Horner register decode directly to float32/bf16."""
+    if len(shape) == 2:
+        e_cnt, n, k = 1, int(shape[0]), int(shape[1])
+    else:
+        e_cnt, n, k = int(shape[0]), int(shape[1]), int(shape[2])
+    n8 = int(n16) // 2
+    r_hi, r_lo, k_hi = _MODE_C_RADIX_SPEC[n8]
+    dev = slab_payload.device
+    _ensure_triton_driver(dev.type)
+    sl_c = slab_payload.contiguous()
+    rs_c = row_scales_fp16.to(device=dev, dtype=torch.float16).contiguous()
+    lev_hi, _ = _get_horner_tables(r_hi, dev)
+    lev_lo, _ = _get_horner_tables(r_lo, dev)
+
+    out = torch.empty((e_cnt, n, k), device=dev, dtype=dtype)
+    num_words = n * (k // 8)
+    w_per_prog = 256 if num_words >= 4096 else 64
+    grid = ((num_words + w_per_prog - 1) // w_per_prog, e_cnt)
+    _mode_c_dequant_kernel[grid](
+        sl_c,
+        rs_c,
+        lev_hi,
+        lev_lo,
+        out,
+        n,
+        k,
+        int(sl_c.shape[-1]),
+        int(unpadded_expert_bytes),
+        n8,
+        r_hi,
+        r_lo,
+        k_hi,
+        W_PER_PROG=w_per_prog,
+    )
+    return out[0] if len(shape) == 2 else out
+
+
+def triton_mode_c_clip_search(
+    w3: torch.Tensor,
+    n16: int,
+    clip_percentiles: Tuple[float, ...],
+    hessian_diag: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused multi-clip Mode-C row-scale search (up to 4 clips, clip0=1.0 RTN anchor).
+
+    Returns `(best_rs_fp16 [E, N], best_err [E, N], rtn_err [E, N], best_clip [E, N])`.
+    """
+    e_cnt, n, k = int(w3.shape[0]), int(w3.shape[1]), int(w3.shape[2])
+    n8 = int(n16) // 2
+    r_hi, r_lo, k_hi = _MODE_C_RADIX_SPEC[n8]
+    dev = w3.device
+    _ensure_triton_driver(dev.type)
+    w_flat = w3.contiguous().reshape(e_cnt * n, k)
+    r_total = e_cnt * n
+    row_amax = w_flat.abs().amax(dim=-1).to(torch.float32).contiguous()
+    h_c = hessian_diag.to(device=dev, dtype=torch.float32).contiguous() if hessian_diag is not None else row_amax
+
+    lev_hi, mid_hi = _get_horner_tables(r_hi, dev)
+    lev_lo, mid_lo = _get_horner_tables(r_lo, dev)
+
+    # Ensure 1.0 is always slot 0 (RTN anchor) and deduplicate remaining clips
+    ordered = [1.0] + [float(c) for c in sorted(set(float(x) for x in clip_percentiles), reverse=True) if abs(float(c) - 1.0) > 1e-9]
+    if len(ordered) > 4:
+        ordered = ordered[:4]
+    n_clips = len(ordered)
+    c0 = ordered[0]
+    c1 = ordered[1] if n_clips >= 2 else 1.0
+    c2 = ordered[2] if n_clips >= 3 else 1.0
+    c3 = ordered[3] if n_clips >= 4 else 1.0
+
+    out_rs = torch.empty((r_total,), device=dev, dtype=torch.float16)
+    out_best_err = torch.empty((r_total,), device=dev, dtype=torch.float32)
+    out_rtn_err = torch.empty((r_total,), device=dev, dtype=torch.float32)
+    out_best_clip = torch.empty((r_total,), device=dev, dtype=torch.float32)
+
+    num_tiles = k // 8
+    block_tiles = 64 if num_tiles >= 64 else (32 if num_tiles >= 32 else 16)
+    _mode_c_clip_search_kernel[(r_total,)](
+        w_flat,
+        row_amax,
+        h_c,
+        mid_hi,
+        lev_hi,
+        mid_lo,
+        lev_lo,
+        c0,
+        c1,
+        c2,
+        c3,
+        out_rs,
+        out_best_err,
+        out_rtn_err,
+        out_best_clip,
+        r_total,
+        k,
+        r_hi,
+        r_lo,
+        k_hi,
+        N_CLIPS=n_clips,
+        HAS_HDIAG=(hessian_diag is not None),
+        BLOCK_TILES=block_tiles,
+    )
+    return (
+        out_rs.reshape(e_cnt, n),
+        out_best_err.reshape(e_cnt, n),
+        out_rtn_err.reshape(e_cnt, n),
+        out_best_clip.reshape(e_cnt, n),
+    )
+
+
+def triton_dequant_mxfp4(
+    w_u8: torch.Tensor,
+    w_scale_ue8m0: torch.Tensor,
+    dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Fused GPU register-level MXFP4 (`G=32` UE8M0) source dequantizer."""
+    if w_u8.dtype == torch.int32:
+        w_u8 = w_u8.view(torch.uint8)
+    orig_shape = tuple(w_u8.shape[:-1]) + (int(w_u8.shape[-1]) * 2,)
+    k = orig_shape[-1]
+    if k % 32 != 0:
+        raise ValueError(f"MXFP4 K must be divisible by 32, got {k}")
+    dev = w_u8.device
+    _ensure_triton_driver(dev.type)
+    w_c = w_u8.contiguous()
+    sc_c = w_scale_ue8m0.to(device=dev, dtype=torch.uint8).contiguous()
+    total_blocks = w_c.numel() // 16
+    out = torch.empty(orig_shape, device=dev, dtype=dtype)
+    b_per_prog = 64 if total_blocks >= 4096 else 16
+    grid = ((total_blocks + b_per_prog - 1) // b_per_prog,)
+    _dequant_mxfp4_kernel[grid](w_c, sc_c, out, total_blocks, B_PER_PROG=b_per_prog)
+    return out
+
+
+def triton_dequant_nvfp4_modelopt(
+    w_u8: torch.Tensor,
+    w_scale_e4m3: torch.Tensor,
+    eff_outer: torch.Tensor,
+    dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Fused GPU register-level ModelOpt/compressed-tensors NVFP4 (`G=16` E4M3FN) source dequantizer."""
+    if w_u8.dtype == torch.int32:
+        w_u8 = w_u8.view(torch.uint8)
+    orig_shape = tuple(w_u8.shape[:-1]) + (int(w_u8.shape[-1]) * 2,)
+    k = orig_shape[-1]
+    if k % 16 != 0:
+        raise ValueError(f"NVFP4 K must be divisible by 16, got {k}")
+    dev = w_u8.device
+    _ensure_triton_driver(dev.type)
+    w_c = w_u8.contiguous()
+    sc_u8 = (
+        w_scale_e4m3.to(device=dev).view(torch.uint8).contiguous()
+        if w_scale_e4m3.dtype != torch.uint8
+        else w_scale_e4m3.to(device=dev).contiguous()
+    )
+    outer_c = eff_outer.to(device=dev, dtype=torch.float32).contiguous().reshape(-1)
+    total_blocks = w_c.numel() // 8
+    outer_scalar = outer_c.numel() == 1
+    blocks_per_outer = total_blocks if outer_scalar else max(1, total_blocks // outer_c.numel())
+    out = torch.empty(orig_shape, device=dev, dtype=dtype)
+    b_per_prog = 64 if total_blocks >= 4096 else 16
+    grid = ((total_blocks + b_per_prog - 1) // b_per_prog,)
+    _dequant_nvfp4_modelopt_kernel[grid](
+        w_c,
+        sc_u8,
+        outer_c,
+        out,
+        total_blocks,
+        blocks_per_outer,
+        OUTER_SCALAR=outer_scalar,
+        B_PER_PROG=b_per_prog,
+    )
+    return out
