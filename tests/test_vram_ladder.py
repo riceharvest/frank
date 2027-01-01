@@ -306,7 +306,11 @@ def test_artifact_dedup_and_5_bracket_serve_matrix():
             assert art_names == ["nl", "compact", "q2", "q2-xs"]
             assert by_tier["16GB"].artifact_name == "compact"
             assert by_tier["12GB"].artifact_name == "q2"
+            assert by_tier["12GB"].attn_precision == "fp8"
+            assert by_tier["12GB"].cold_mode_c_n16 == 34
+            assert by_tier["12GB"].weights_gpu_gib <= 10.4
             assert by_tier["8GB"].artifact_name == "q2-xs"
+            assert by_tier["8GB"].attn_precision == "nvfp4"
             assert by_tier["8GB"].compensator_rank == 32
             for t in ("32GB", "24GB", "16GB", "12GB", "8GB"):
                 assert by_tier[t].cpu_offload_layers == 0

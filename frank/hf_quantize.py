@@ -290,16 +290,17 @@ QUANTIZE_PRESETS: Dict[str, Dict[str, Any]] = {
         "clip_percentiles": _COMPACT_DEFAULTS.clip_percentiles,
     },
     "q2": {
-        "description": "Q2 pure-VRAM tier (~2.0-2.25 bpw, Mode-C 0x3600 n16=32..36): Block-512 Schur-Replay LDLQ + SVH RMSNorm folding + SVD-64/32 compensators + NVFP4 attn + no_mode_c_tail lm_head, keeping Law-5 spine intact",
+        "description": "Q2 pure-VRAM tier (~2.0-2.9 bpw, Mode-C 0x3600 n16=32 MoE / n16=34 dense): Block-512 Schur-Replay LDLQ + SVH RMSNorm folding + SVD compensators, keeping FP8 attn & NVFP4 edge MLPs on dense (NVFP4 attn on MoE) + no_mode_c_tail lm_head",
         "base_mode": FrankMode.MODE_N_NVFP4,
         "attn_precision": "nvfp4",
+        "dense_attn_precision": "fp8",
         "cold_moe_mode": "mode_c",
         "cold_mode_c_n16": _Q2_DEFAULTS.moe_default_n16,
-        "dense_mode_c_n16": _Q2_DEFAULTS.dense_default_n16,
+        "dense_mode_c_n16": 34,
         "compact_nvfp4_layers": _Q2_DEFAULTS.compact_nvfp4_layers,
-        "protect_edge_mlp_mxfp6": _Q2_DEFAULTS.protect_edge_mlp_fp8,
+        "protect_edge_mlp_mxfp6": False,
         "elevate_down_proj_fisher": False,
-        "default_compensator_rank": _Q2_DEFAULTS.dense_down_proj_compensator_rank,
+        "default_compensator_rank": 32,
         "lm_head_policy": _Q2_DEFAULTS.lm_head_policy,
         "default_calib_mode": _Q2_DEFAULTS.fallback_calib_mode,
         "allow_cold_mode_c": True,
@@ -310,16 +311,17 @@ QUANTIZE_PRESETS: Dict[str, Dict[str, Any]] = {
         "clip_percentiles": _Q2_DEFAULTS.clip_percentiles,
     },
     "ultra-compact": {
-        "description": "Alias of 'q2': pure-VRAM ~2.0-2.25 bpw Mode-C 0x3600 n16=32..36 with Block-512 Schur-Replay LDLQ, SVH RMSNorm folding, SVD-64/32 compensators, NVFP4 attn, and no_mode_c_tail lm_head",
+        "description": "Alias of 'q2': pure-VRAM Mode-C 0x3600 n16=32 MoE / n16=34 dense with Block-512 Schur-Replay LDLQ, SVH RMSNorm folding, SVD compensators, and no_mode_c_tail lm_head",
         "base_mode": FrankMode.MODE_N_NVFP4,
         "attn_precision": "nvfp4",
+        "dense_attn_precision": "fp8",
         "cold_moe_mode": "mode_c",
         "cold_mode_c_n16": _Q2_DEFAULTS.moe_default_n16,
-        "dense_mode_c_n16": _Q2_DEFAULTS.dense_default_n16,
+        "dense_mode_c_n16": 34,
         "compact_nvfp4_layers": _Q2_DEFAULTS.compact_nvfp4_layers,
-        "protect_edge_mlp_mxfp6": _Q2_DEFAULTS.protect_edge_mlp_fp8,
+        "protect_edge_mlp_mxfp6": False,
         "elevate_down_proj_fisher": False,
-        "default_compensator_rank": _Q2_DEFAULTS.dense_down_proj_compensator_rank,
+        "default_compensator_rank": 32,
         "lm_head_policy": _Q2_DEFAULTS.lm_head_policy,
         "default_calib_mode": _Q2_DEFAULTS.fallback_calib_mode,
         "allow_cold_mode_c": True,
@@ -2286,6 +2288,15 @@ def quantize_hf_model(
     )
 
     arch = detect_hf_architecture(model)
+    if (
+        preset_name is not None
+        and (not arch.is_moe)
+        and attn_precision is None
+        and QUANTIZE_PRESETS[preset_name].get("dense_attn_precision")
+    ):
+        attn_prec_norm = str(QUANTIZE_PRESETS[preset_name]["dense_attn_precision"]).strip().lower()
+    if (not arch.is_moe) and preset_name == "q2-xs":
+        lm_head_policy = "zipf_compact"
     config = getattr(model, "config", None)
     named_mods = dict(model.named_modules())
 
@@ -3563,6 +3574,27 @@ def quantize_hf_model(
                 and not _is_bf16_strict_spine(pname)
             )
             if is_untied_emb or is_vis_lin:
+                if is_untied_emb and (not arch.is_moe) and preset_name == "q2-xs" and int(max_batch_m) < 32:
+                    mc_emb = quantize_mode_c(w.to(device=dev, dtype=torch.float32), n16=28)
+                    rec_emb = to_frk1_record(pname, mc_emb)
+                    rec_emb.extra_meta["role"] = "dense_mlp_mode_c"
+                    frk1_tensors[pname] = rec_emb
+                    layer_specs.append(
+                        LayerQuantSpec(
+                            name=pname,
+                            mode=FrankMode.MODE_C_SLAB,
+                            fusion_group=0,
+                            s_global=1.0,
+                            rotation_kind="none",
+                            rotation_block_size=1,
+                            rot_seed=0,
+                            is_local_b1_tier=True,
+                            max_batch_m=min(int(max_batch_m), 16),
+                            codec_family="mode_c",
+                            target_mma="register_unpack",
+                        )
+                    )
+                    continue
                 gid_aux = name_to_gid.get(pname, 0) if is_vis_lin else 0
                 sg_aux = group_s_global.get(gid_aux, None)
                 qt_q2_aux = quantize_nvfp4(w.to(device=dev, dtype=torch.float32), s_global=sg_aux, fusion_group=gid_aux)
@@ -4991,6 +5023,15 @@ def quantize_hf_model_streaming(
     )
 
     arch = _detect_architecture_from_safetensors(config, reader)
+    if (
+        preset_name is not None
+        and (not arch.is_moe)
+        and attn_precision is None
+        and QUANTIZE_PRESETS[preset_name].get("dense_attn_precision")
+    ):
+        attn_prec_norm = str(QUANTIZE_PRESETS[preset_name]["dense_attn_precision"]).strip().lower()
+    if (not arch.is_moe) and preset_name == "q2-xs":
+        lm_head_policy = "zipf_compact"
     hot_vocab_ids = load_unispec_hot_vocab_ids(unispec_hot_vocab, vocab_size=arch.vocab_size or None)
 
     lm_head_weight_name = f"{arch.lm_head_name}.weight" if arch.lm_head_name else None
@@ -6558,6 +6599,26 @@ def quantize_hf_model_streaming(
                 and not _is_bf16_strict_spine(pname)
             )
             if is_untied_emb or is_vis_lin:
+                if is_untied_emb and (not arch.is_moe) and preset_name == "q2-xs" and int(max_batch_m) < 32:
+                    mc_emb = quantize_mode_c(w.to(device=dev, dtype=torch.float32), n16=28)
+                    rec_emb = to_frk1_record(pname, mc_emb)
+                    rec_emb.extra_meta["role"] = "dense_mlp_mode_c"
+                    layer_specs.append(
+                        LayerQuantSpec(
+                            name=pname,
+                            mode=FrankMode.MODE_C_SLAB,
+                            fusion_group=0,
+                            s_global=1.0,
+                            rotation_kind="none",
+                            rotation_block_size=1,
+                            rot_seed=0,
+                            is_local_b1_tier=True,
+                            max_batch_m=min(int(max_batch_m), 16),
+                            codec_family="mode_c",
+                            target_mma="register_unpack",
+                        )
+                    )
+                    return rec_emb
                 gid_aux = name_to_gid.get(pname, 0) if is_vis_lin else 0
                 sg_aux = group_s_global.get(gid_aux, None)
                 qt_q2_aux = quantize_nvfp4(w.to(device=dev, dtype=torch.float32), s_global=sg_aux, fusion_group=gid_aux)

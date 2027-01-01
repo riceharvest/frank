@@ -454,6 +454,30 @@ def verify_calibration_walk_parity(
     return True, max_abs, rel_l2
 
 
+def _resolve_rank_aware_hessian_regime(
+    t_rows: int,
+    k_dim: int,
+    base_damping: float,
+    *,
+    min_full_hessian_t: int = 128,
+) -> Tuple[float, bool]:
+    """Scale Hessian damping by K/T when rank-deficient and gate dense Woodbury when T << K.
+
+    When `T < max(min_full_hessian_t, K // 4)`, an empirical rank-T covariance of a K-dim
+    layer severely overfits the T seen tokens and degrades unseen held-out tokens.
+    """
+    t = max(1, int(t_rows))
+    k = max(1, int(k_dim))
+    if t >= k:
+        return float(base_damping), True
+    ratio = float(k) / float(t)
+    if t < max(int(min_full_hessian_t), k // 4):
+        eff_damping = max(float(base_damping), min(4.0, 0.50 * ratio))
+        return eff_damping, False
+    eff_damping = max(float(base_damping), min(4.0, 0.15 * ratio))
+    return eff_damping, True
+
+
 def _compute_damped_hessian_inv_with_lam(
     x_q: torch.Tensor, damping: float = 1e-2
 ) -> Tuple[torch.Tensor, torch.Tensor, float]:
@@ -787,15 +811,20 @@ def schur_replay_gptaq_quantize(
     for it in range(num_outer):
         x_scaled = xq_f / d.unsqueeze(0)
         w_scaled = wf * d.unsqueeze(0)
-        use_woodbury = int(x_scaled.shape[0]) < int(k) and int(k) >= 512
+        t_rows = int(x_scaled.shape[0])
+        eff_damping, allow_dense_ldlq = _resolve_rank_aware_hessian_regime(t_rows, k, damping)
+        use_woodbury = t_rows < int(k) and int(k) >= 512
         woodbury_fac: Optional[Tuple[float, float, torch.Tensor]] = None
         h = None
         h_inv = None
-        if use_woodbury:
-            lam, w_alpha, w_z = _compute_woodbury_hessian_factors(x_scaled, damping=damping)
-            woodbury_fac = (lam, w_alpha, w_z)
+        if allow_dense_ldlq or use_qronos or int(k) < 256:
+            if use_woodbury:
+                lam, w_alpha, w_z = _compute_woodbury_hessian_factors(x_scaled, damping=eff_damping)
+                woodbury_fac = (lam, w_alpha, w_z)
+            else:
+                h, h_inv, lam = _compute_damped_hessian_inv_with_lam(x_scaled, damping=eff_damping)
         else:
-            h, h_inv, lam = _compute_damped_hessian_inv_with_lam(x_scaled, damping=damping)
+            lam = eff_damping
 
         g_cross: Optional[torch.Tensor] = None
         qronos_target: Optional[torch.Tensor] = None
@@ -826,28 +855,60 @@ def schur_replay_gptaq_quantize(
                 dx64 = ((xref_f - xq_f) / d.unsqueeze(0)).to(torch.float64)
                 g_cross = 2.0 * torch.matmul(xs64.T, torch.matmul(dx64, w_scaled.to(torch.float64).T)) / max(1, xq_f.shape[0])
 
-        q_cand = _schur_replay_nvfp4_pass(
-            w_scaled,
-            h=h,
-            h_inv=h_inv,
-            g_cross=g_cross,
-            qronos_target_w=qronos_target,
-            s_global=s_global,
-            fusion_group=fusion_group,
-            row_fisher=rf,
-            woodbury=woodbury_fac,
-        )
+        if (not allow_dense_ldlq) and (not use_qronos) and int(k) >= 256:
+            h_diag_raw = 2.0 * x_scaled.pow(2).mean(dim=0)
+            shrink_w = min(1.0, float(t_rows) / max(1.0, float(k) * 0.25))
+            h_diag_scaled = shrink_w * h_diag_raw + (1.0 - shrink_w) * h_diag_raw.mean()
+            q_cand = quantize_nvfp4(
+                w_scaled,
+                s_global=s_global,
+                fusion_group=fusion_group,
+                hessian_diag=h_diag_scaled,
+                row_fisher=rf,
+            )
+        else:
+            q_cand = _schur_replay_nvfp4_pass(
+                w_scaled,
+                h=h,
+                h_inv=h_inv,
+                g_cross=g_cross,
+                qronos_target_w=qronos_target,
+                s_global=s_global,
+                fusion_group=fusion_group,
+                row_fisher=rf,
+                woodbury=woodbury_fac,
+            )
+            if t_rows < int(k) and (not use_qronos) and int(k) >= 256:
+                h_diag_scaled = 2.0 * x_scaled.pow(2).mean(dim=0)
+                q_diag = quantize_nvfp4(
+                    w_scaled,
+                    s_global=s_global,
+                    fusion_group=fusion_group,
+                    hessian_diag=h_diag_scaled,
+                    row_fisher=rf,
+                )
+                w_mse_cand = float((w_scaled - q_cand.dequantize()).pow(2).mean().item())
+                w_mse_diag = float((w_scaled - q_diag.dequantize()).pow(2).mean().item())
+                if w_mse_cand > 1.25 * max(w_mse_diag, 1e-18):
+                    q_cand = q_diag
         flips_it = 0
-        if use_macaq and int(k) <= 2048 and (int(n) * int(k)) <= 16_000_000:
+        if use_macaq and (allow_dense_ldlq or int(k) < 256) and int(k) <= 2048 and (int(n) * int(k)) <= 16_000_000:
             h_raw64 = accumulate_hadamard_hessian_f64(x_scaled, rot_seed=0)
             target_w_macaq = qronos_target.to(torch.float32) if qronos_target is not None else w_scaled
             q_ref, n_flips, _, _ = macaq_hessian_flip_refine(
                 target_w_macaq, q_cand, h_raw64, shrink_alpha=macaq_shrink_alpha, max_sweeps=2
             )
             if n_flips > 0:
-                mse_before = _eval_obj(torch.matmul(x_scaled, q_cand.dequantize().T))
-                mse_after = _eval_obj(torch.matmul(x_scaled, q_ref.dequantize().T))
-                if mse_after <= mse_before:
+                w_q_before = q_cand.dequantize()
+                w_q_after = q_ref.dequantize()
+                mse_before = _eval_obj(torch.matmul(x_scaled, w_q_before.T))
+                mse_after = _eval_obj(torch.matmul(x_scaled, w_q_after.T))
+                w_ok = True
+                if t_rows < int(k):
+                    wm_b = float((w_scaled - w_q_before).pow(2).mean().item())
+                    wm_a = float((w_scaled - w_q_after).pow(2).mean().item())
+                    w_ok = wm_a <= 1.15 * max(wm_b, 1e-18)
+                if mse_after <= mse_before and w_ok:
                     q_cand = q_ref
                     flips_it = n_flips
             del h_raw64
@@ -1511,7 +1572,9 @@ def schur_replay_mxfp_quantize(
     for it in range(num_outer):
         x_scaled = xq_f / d.unsqueeze(0)
         w_scaled = wf * d.unsqueeze(0)
-        use_woodbury = int(x_scaled.shape[0]) < int(k)
+        t_rows = int(x_scaled.shape[0])
+        eff_damping, allow_dense_ldlq = _resolve_rank_aware_hessian_regime(t_rows, k, damping)
+        use_woodbury = t_rows < int(k)
 
         seed_cands = [chosen_seed]
         if it == 0 and rf_norm is not None and chosen_seed != 0 and int(fusion_group) == 0:
@@ -1522,15 +1585,28 @@ def schur_replay_mxfp_quantize(
         cand_best_seed = chosen_seed
 
         for s_cand in seed_cands:
+            if (not allow_dense_ldlq) and int(k) >= 256:
+                q_try = (
+                    quantize_mxfp4(w_scaled, rot_seed=s_cand, fusion_group=fusion_group, row_fisher=row_fisher)
+                    if bits == 4
+                    else quantize_mxfp6(w_scaled, rot_seed=s_cand, fusion_group=fusion_group, row_fisher=row_fisher)
+                )
+                w_hat_try = q_try.dequantize()
+                mse_try = _eval_obj(torch.matmul(x_scaled, w_hat_try.T))
+                if mse_try < cand_best_mse:
+                    cand_best_mse = mse_try
+                    cand_best_q = q_try
+                    cand_best_seed = s_cand
+                continue
             woodbury_rot: Optional[Tuple[float, float, torch.Tensor]] = None
             h_inv: Optional[torch.Tensor] = None
             if use_woodbury:
                 x_rot = apply_block_u32(x_scaled, rot_seed=s_cand)
-                woodbury_rot = _compute_woodbury_hessian_factors(x_rot, damping=damping)
+                woodbury_rot = _compute_woodbury_hessian_factors(x_rot, damping=eff_damping)
             else:
                 h_rot64 = accumulate_hadamard_hessian_f64(x_scaled, rot_seed=s_cand)
                 diag_mean = float(torch.diag(h_rot64).mean().item())
-                lam = max(1e-6, float(damping) * max(diag_mean, 1e-6))
+                lam = max(1e-6, float(eff_damping) * max(diag_mean, 1e-6))
                 if eye_k is None:
                     eye_k = torch.eye(k, device=wf.device, dtype=torch.float64)
                 for _ in range(6):
@@ -1602,7 +1678,10 @@ def schur_replay_mxfp_quantize(
         else quantize_mxfp6(w_best_scaled, rot_seed=chosen_seed, fusion_group=fusion_group, row_fisher=row_fisher)
     )
     mse_uncal = _eval_obj(torch.matmul(x_best_scaled, q_uncal.dequantize().T))
-    if mse_uncal < best_mse:
+    w_mse_uncal = float((w_best_scaled - q_uncal.dequantize()).pow(2).mean().item())
+    w_mse_best = float((w_best_scaled - best_q.dequantize()).pow(2).mean().item())
+    overfit_guard = int(xq_f.shape[0]) < k and w_mse_best > 1.25 * max(w_mse_uncal, 1e-18)
+    if mse_uncal < best_mse or overfit_guard:
         best_q = q_uncal
         best_mse = mse_uncal
         used_fallback = True
@@ -1663,12 +1742,16 @@ def _schur_replay_mode_c_2d_with_plan(
         rf_norm = rf / rf.mean().clamp(min=1e-8)
 
     y_ref = torch.matmul(xq_f, wf.T) if xq_f is not None else None
+    is_rank_deficient = xq_f is not None and int(xq_f.shape[0]) < k
 
     def _per_row_obj(w_hat: torch.Tensor) -> torch.Tensor:
-        if xq_f is not None and y_ref is not None:
+        if xq_f is not None and y_ref is not None and hessian_plan is not None:
             y_hat = torch.matmul(xq_f, w_hat.T)
             return (y_ref - y_hat).pow(2).mean(dim=0)  # [N]
         return ((wf - w_hat).pow(2) * h_diag_f.unsqueeze(0)).mean(dim=-1)  # [N]
+
+    def _per_row_weight_mse(w_hat: torch.Tensor) -> torch.Tensor:
+        return (wf - w_hat).pow(2).mean(dim=-1)
 
     def _total_obj(row_errs: torch.Tensor) -> float:
         if rf_norm is not None:
@@ -1680,10 +1763,13 @@ def _schur_replay_mode_c_2d_with_plan(
         wf, n16=n16, clip_percentile=1.0, hessian_plan=None
     )
     err_rtn_rows = _per_row_obj(w_hat_rtn)
+    w_err_rtn_rows = _per_row_weight_mse(w_hat_rtn)
     del w_hat_rtn
     mse_rtn = _total_obj(err_rtn_rows)
+    w_mse_rtn = _total_obj(w_err_rtn_rows)
 
     best_err_rows = err_rtn_rows.clone()
+    best_reg_rows = torch.ones_like(err_rtn_rows)
     best_rs = rs_rtn.clone()
     best_pw = pw_rtn.clone()
     best_clip_rows = torch.ones((n,), device=wf.device, dtype=torch.float32)
@@ -1699,14 +1785,21 @@ def _schur_replay_mode_c_2d_with_plan(
             wf, n16=n16, clip_percentile=cp, hessian_plan=None
         )
         err_c = _per_row_obj(wh_c)
+        w_err_c = _per_row_weight_mse(wh_c)
         del wh_c
         mse_c = _total_obj(err_c)
         if mse_c < best_global_rtn_mse:
             best_global_rtn_mse = mse_c
             best_global_rtn_clip = cp
-        imp = err_c < best_err_rows
+        if is_rank_deficient and hessian_plan is not None:
+            reg_c = 0.7 * (err_c / err_rtn_rows.clamp(min=1e-18)) + 0.3 * (w_err_c / w_err_rtn_rows.clamp(min=1e-18))
+            imp = (err_c < best_err_rows) & (reg_c <= best_reg_rows) & (w_err_c <= 1.25 * w_err_rtn_rows)
+        else:
+            imp = err_c < best_err_rows
         if imp.any():
             best_err_rows = torch.where(imp, err_c, best_err_rows)
+            if is_rank_deficient and hessian_plan is not None:
+                best_reg_rows = torch.where(imp, reg_c, best_reg_rows)
             best_rs = torch.where(imp, rs_c, best_rs)
             best_pw = torch.where(imp.unsqueeze(-1), pw_c, best_pw)
             best_clip_rows = torch.where(imp, torch.full_like(best_clip_rows, cp), best_clip_rows)
@@ -1726,10 +1819,17 @@ def _schur_replay_mode_c_2d_with_plan(
                 wf, n16=n16, clip_percentile=cp, hessian_plan=hessian_plan
             )
             err_c = _per_row_obj(wh_c)
+            w_err_c = _per_row_weight_mse(wh_c)
             del wh_c
-            imp = err_c < best_err_rows
+            if is_rank_deficient:
+                reg_c = 0.7 * (err_c / err_rtn_rows.clamp(min=1e-18)) + 0.3 * (w_err_c / w_err_rtn_rows.clamp(min=1e-18))
+                imp = (err_c < best_err_rows) & (reg_c <= best_reg_rows) & (w_err_c <= 1.25 * w_err_rtn_rows)
+            else:
+                imp = err_c < best_err_rows
             if imp.any():
                 best_err_rows = torch.where(imp, err_c, best_err_rows)
+                if is_rank_deficient:
+                    best_reg_rows = torch.where(imp, reg_c, best_reg_rows)
                 best_rs = torch.where(imp, rs_c, best_rs)
                 best_pw = torch.where(imp.unsqueeze(-1), pw_c, best_pw)
                 best_clip_rows = torch.where(imp, torch.full_like(best_clip_rows, cp), best_clip_rows)
@@ -1737,10 +1837,13 @@ def _schur_replay_mode_c_2d_with_plan(
     slab_cand = pack_mode_c_2d_rows(best_rs, best_pw, n16=n16, shape=(n, k))
     w_dec = slab_cand.dequantize()
     err_dec_rows = _per_row_obj(w_dec)
+    w_err_dec_rows = _per_row_weight_mse(w_dec)
     del w_dec
     mse_cand = _total_obj(err_dec_rows)
+    w_mse_cand = _total_obj(w_err_dec_rows)
 
-    if not math.isfinite(mse_cand) or mse_cand > mse_rtn:
+    generalization_fail = is_rank_deficient and (hessian_plan is not None) and (w_mse_cand > 1.25 * max(w_mse_rtn, 1e-18))
+    if not math.isfinite(mse_cand) or mse_cand > mse_rtn or generalization_fail:
         slab_rtn = pack_mode_c_2d_rows(rs_rtn, pw_rtn, n16=n16, shape=(n, k))
         return ModeCSchurReplayResult(
             slab=slab_rtn,
@@ -1810,24 +1913,29 @@ def schur_replay_mode_c_quantize(
         h_diag_f = torch.ones((k,), device=dev, dtype=torch.float32)
 
     # Compute H^{-1} / Woodbury and Block-512 Schur plan ONCE across all experts & clip candidates
+    # When T < max(128, K // 4), rank-deficient dense Woodbury overfits T seen tokens -> disable
+    # dense off-diagonal Woodbury and fall back to diagonal-weighted h_diag + clip_percentile search.
     hessian_plan: Optional[_ModeCHessianBlockPlan] = None
     if xq_f is not None and use_full_hessian:
-        h_inv: Optional[torch.Tensor] = None
-        woodbury_fac: Optional[Tuple[float, float, torch.Tensor]] = None
-        if int(xq_f.shape[0]) < k:
-            woodbury_fac = _compute_woodbury_hessian_factors(xq_f, damping=damping)
-        else:
-            _, h_inv, _ = _compute_damped_hessian_inv_with_lam(xq_f, damping=damping)
-        n_rows_per = int(weight.shape[-2])
-        hessian_plan = _build_mode_c_hessian_plan(
-            k,
-            dev,
-            h_inv=h_inv,
-            woodbury=woodbury_fac,
-            outer_block=512,
-            use_float64_cpu=(dev.type == "cpu" and (n_rows_per * k) <= 16_000_000),
-        )
-        del h_inv, woodbury_fac
+        t_rows = int(xq_f.shape[0])
+        eff_damping, allow_dense_ldlq = _resolve_rank_aware_hessian_regime(t_rows, k, damping)
+        if allow_dense_ldlq:
+            h_inv: Optional[torch.Tensor] = None
+            woodbury_fac: Optional[Tuple[float, float, torch.Tensor]] = None
+            if t_rows < k:
+                woodbury_fac = _compute_woodbury_hessian_factors(xq_f, damping=eff_damping)
+            else:
+                _, h_inv, _ = _compute_damped_hessian_inv_with_lam(xq_f, damping=eff_damping)
+            n_rows_per = int(weight.shape[-2])
+            hessian_plan = _build_mode_c_hessian_plan(
+                k,
+                dev,
+                h_inv=h_inv,
+                woodbury=woodbury_fac,
+                outer_block=512,
+                use_float64_cpu=(dev.type == "cpu" and (n_rows_per * k) <= 16_000_000),
+            )
+            del h_inv, woodbury_fac
 
     if weight.ndim == 3:
         e_cnt, n_out, _ = weight.shape

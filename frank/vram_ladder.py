@@ -817,6 +817,8 @@ class _WeightRegime:
     quantize_embed_vision: bool = False
     dense_edge_codec: str = "fp8"
     dense_attn_codec: Optional[str] = None
+    dense_embed_codec: Optional[str] = None
+    dense_lm_head_policy: Optional[str] = None
 
 
 # Strictly downward-only regimes from the `nl` ceiling (ZERO upward FP8/lossless-max regimes!).
@@ -862,18 +864,19 @@ _WEIGHT_REGIMES: Tuple[_WeightRegime, ...] = (
         base_mode="nvfp4",
         attn_precision="nvfp4",
         interior_codec_moe="mode_c_n32",
-        interior_codec_dense="mode_c_n32",
+        interior_codec_dense="mode_c_n34",
         spine_codec="fp8",
         lm_head_policy="no_mode_c_tail",
         allow_cold_mode_c=True,
         cold_mode_c_n16_moe=32,
-        cold_mode_c_n16_dense=32,
+        cold_mode_c_n16_dense=34,
         quality_score=0.770,
         marlin_pure=False,
         requires_compact_kernel=True,
         compact_nvfp4_layers_cap=1,
         quantize_embed_vision=True,
-        dense_edge_codec="fp8",
+        dense_edge_codec="nvfp4",
+        dense_attn_codec="fp8",
     ),
     _WeightRegime(
         name="q2-xs",
@@ -894,7 +897,9 @@ _WEIGHT_REGIMES: Tuple[_WeightRegime, ...] = (
         compact_nvfp4_layers_cap=0,
         quantize_embed_vision=True,
         dense_edge_codec="nvfp4",
-        dense_attn_codec="mode_c_n36",
+        dense_attn_codec="nvfp4",
+        dense_embed_codec="mode_c_n28",
+        dense_lm_head_policy="zipf_compact",
     ),
 )
 
@@ -1083,8 +1088,16 @@ def _compute_gpu_weight_bytes(
         + int(round(profile.spine_fp32_params * BYTES_PER_PARAM["fp32"]))
     )
     interior_b = int(round(profile.interior_mlp_params * eff_int_bpp * gpu_int_frac))
-    lm_head_b = compute_lm_head_bytes(profile, regime.lm_head_policy, lm_head_mode=lm_head_mode)
-    embed_bpp = BYTES_PER_PARAM["nvfp4"] if regime.quantize_embed_vision else BYTES_PER_PARAM["bf16"]
+    lm_head_pol = (
+        regime.dense_lm_head_policy
+        if (not profile.is_moe and regime.dense_lm_head_policy is not None)
+        else regime.lm_head_policy
+    )
+    lm_head_b = compute_lm_head_bytes(profile, lm_head_pol, lm_head_mode=lm_head_mode)
+    if (not profile.is_moe) and regime.dense_embed_codec is not None:
+        embed_bpp = BYTES_PER_PARAM[regime.dense_embed_codec]
+    else:
+        embed_bpp = BYTES_PER_PARAM["nvfp4"] if regime.quantize_embed_vision else BYTES_PER_PARAM["bf16"]
     embed_b = 0 if offload_embed_tokens else int(round(profile.embed_tokens_params * embed_bpp))
     comp_gpu = _compensator_bytes(profile, compensator_rank)
 
@@ -1665,16 +1678,18 @@ def plan_vram_tier(
     slug = profile.name.split("/")[-1]
     artifact_dir = f"./{slug}-Frank/{reg.artifact_name}"
     eff_cmd_attn = (
-        "mode_c"
-        if (not profile.is_moe and reg.dense_attn_codec is not None and reg.dense_attn_codec.startswith("mode_c"))
-        else reg.attn_precision
+        eff_reg.dense_attn_codec
+        if (not profile.is_moe and eff_reg.dense_attn_codec is not None)
+        else eff_reg.attn_precision
     )
+    if eff_cmd_attn.startswith("mode_c"):
+        eff_cmd_attn = "mode_c"
     q_parts = [
         f"frank quantize {profile.name}",
         f"--out {artifact_dir}",
-        f"--preset {reg.preset}",
+        f"--preset {eff_reg.preset}",
         f"--attn-precision {eff_cmd_attn}",
-        f"--mode-n {reg.base_mode}",
+        f"--mode-n {eff_reg.base_mode}",
     ]
     if reg.allow_cold_mode_c:
         q_parts.append("--allow-cold-mode-c")
@@ -1767,9 +1782,9 @@ def plan_vram_tier(
         feasible=True,
         regime_name=reg.name,
         artifact_name=reg.artifact_name,
-        preset=reg.preset,
-        base_mode=reg.base_mode,
-        attn_precision=reg.attn_precision,
+        preset=eff_reg.preset,
+        base_mode=eff_reg.base_mode,
+        attn_precision=eff_cmd_attn,
         allow_cold_mode_c=reg.allow_cold_mode_c,
         cold_mode_c_n16=eff_n16,
         compensator_rank=int(comp_rank),
@@ -1777,7 +1792,7 @@ def plan_vram_tier(
         promoted_fp8_layers=promoted_layers,
         marlin_pure=bool(reg.marlin_pure),
         serve_speed_tier=speed_tier,
-        lm_head_policy=reg.lm_head_policy,
+        lm_head_policy=eff_reg.dense_lm_head_policy if (not profile.is_moe and eff_reg.dense_lm_head_policy is not None) else eff_reg.lm_head_policy,
         lm_head_mode=lm_head_mode,
         offload_engram_ple=bool(o_ple),
         offload_vision=bool(o_vis),

@@ -656,7 +656,10 @@ def test_q2_and_q2_xs_presets_streaming_dense_inkling_and_mistral_six_laws(tmp_p
         str(src_dense / "model.safetensors"),
     )
 
-    for preset_name, exp_n16 in (("q2", 32), ("q2-xs", 24)):
+    for preset_name, exp_n16, exp_attn_mode, exp_emb_mode in (
+        ("q2", 34, FrankMode.FP8_BLK128, FrankMode.MODE_N_NVFP4),
+        ("q2-xs", 24, FrankMode.MODE_N_NVFP4, FrankMode.MODE_C_SLAB),
+    ):
         out_d = tmp_path / f"dense_{preset_name}"
         rep_d = quantize_hf_model_streaming(
             src_dense,
@@ -672,8 +675,8 @@ def test_q2_and_q2_xs_presets_streaming_dense_inkling_and_mistral_six_laws(tmp_p
         assert rep_d.skipped is False
         hdr_d, _, _ = read_frk1_header(out_d / "model.frk1", verify_sha256=True)
         by_d = {t["name"]: t for t in hdr_d["tensors"]}
-        assert by_d["model.embed_tokens.weight"]["mode"] == int(FrankMode.MODE_N_NVFP4)
-        assert by_d["model.layers.2.self_attn.q_proj.weight"]["mode"] == int(FrankMode.MODE_N_NVFP4)
+        assert by_d["model.embed_tokens.weight"]["mode"] == int(exp_emb_mode)
+        assert by_d["model.layers.2.self_attn.q_proj.weight"]["mode"] == int(exp_attn_mode)
         assert by_d["model.layers.2.mlp.gate_proj.weight"]["mode"] == int(FrankMode.MODE_C_SLAB)
         assert int(by_d["model.layers.2.mlp.gate_proj.weight"]["extra_meta"]["n16"]) == exp_n16
         assert by_d["lm_head.weight"]["mode"] == int(FrankMode.ZIPF_MCKP_VOCAB)

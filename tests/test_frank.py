@@ -2023,3 +2023,41 @@ class TestMilestoneM1Upgrades:
         assert res_q2_m.assignments["layers.6.mlp.gate.weight"].precision == "fp32"
         assert 6 in res_q2_m.nvfp4_moe_layers
         assert res_q2_m.assignments["layers.1.mlp.experts.w1"].n16 in (28, 32, 34, 36)
+
+    def test_t_much_less_than_k_does_not_overfit_unseen_tokens(self):
+        from frank.calibrate import schur_replay_mode_c_quantize, schur_replay_mxfp_quantize
+
+        g = torch.Generator().manual_seed(1401)
+        n, k, t_cal, t_val = 64, 1024, 64, 256
+        w = torch.randn((n, k), generator=g, dtype=torch.float32) * 0.05
+        # Isotropic + spiked outlier channels where naive low-damping T<<K Woodbury overfits!
+        x_all = torch.randn((t_cal + t_val, k), generator=g, dtype=torch.float32)
+        x_all[:, :16] *= 8.0
+        x_calib = x_all[:t_cal]
+        x_unseen = x_all[t_cal:]
+
+        # 1. Mode-C (n16=34) unseen held-out MSE <= naive RTN (never degrades unseen tokens!)
+        w_rtn_c = quantize_mode_c(w, n16=34).dequantize()
+        mse_unseen_rtn_c = (x_unseen @ (w - w_rtn_c).T).pow(2).mean().item()
+        res_c = schur_replay_mode_c_quantize(w, x_q=x_calib, n16=34)
+        w_cand_c = res_c.slab.dequantize()
+        mse_unseen_cand_c = (x_unseen @ (w - w_cand_c).T).pow(2).mean().item()
+        assert mse_unseen_cand_c <= mse_unseen_rtn_c * 1.005, (
+            f"Mode-C T<<K overfit unseen tokens: {mse_unseen_cand_c} > RTN {mse_unseen_rtn_c}"
+        )
+        cos_c = F.cosine_similarity(w.reshape(1, -1), w_cand_c.reshape(1, -1)).item()
+        cos_rtn_c = F.cosine_similarity(w.reshape(1, -1), w_rtn_c.reshape(1, -1)).item()
+        assert cos_c >= cos_rtn_c - 0.01
+
+        # 2. Mode-N & Mode-M also avoid T<<K unseen overfitting
+        w_rtn_n = quantize_nvfp4(w).dequantize()
+        mse_unseen_rtn_n = (x_unseen @ (w - w_rtn_n).T).pow(2).mean().item()
+        res_n = schur_replay_gptaq_quantize(w, x_q=x_calib, outer_iters=1)
+        mse_unseen_cand_n = (x_unseen @ (w - res_n.qtensor.dequantize()).T).pow(2).mean().item()
+        assert mse_unseen_cand_n <= mse_unseen_rtn_n * 1.01
+
+        w_rtn_m = quantize_mxfp4(w).dequantize()
+        mse_unseen_rtn_m = (x_unseen @ (w - w_rtn_m).T).pow(2).mean().item()
+        res_m = schur_replay_mxfp_quantize(w, x_q=x_calib, bits=4, outer_iters=1)
+        mse_unseen_cand_m = (x_unseen @ (w - res_m.qtensor.dequantize()).T).pow(2).mean().item()
+        assert mse_unseen_cand_m <= mse_unseen_rtn_m * 1.01
