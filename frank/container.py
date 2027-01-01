@@ -478,7 +478,8 @@ def serialize_frk1(
         l_params = 1
         for d in rec.logical_shape:
             l_params *= int(d)
-        total_logical_params += l_params
+        if not _is_compensator_extra_meta(rec.extra_meta):
+            total_logical_params += l_params
 
         tensor_manifests.append({
             "name": rec.name,
@@ -755,7 +756,8 @@ def deserialize_frk1(
         lp = 1
         for d in lshape:
             lp *= d
-        total_params += lp
+        if not _is_compensator_extra_meta(tm.get("extra_meta")):
+            total_params += lp
         per_tensor_reports.append(
             TensorByteBreakdown(
                 name=rec.name,
@@ -802,6 +804,10 @@ def deserialize_frk1(
     for rec in records:
         out_tensors[rec.name] = from_frk1_record(rec) if reconstruct_typed else rec
     return out_tensors, dict(header_obj.get("metadata", {})), report
+
+
+def _is_compensator_extra_meta(extra_meta: Optional[Mapping[str, Any]]) -> bool:
+    return "compensator" in str((extra_meta or {}).get("storage", "")).lower()
 
 
 def save_frk1(
@@ -871,7 +877,8 @@ def save_frk1(
         l_params = 1
         for d in rec.logical_shape:
             l_params *= int(d)
-        total_logical_params += l_params
+        if not _is_compensator_extra_meta(rec.extra_meta):
+            total_logical_params += l_params
 
         tensor_manifests.append({
             "name": rec.name,
@@ -1225,7 +1232,8 @@ class StreamingFRK1Writer:
         l_params = 1
         for d in rec.logical_shape:
             l_params *= int(d)
-        self._total_logical_params += l_params
+        if not _is_compensator_extra_meta(rec.extra_meta):
+            self._total_logical_params += l_params
 
         self._tensor_manifests.append({
             "name": rec.name,
@@ -1717,7 +1725,8 @@ def read_frk1_header(
         lp = 1
         for d in lshape:
             lp *= d
-        total_params += lp
+        if not _is_compensator_extra_meta(tm.get("extra_meta")):
+            total_params += lp
         per_tensor_reports.append(
             TensorByteBreakdown(
                 name=t_name,

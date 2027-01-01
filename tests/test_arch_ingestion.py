@@ -855,5 +855,56 @@ def test_streaming_non_layer_fused_groups_share_s_global_law4(tmp_path: Path):
     assert insp_mt["sha256_verified"] is True and insp_mt["all_6_laws_verified"] is True
 
 
+def test_read_frk1_header_does_not_double_count_compensator_logical_params(tmp_path: Path):
+    """Regression test: `.frank_comp` linear/MoE compensators must NOT double-count logical_params
+    in save_frk1, StreamingFRK1Writer, or read_frk1_header ByteAccountingReport.
+    """
+    from transformers import LlamaConfig, LlamaForCausalLM
+    from frank.hf_quantize import quantize_hf_model_streaming
+
+    torch.manual_seed(707)
+    cfg = LlamaConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        tie_word_embeddings=False,
+    )
+    m = LlamaForCausalLM(cfg).to(torch.bfloat16).eval()
+    src = tmp_path / "src_comp_bpw"
+    src.mkdir()
+    (src / "config.json").write_text(json.dumps(cfg.to_dict()), encoding="utf-8")
+    save_file(
+        {k: v.detach().to(torch.bfloat16).contiguous() for k, v in m.state_dict().items()},
+        str(src / "model.safetensors"),
+    )
+    real_params = sum(p.numel() for p in m.parameters())
+
+    out_q2 = tmp_path / "out_q2_comp"
+    rep_q2 = quantize_hf_model_streaming(
+        src,
+        out_q2,
+        preset="q2",
+        calib_mode="full",
+        calib_max_samples=2,
+        calib_seq_len=16,
+        compensator_rank=16,
+        polish_steps=2,
+        device="cpu",
+        verbose=False,
+    )
+    hdr, _, br = read_frk1_header(out_q2 / "model.frk1", verify_sha256=True)
+    comp_entries = [t for t in hdr["tensors"] if "compensator" in str((t.get("extra_meta") or {}).get("storage", ""))]
+    assert len(comp_entries) >= 1
+    assert br.logical_params == real_params
+    assert rep_q2.byte_report.logical_params == real_params
+    assert br.meta_blob_bytes > 0
+    assert br.effective_bpw > 2.0
+    assert br.effective_bpw == pytest.approx(8.0 * br.total_counted_bytes / float(real_params), rel=1e-6)
+
+
+
 
 
