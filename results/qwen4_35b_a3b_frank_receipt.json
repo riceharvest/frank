@@ -68,6 +68,39 @@
         "kl_mnat": null,
         "delta_ppl_pct": null
       }
+    },
+    {
+      "tier": "q2-xs",
+      "preset": "q2-xs",
+      "laws_verified": true,
+      "byte_accounting": {
+        "total_counted_bytes": 22068306176,
+        "weight_payload_bytes": 21579613656,
+        "scale_bytes": 481925884,
+        "meta_blob_bytes": 1986560,
+        "padding_bytes": 585772,
+        "logical_params": 56823261843,
+        "effective_bpw": 3.1069,
+        "payload_plus_scales_bpw": 3.106,
+        "bf16_baseline_bytes": 113646523686,
+        "compression_ratio_vs_bf16": 5.1498
+      },
+      "kindex_estimate": {
+        "model_slug": "qwen4-35b-a3b",
+        "effective_bpw": 3.1069,
+        "no_emb_gb": 10.771,
+        "score": 63.54,
+        "est_lo": 60.21,
+        "est_hi": 66.86,
+        "size_curve_score": 63.54,
+        "distortion_curve_score": null,
+        "nearest_pareto_label": "Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-12GB",
+        "nearest_pareto_gb": 10.26,
+        "nearest_pareto_score": 59.1,
+        "delta_vs_pareto_at_size": 0.0,
+        "kl_mnat": null,
+        "delta_ppl_pct": null
+      }
     }
   ],
   "files": [
@@ -197,6 +230,66 @@
       "bytes": 471
     },
     {
+      "path": "q2-xs/config.json",
+      "sha256": "fffb13bbc2a6a4891197abf32cf593452464ed95287240ee57d8ecdbeaa06f3c",
+      "bytes": 4165
+    },
+    {
+      "path": "q2-xs/encoding_qwen4.py",
+      "sha256": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+      "bytes": 32745
+    },
+    {
+      "path": "q2-xs/frank_manifest.json",
+      "sha256": "1e51ab3edde5471df9f86304435feb63d489be93327fb26a43ff3282aa23fc8a",
+      "bytes": 17447
+    },
+    {
+      "path": "q2-xs/generation_config.json",
+      "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+      "bytes": 201
+    },
+    {
+      "path": "q2-xs/model.frk1",
+      "sha256": "e9e96101fcaf7a17b666b06315e2a02f37e8bdee4e15928e27a67e31f6054548",
+      "bytes": 22068306176
+    },
+    {
+      "path": "q2-xs/preprocessor_config.json",
+      "sha256": "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b",
+      "bytes": 476
+    },
+    {
+      "path": "q2-xs/processor_config.json",
+      "sha256": "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af",
+      "bytes": 132
+    },
+    {
+      "path": "q2-xs/tiktoken.model",
+      "sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+      "bytes": 4827458
+    },
+    {
+      "path": "q2-xs/tokenization_qwen4.py",
+      "sha256": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+      "bytes": 14766
+    },
+    {
+      "path": "q2-xs/tokenizer.json",
+      "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+      "bytes": 13305274
+    },
+    {
+      "path": "q2-xs/tokenizer_config.json",
+      "sha256": "1ecd24562357985c2145c6ecdae91ecdb9cc397eafc125d945921a65e3420248",
+      "bytes": 7243
+    },
+    {
+      "path": "q2-xs/video_preprocessor_config.json",
+      "sha256": "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a",
+      "bytes": 471
+    },
+    {
       "path": "assets/fig_qwen4_35b_microbenches_vs_parts.png",
       "sha256": "0141dc2aed89ebca4179a695fe4a8109c6168b654dbe5cde3ef8eb61c82ccade",
       "bytes": 796049
@@ -208,14 +301,14 @@
     },
     {
       "path": "assets/qwen4_35b_a3b_pareto.png",
-      "sha256": "a77ec453bf5a132105392ae4dcdde16be698bb50312f3ae731a8b261a5ef2350",
-      "bytes": 342996
+      "sha256": "cf22b967e828cdddf41d19edee8deaeb3bdf2ffbd195c8683715dcd49005e775",
+      "bytes": 384842
     },
     {
       "path": "config.json",
-      "sha256": "d1dbe717bd93f950f7d81b279a76114e5c4e2051c7349cd4f3b8b7727a171c39",
-      "bytes": 4630
+      "sha256": "27e9c91af2abc4311680b7bf381e9bf06dfc05d798c33ab09c669312094b729f",
+      "bytes": 4296
     }
   ],
-  "created_utc": "2027-01-01T02:14:29Z"
+  "created_utc": "2027-01-01T09:25:22Z"
 }
