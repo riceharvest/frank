@@ -956,6 +956,93 @@ if HAVE_QUANT_TRITON:
                 val = tl.load(LEV_LO_ptr + code) * rs_f
             tl.store(OUT_ptr + out_base + lane, val, mask=w_mask)
 
+    @triton.jit
+    def _mode_c_rtn_words_dequant_kernel(
+        W_ptr,
+        RS_ptr,
+        MID_HI_ptr,
+        MID_LO_ptr,
+        LEV_HI_ptr,
+        LEV_LO_ptr,
+        OUT_W_ptr,
+        OUT_HAT_ptr,
+        N,
+        W_cols,
+        total_words,
+        r_hi,
+        r_lo,
+        k_hi,
+        W_PER_PROG: tl.constexpr,
+    ):
+        """Fused Mode-C quantize -> (packed mixed-radix word int64, dequantized float32) for [N, W_cols]."""
+        pid = tl.program_id(0).to(tl.int64)
+        w_offs = pid * W_PER_PROG + tl.arange(0, W_PER_PROG)
+        w_mask = w_offs < total_words
+
+        words_per_row = W_cols // 8
+        row_idx = w_offs // words_per_row
+        col_word = w_offs - row_idx * words_per_row
+
+        rs_f = tl.load(RS_ptr + row_idx, mask=w_mask, other=0.0).to(tl.float32)
+        nz = rs_f > 0.0
+        safe_rs = tl.where(nz, rs_f, 1.0)
+
+        base_in = row_idx * W_cols + col_word * 8
+        acc = tl.zeros_like(w_offs).to(tl.int64)
+        stride_acc = tl.zeros_like(w_offs).to(tl.int64) + 1
+        r_hi_m1 = r_hi - 1
+        r_lo_m1 = r_lo - 1
+
+        for lane in range(0, 8):
+            wv = tl.load(W_ptr + base_in + lane, mask=w_mask, other=0.0).to(tl.float32)
+            wn = tl.minimum(tl.maximum(tl.div_rn(wv, safe_rs), -1.0), 1.0)
+            if lane < k_hi:
+                code = _horner_code_dyn(wn, MID_HI_ptr, r_hi_m1)
+                lev = tl.load(LEV_HI_ptr + code)
+                rad = r_hi
+            else:
+                code = _horner_code_dyn(wn, MID_LO_ptr, r_lo_m1)
+                lev = tl.load(LEV_LO_ptr + code)
+                rad = r_lo
+            code = tl.where(nz, code, 0)
+            hat = tl.where(nz, lev * rs_f, 0.0)
+            tl.store(OUT_HAT_ptr + base_in + lane, hat, mask=w_mask)
+            acc = acc + code.to(tl.int64) * stride_acc
+            stride_acc = stride_acc * rad
+
+        tl.store(OUT_W_ptr + w_offs, acc, mask=w_mask)
+
+    @triton.jit
+    def _pack_words_to_slab_kernel(
+        WORDS_ptr,
+        OUT_ptr,
+        num_words,
+        unpadded_bytes,
+        n8,
+    ):
+        """Bit-pack `[num_words]` int64/uint32 words (each `n8` bits) into `[unpadded_bytes]` uint8."""
+        grp = tl.program_id(0).to(tl.int64)
+        w0 = grp * 8
+        if w0 >= num_words:
+            return
+        byte_out = grp * n8
+        bit_buf = tl.cast(0, tl.uint64)
+        bits_in = 0
+        for g in range(0, 8):
+            wi = w0 + g
+            word_val = tl.load(WORDS_ptr + wi, mask=(wi < num_words), other=0).to(tl.uint64)
+            bit_buf = bit_buf | (word_val << bits_in)
+            bits_in += n8
+            while bits_in >= 8:
+                bval = (bit_buf & tl.cast(0xFF, tl.uint64)).to(tl.uint8)
+                tl.store(OUT_ptr + byte_out, bval, mask=(byte_out < unpadded_bytes))
+                byte_out += 1
+                bit_buf = bit_buf >> 8
+                bits_in -= 8
+        if bits_in > 0:
+            bval = (bit_buf & tl.cast(0xFF, tl.uint64)).to(tl.uint8)
+            tl.store(OUT_ptr + byte_out, bval, mask=(byte_out < unpadded_bytes))
+
 
 # =============================================================================
 # Python Launchers (Clean API for mode_n.py, mode_m.py, zipf_mckp.py)
@@ -1370,3 +1457,64 @@ def triton_dequant_nvfp4_modelopt(
         B_PER_PROG=b_per_prog,
     )
     return out
+
+
+def triton_mode_c_rtn_words_and_dequant(
+    w_2d: torch.Tensor,
+    row_scales_fp16: torch.Tensor,
+    n16: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused GPU Mode-C quantize -> `(packed_words [N, W//8] int64, w_hat [N, W] float32)`."""
+    n, w_cols = int(w_2d.shape[0]), int(w_2d.shape[1])
+    n8 = int(n16) // 2
+    r_hi, r_lo, k_hi = _MODE_C_RADIX_SPEC[n8]
+    dev = w_2d.device
+    _ensure_triton_driver(dev.type)
+
+    lev_hi, mid_hi = _get_horner_tables(r_hi, dev)
+    lev_lo, mid_lo = _get_horner_tables(r_lo, dev)
+
+    w_c = w_2d.contiguous()
+    rs_c = row_scales_fp16.to(device=dev, dtype=torch.float16).contiguous().reshape(-1)
+    total_words = n * (w_cols // 8)
+    out_words = torch.empty((n, w_cols // 8), device=dev, dtype=torch.int64)
+    out_hat = torch.empty((n, w_cols), device=dev, dtype=torch.float32)
+
+    w_per_prog = 128 if total_words >= 4096 else 32
+    grid = ((total_words + w_per_prog - 1) // w_per_prog,)
+    _mode_c_rtn_words_dequant_kernel[grid](
+        w_c,
+        rs_c,
+        mid_hi,
+        mid_lo,
+        lev_hi,
+        lev_lo,
+        out_words,
+        out_hat,
+        n,
+        w_cols,
+        total_words,
+        r_hi,
+        r_lo,
+        k_hi,
+        W_PER_PROG=w_per_prog,
+    )
+    return out_words, out_hat
+
+
+def triton_pack_words_to_slab(
+    packed_words: torch.Tensor,
+    n16: int,
+    unpadded_expert_bytes: int,
+    slab_stride_bytes: int,
+) -> torch.Tensor:
+    """Bit-pack `[N, K//8]` mixed-radix words into `[1, slab_stride_bytes]` uint8 on GPU."""
+    n8 = int(n16) // 2
+    dev = packed_words.device
+    _ensure_triton_driver(dev.type)
+    w_flat = packed_words.reshape(-1).contiguous()
+    num_words = int(w_flat.numel())
+    slabs = torch.zeros((1, slab_stride_bytes), device=dev, dtype=torch.uint8)
+    num_groups = (num_words + 7) // 8
+    _pack_words_to_slab_kernel[(num_groups,)](w_flat, slabs, num_words, unpadded_expert_bytes, n8)
+    return slabs

@@ -210,8 +210,11 @@ def test_quantize_preset_auto_and_eval_and_serve_dry_run(tmp_path: Path, capsys:
     assert resolve_auto_quantize_preset("muse-glimmer-30b", target_vram_gb=8.0)["preset"] == "q2-xs"
     assert resolve_auto_quantize_preset("qwen4-35b-a3b", target_vram_gb=12.0)["preset"] == "q2-xs"
     m5_32 = resolve_auto_quantize_preset("mistral-5-nano", target_vram_gb=32.0)
-    assert m5_32["preset"] == "q2-xs"
+    assert m5_32["preset"] == "q2"
     assert m5_32["in_vram_pure"] is True
+    m5_24 = resolve_auto_quantize_preset("mistral-5-nano", target_vram_gb=24.0)
+    assert m5_24["preset"] == "q2-xs"
+    assert m5_24["in_vram_pure"] is True
 
     out_q = tmp_path / "tiny_frk1"
     rc_q = frank_cli_main(
@@ -287,7 +290,7 @@ def test_quantize_preset_auto_and_eval_and_serve_dry_run(tmp_path: Path, capsys:
         "moe": {"num_experts": 512, "num_experts_per_tok": 10, "num_shared_experts": 1, "expert_latent_dim": 768, "expert_hidden_dim": 4096},
     }
     (m5_dir / "params.json").write_text(json.dumps(m5_params), encoding="utf-8")
-    assert frank_cli_main(["serve", str(m5_dir), "--backend", "auto", "--target-vram", "24", "--dry-run", "--json"]) == 0
+    assert frank_cli_main(["serve", str(m5_dir), "--backend", "auto", "--target-vram", "16", "--dry-run", "--json"]) == 0
     s_m5 = json.loads(capsys.readouterr().out)
     assert s_m5["backend"] == "xe-serve"
     xe_str = " ".join(s_m5["xe_serve_argv"])
@@ -317,12 +320,13 @@ def test_ladder_serve_matrix_and_bench_kindex_compare(tmp_path: Path, capsys: py
     assert "--moe-cache-slots" not in ladder_out
 
     # Explicit `--vram-tiers` still overrides cleanly
-    assert frank_cli_main(["ladder", "mistral-5-nano", "--vram-tiers", "64,48,32", "--json"]) == 0
+    assert frank_cli_main(["ladder", "mistral-5-nano", "--vram-tiers", "64,48,32,24", "--json"]) == 0
     m5_rows = json.loads(capsys.readouterr().out)
     assert [(int(r["vram_gb"]), r["artifact_name"]) for r in m5_rows] == [
         (64, "nl"),
         (48, "compact"),
-        (32, "q2-xs"),
+        (32, "q2"),
+        (24, "q2-xs"),
     ]
 
     # 2. `scripts/bench_kindex_compare.py` JSON + Markdown output synced to receipts
@@ -341,9 +345,9 @@ def test_ladder_serve_matrix_and_bench_kindex_compare(tmp_path: Path, capsys: py
     }
     expected_tiers = {
         "glimmer-1.5-30b": ["nl", "compact", "q2", "q2-xs"],
-        "qwen4-35b-a3b": ["nl", "compact", "q2-xs"],
+        "qwen4-35b-a3b": ["nl", "compact", "q2", "q2-xs"],
         "inkling-2-mini": ["nl", "compact", "q2", "q2-xs"],
-        "mistral-5-nano": ["nl", "compact", "q2-xs"],
+        "mistral-5-nano": ["nl", "compact", "q2", "q2-xs"],
     }
     for slug, m_entry in cmp_data["models"].items():
         assert [t["tier"] for t in m_entry["frank_tiers"]] == expected_tiers[slug]
@@ -411,11 +415,12 @@ def test_zero_drift_across_receipts_kindex_ladder_and_docs():
             assert f"{score_est4m:.2f}" in bench_txt
             assert f"{score_est4m:.2f}" in readme_txt
 
-    # Verify mistral-5-nano 64/48/32 GB pure-VRAM defaults in build_vram_ladder
+    # Verify mistral-5-nano 64/48/32/24 GB pure-VRAM defaults in build_vram_ladder
     m5_ladder = {int(r.vram_gb): r for r in build_vram_ladder("mistral-5-nano", shippable_only=False)}
     assert m5_ladder[64].artifact_name == "nl" and m5_ladder[64].cold_moe_cpu_offload_frac == 0.0
     assert m5_ladder[48].artifact_name == "compact" and m5_ladder[48].cold_moe_cpu_offload_frac == 0.0
-    assert m5_ladder[32].artifact_name == "q2-xs" and m5_ladder[32].cold_moe_cpu_offload_frac == 0.0
+    assert m5_ladder[32].artifact_name == "q2" and m5_ladder[32].cold_moe_cpu_offload_frac == 0.0
+    assert m5_ladder[24].artifact_name == "q2-xs" and m5_ladder[24].cold_moe_cpu_offload_frac == 0.0
 
     # Verify RTX 3060 live receipt metrics are reflected accurately in README.md and docs/benchmarks.md
     vllm_tok = f"{rtx_live['vllm_live_cuda_graph']['tok_per_s']:.1f}"

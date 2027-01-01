@@ -102,8 +102,8 @@ def test_estimate_kindex_cli_script_runs_and_emits_json_and_markdown(tmp_path: P
     expected_tiers = {
         "inkling-2-mini": ["nl", "compact", "q2", "q2-xs"],
         "glimmer-1.5-30b": ["nl", "compact", "q2", "q2-xs"],
-        "qwen4-35b-a3b": ["nl", "compact", "q2-xs"],
-        "mistral-5-nano": ["nl", "compact", "q2-xs"],
+        "qwen4-35b-a3b": ["nl", "compact", "q2", "q2-xs"],
+        "mistral-5-nano": ["nl", "compact", "q2", "q2-xs"],
     }
     receipt_files = {
         "inkling-2-mini": "inkling2_mini_frank_receipt.json",
@@ -150,10 +150,11 @@ def test_estimate_kindex_cli_script_runs_and_emits_json_and_markdown(tmp_path: P
     forbidden_tok = "qwen" + "3"
     assert forbidden_tok not in md_txt.lower()
 
-    # Verify estimate_frank_ladder prefers receipt profiles & supports q2-xs cleanly
-    qwen_ladder = estimate_frank_ladder("qwen4-35b-a3b", tiers=("nl", "compact", "q2-xs"))
-    assert list(qwen_ladder.keys()) == ["nl", "compact", "q2-xs"]
-    assert math.isclose(qwen_ladder["q2-xs"].no_emb_gb, 10.771, abs_tol=1e-3)
+    # Verify estimate_frank_ladder prefers receipt profiles & supports q2 + q2-xs cleanly
+    qwen_ladder = estimate_frank_ladder("qwen4-35b-a3b", tiers=("nl", "compact", "q2", "q2-xs"))
+    assert list(qwen_ladder.keys()) == ["nl", "compact", "q2", "q2-xs"]
+    assert math.isclose(qwen_ladder["q2"].no_emb_gb, 12.023, abs_tol=1e-3)
+    assert math.isclose(qwen_ladder["q2-xs"].no_emb_gb, 8.577, abs_tol=1e-3)
     glimmer_ladder = estimate_frank_ladder("glimmer-1.5-30b", tiers=("nl", "compact", "q2", "q2-xs"))
     assert list(glimmer_ladder.keys()) == ["nl", "compact", "q2", "q2-xs"]
     assert math.isclose(glimmer_ladder["q2"].no_emb_gb, 10.399, abs_tol=1e-3)

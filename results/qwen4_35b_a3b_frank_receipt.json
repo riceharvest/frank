@@ -41,29 +41,62 @@
       "preset": "compact",
       "laws_verified": true,
       "byte_accounting": {
-        "total_counted_bytes": 28277811584,
-        "weight_payload_bytes": 27760875992,
-        "scale_bytes": 510168956,
+        "total_counted_bytes": 25543913728,
+        "weight_payload_bytes": 24975951320,
+        "scale_bytes": 561195772,
         "meta_blob_bytes": 1986560,
         "padding_bytes": 585772,
         "logical_params": 56823261843,
-        "effective_bpw": 3.9812,
-        "payload_plus_scales_bpw": 3.9802,
+        "effective_bpw": 3.5963,
+        "payload_plus_scales_bpw": 3.5953,
         "bf16_baseline_bytes": 113646523686,
-        "compression_ratio_vs_bf16": 4.0189
+        "compression_ratio_vs_bf16": 4.4491
       },
       "kindex_estimate": {
         "model_slug": "qwen4-35b-a3b",
-        "effective_bpw": 3.9812,
-        "no_emb_gb": 15.807,
-        "score": 89.8,
-        "est_lo": 87.25,
-        "est_hi": 92.36,
-        "size_curve_score": 89.8,
+        "effective_bpw": 3.5963,
+        "no_emb_gb": 14.246,
+        "score": 84.19,
+        "est_lo": 81.55,
+        "est_hi": 86.84,
+        "size_curve_score": 84.19,
         "distortion_curve_score": null,
-        "nearest_pareto_label": "spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.50bpw",
-        "nearest_pareto_gb": 15.95,
-        "nearest_pareto_score": 89.9,
+        "nearest_pareto_label": "beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw",
+        "nearest_pareto_gb": 14.12,
+        "nearest_pareto_score": 82.1,
+        "delta_vs_pareto_at_size": 0.0,
+        "kl_mnat": null,
+        "delta_ppl_pct": null
+      }
+    },
+    {
+      "tier": "q2",
+      "preset": "q2",
+      "laws_verified": true,
+      "byte_accounting": {
+        "total_counted_bytes": 23320628480,
+        "weight_payload_bytes": 22823946712,
+        "scale_bytes": 489919872,
+        "meta_blob_bytes": 1986560,
+        "padding_bytes": 581032,
+        "logical_params": 56823261843,
+        "effective_bpw": 3.2833,
+        "payload_plus_scales_bpw": 3.2823,
+        "bf16_baseline_bytes": 113646523686,
+        "compression_ratio_vs_bf16": 4.8732
+      },
+      "kindex_estimate": {
+        "model_slug": "qwen4-35b-a3b",
+        "effective_bpw": 3.2833,
+        "no_emb_gb": 12.023,
+        "score": 71.35,
+        "est_lo": 67.92,
+        "est_hi": 74.78,
+        "size_curve_score": 71.35,
+        "distortion_curve_score": null,
+        "nearest_pareto_label": "kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ \u00b7 Q2_K_S",
+        "nearest_pareto_gb": 11.97,
+        "nearest_pareto_score": 71.2,
         "delta_vs_pareto_at_size": 0.0,
         "kl_mnat": null,
         "delta_ppl_pct": null
@@ -74,29 +107,29 @@
       "preset": "q2-xs",
       "laws_verified": true,
       "byte_accounting": {
-        "total_counted_bytes": 22068306176,
-        "weight_payload_bytes": 21579613656,
-        "scale_bytes": 481925884,
+        "total_counted_bytes": 19874630912,
+        "weight_payload_bytes": 19402284504,
+        "scale_bytes": 465579520,
         "meta_blob_bytes": 1986560,
-        "padding_bytes": 585772,
+        "padding_bytes": 586024,
         "logical_params": 56823261843,
-        "effective_bpw": 3.1069,
-        "payload_plus_scales_bpw": 3.106,
+        "effective_bpw": 2.7981,
+        "payload_plus_scales_bpw": 2.7971,
         "bf16_baseline_bytes": 113646523686,
-        "compression_ratio_vs_bf16": 5.1498
+        "compression_ratio_vs_bf16": 5.7182
       },
       "kindex_estimate": {
         "model_slug": "qwen4-35b-a3b",
-        "effective_bpw": 3.1069,
-        "no_emb_gb": 10.771,
-        "score": 63.54,
-        "est_lo": 60.21,
-        "est_hi": 66.86,
-        "size_curve_score": 63.54,
+        "effective_bpw": 2.7981,
+        "no_emb_gb": 8.577,
+        "score": 45.64,
+        "est_lo": 43.09,
+        "est_hi": 48.2,
+        "size_curve_score": 45.64,
         "distortion_curve_score": null,
-        "nearest_pareto_label": "Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-12GB",
-        "nearest_pareto_gb": 10.26,
-        "nearest_pareto_score": 59.1,
+        "nearest_pareto_label": "kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ \u00b7 IQ2_XXS",
+        "nearest_pareto_gb": 7.97,
+        "nearest_pareto_score": 36.3,
         "delta_vs_pareto_at_size": 0.0,
         "kl_mnat": null,
         "delta_ppl_pct": null
@@ -171,8 +204,8 @@
     },
     {
       "path": "compact/config.json",
-      "sha256": "d4a324f80c94d8323c13c326f14b216f764ac157a661b6b5a73a8548cddb996b",
-      "bytes": 4165
+      "sha256": "b88860f12fd0ed6826b694b3ef9041f0258f73a32ff685e00291b944c2b11547",
+      "bytes": 4167
     },
     {
       "path": "compact/encoding_qwen4.py",
@@ -181,8 +214,8 @@
     },
     {
       "path": "compact/frank_manifest.json",
-      "sha256": "eb6b3afa1319cdecc64ef4bc071bb66df54c51e0554c27a6d9a508d73dbaca91",
-      "bytes": 17498
+      "sha256": "3860ee0f160f88cd6102c9b717004c2511bb6bcb76e1f0e52398b8e8229188e0",
+      "bytes": 17512
     },
     {
       "path": "compact/generation_config.json",
@@ -191,8 +224,8 @@
     },
     {
       "path": "compact/model.frk1",
-      "sha256": "b4e029f9d70f8489a4774e87e0add2be20241e88d725a4daf2288c8eb0e433ce",
-      "bytes": 28277811584
+      "sha256": "43b2610b6f11aca785e09b620b071d6193f4b7c90cd149cb5600601d1508e332",
+      "bytes": 25543913728
     },
     {
       "path": "compact/preprocessor_config.json",
@@ -215,11 +248,6 @@
       "bytes": 14766
     },
     {
-      "path": "compact/tokenizer.json",
-      "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
-      "bytes": 13305274
-    },
-    {
       "path": "compact/tokenizer_config.json",
       "sha256": "1ecd24562357985c2145c6ecdae91ecdb9cc397eafc125d945921a65e3420248",
       "bytes": 7243
@@ -230,9 +258,64 @@
       "bytes": 471
     },
     {
+      "path": "q2/config.json",
+      "sha256": "2068f459907a14042735e03d67d7a738a9d43db90969721ee37cd43facfc5158",
+      "bytes": 4164
+    },
+    {
+      "path": "q2/encoding_qwen4.py",
+      "sha256": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+      "bytes": 32745
+    },
+    {
+      "path": "q2/frank_manifest.json",
+      "sha256": "871d04d7b44473aa7d3f3a79addeff5ac009292d97a9cc488b9cd40057ef9c59",
+      "bytes": 18989
+    },
+    {
+      "path": "q2/generation_config.json",
+      "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+      "bytes": 201
+    },
+    {
+      "path": "q2/model.frk1",
+      "sha256": "851146ecdc9714415a2b3fc8161c58025d6c3da5d9a20b0d7c33dff15f88bf0d",
+      "bytes": 23320628480
+    },
+    {
+      "path": "q2/preprocessor_config.json",
+      "sha256": "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b",
+      "bytes": 476
+    },
+    {
+      "path": "q2/processor_config.json",
+      "sha256": "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af",
+      "bytes": 132
+    },
+    {
+      "path": "q2/tiktoken.model",
+      "sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+      "bytes": 4827458
+    },
+    {
+      "path": "q2/tokenization_qwen4.py",
+      "sha256": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+      "bytes": 14766
+    },
+    {
+      "path": "q2/tokenizer_config.json",
+      "sha256": "1ecd24562357985c2145c6ecdae91ecdb9cc397eafc125d945921a65e3420248",
+      "bytes": 7243
+    },
+    {
+      "path": "q2/video_preprocessor_config.json",
+      "sha256": "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a",
+      "bytes": 471
+    },
+    {
       "path": "q2-xs/config.json",
-      "sha256": "fffb13bbc2a6a4891197abf32cf593452464ed95287240ee57d8ecdbeaa06f3c",
-      "bytes": 4165
+      "sha256": "e76582906a3e98ef5d01a6c5c846338e071dd11869d36bed3ffef89a3562e13f",
+      "bytes": 4167
     },
     {
       "path": "q2-xs/encoding_qwen4.py",
@@ -241,8 +324,8 @@
     },
     {
       "path": "q2-xs/frank_manifest.json",
-      "sha256": "1e51ab3edde5471df9f86304435feb63d489be93327fb26a43ff3282aa23fc8a",
-      "bytes": 17447
+      "sha256": "4caec3cba0749a32819241f65ec5f7259804da957a7bcf28537ca36f55e2f882",
+      "bytes": 25750
     },
     {
       "path": "q2-xs/generation_config.json",
@@ -251,8 +334,8 @@
     },
     {
       "path": "q2-xs/model.frk1",
-      "sha256": "e9e96101fcaf7a17b666b06315e2a02f37e8bdee4e15928e27a67e31f6054548",
-      "bytes": 22068306176
+      "sha256": "82911d2105e83513639a3d14ae804c9425f31dbc658eb4201bd0fb9539416554",
+      "bytes": 19874630912
     },
     {
       "path": "q2-xs/preprocessor_config.json",
@@ -273,11 +356,6 @@
       "path": "q2-xs/tokenization_qwen4.py",
       "sha256": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
       "bytes": 14766
-    },
-    {
-      "path": "q2-xs/tokenizer.json",
-      "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
-      "bytes": 13305274
     },
     {
       "path": "q2-xs/tokenizer_config.json",
@@ -301,9 +379,9 @@
     },
     {
       "path": "assets/qwen4_35b_a3b_pareto.png",
-      "sha256": "2aaa0d8f763f6fa00a94c39a2f17c47964d40288f2383cb718a9a76bc9341057",
-      "bytes": 391424
+      "sha256": "a015333a2a4b77cc6ffd13872f468096e1d9675969dfce34a2cee95bd84a5e0c",
+      "bytes": 376919
     }
   ],
-  "created_utc": "2027-01-01T10:47:09Z"
+  "created_utc": "2027-01-01T13:54:01Z"
 }

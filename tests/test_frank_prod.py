@@ -2269,13 +2269,12 @@ class TestMarlinPTXAndLinearSVDCompensator:
         assert q4_ladder["24GB"].offload_engram_ple is True
         assert q4_ladder["24GB"].ple_gpu_gib == 0.0
         assert q4_ladder["24GB"].ple_host_gib > 9.0
-        assert q4_ladder["16GB"].artifact_name == "q2-xs"
+        assert q4_ladder["16GB"].artifact_name == "compact"
         assert q4_ladder["16GB"].offload_engram_ple is True
-        assert q4_ladder["16GB"].offload_vision is False
         assert q4_ladder["16GB"].offload_embed_tokens is False
         assert q4_ladder["12GB"].artifact_name == "q2-xs"
-        assert q4_ladder["12GB"].offload_vision is True
-        assert q4_ladder["12GB"].offload_embed_tokens is True
+        assert q4_ladder["12GB"].offload_vision is False
+        assert q4_ladder["12GB"].offload_embed_tokens is False
         assert q4_ladder["24GB"].achieved_ctx >= 65536
         assert q4_ladder["24GB"].max_ctx_manifold >= 262144  # >=256k max context on 24GB via PLE offload + ManifoldKV!
         assert q4_ladder["48GB"].quality_score >= q4_ladder["32GB"].quality_score >= q4_ladder["24GB"].quality_score
@@ -3903,7 +3902,7 @@ class TestM3RuntimeIntegrationAndArchLoaders:
             tie_word_embeddings=False,
         )
         moe_m = MixtralForCausalLM(moe_cfg).to(torch.float32).eval()
-        for preset_name, expected_n16_set in (("q2", {32, 34, 36}), ("q2-xs", {28})):
+        for preset_name, expected_n16_set in (("q2", {32, 34, 36}), ("q2-xs", {24, 28})):
             out_m = tmp_path / f"moe_{preset_name}"
             rep_m = quantize_hf_model(
                 moe_m,

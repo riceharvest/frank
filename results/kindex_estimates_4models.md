@@ -5,10 +5,11 @@ Snapshot source: `/home/dario/.gemini/antigravity-cli/brain/67130376-b474-42e6-9
 | Model | Tier | no_emb (GB) | bpw | KL (mnat) | dPPL (%) | Est. KaiBrix | 95% Band | Nearest Pareto Leader |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- | :--- |
 | Qwen4-35B-A3B | `nl/` | 21.32 | 4.76 | 35.6 | -0.23% | **94.9** | [92.3, 97.6] | Honkware/Qwen4-35B-A3B-exl3-HQ-5.00bpw (21.42G -> 95.1) |
-| Qwen4-35B-A3B | `compact/` | 15.81 | 3.98 | - | - | **89.8** | [87.2, 92.4] | spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.50bpw (15.95G -> 89.9) |
-| Qwen4-35B-A3B | `q2-xs/` | 10.77 | 3.11 | - | - | **63.5** | [60.2, 66.9] | Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-12GB (10.26G -> 59.1) |
+| Qwen4-35B-A3B | `compact/` | 14.25 | 3.60 | - | - | **84.2** | [81.5, 86.8] | beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw (14.12G -> 82.1) |
+| Qwen4-35B-A3B | `q2/` | 12.02 | 3.28 | - | - | **71.3** | [67.9, 74.8] | kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ · Q2_K_S (11.97G -> 71.2) |
+| Qwen4-35B-A3B | `q2-xs/` | 8.58 | 2.80 | - | - | **45.6** | [43.1, 48.2] | kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ · IQ2_XXS (7.97G -> 36.3) |
 | Muse-Glimmer-1.5-30B | `nl/` | 17.17 | 6.33 | 8.2 | +0.32% | **99.2** | [95.7, 100.0] | spiritbuun/Muse-Glimmer-1.5-30B-EXL3-KFC-5.10bpw (17.09G -> 99.3) |
-| Muse-Glimmer-1.5-30B | `compact/` | 13.33 | 5.30 | - | - | **94.1** | [90.8, 97.5] | felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw (13.32G -> 94.1) |
+| Muse-Glimmer-1.5-30B | `compact/` | 13.28 | 4.05 | - | - | **94.0** | [90.7, 97.3] | felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw (13.32G -> 94.1) |
 | Muse-Glimmer-1.5-30B | `q2/` | 10.40 | 3.28 | - | - | **84.7** | [81.4, 88.1] | Honkware/Muse-Glimmer-1.5-30B-exl3-3.0bpw (10.46G -> 84.9) |
 | Muse-Glimmer-1.5-30B | `q2-xs/` | 6.91 | 2.22 | - | - | **49.7** | [46.3, 53.0] | florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt · 2.00bpw-Attn2.50 (7.34G -> 54.4) |
 | Inkling-2-Mini | `nl/` | 15.29 | 5.11 | - | - | **98.2** | [95.2, 100.0] | unsloth/Inkling-2-Mini-GGUF · UD-IQ4_XS (15.23G -> 98.2) |
@@ -17,7 +18,8 @@ Snapshot source: `/home/dario/.gemini/antigravity-cli/brain/67130376-b474-42e6-9
 | Inkling-2-Mini | `q2-xs/` | 6.99 | 2.25 | - | - | **82.6** | [79.5, 85.7] | kaitchup/Inkling-2-Mini-chimachima-kaiPTQ · Q2_K_XXS (6.24G -> 74.9) |
 | Mistral 5 Nano | `nl/` | 58.12 | 5.03 | - | - | **99.2** | [96.2, 100.0] | ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF · MXFP4 (52.51G -> 99.2) |
 | Mistral 5 Nano | `compact/` | 36.51 | 3.03 | - | - | **92.7** | [89.7, 95.7] | turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 · sc_3.12bpw (37.30G -> 94.5) |
-| Mistral 5 Nano | `q2-xs/` | 27.11 | 2.28 | - | - | **83.2** | [80.2, 86.2] | agentionai/NemoChonk-Nano-95B-A7B-Preview-Gyro-GGUF · M-Fast (26.75G -> 83.2) |
+| Mistral 5 Nano | `q2/` | 24.46 | 2.06 | - | - | **60.3** | [57.3, 63.3] | Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-1.75bpw (24.25G -> 56.1) |
+| Mistral 5 Nano | `q2-xs/` | 20.98 | 1.79 | - | - | **31.4** | [28.4, 34.5] | Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-1.75bpw (24.25G -> 56.1) |
 
 ## Key KIndex Pareto Anchors
 

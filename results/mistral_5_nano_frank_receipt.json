@@ -70,33 +70,66 @@
       }
     },
     {
+      "tier": "q2",
+      "preset": "q2",
+      "laws_verified": true,
+      "byte_accounting": {
+        "total_counted_bytes": 25839251456,
+        "weight_payload_bytes": 25447428542,
+        "scale_bytes": 385425408,
+        "meta_blob_bytes": 2097152,
+        "padding_bytes": 106050,
+        "logical_params": 100162354911,
+        "effective_bpw": 2.0638,
+        "payload_plus_scales_bpw": 2.0633,
+        "bf16_baseline_bytes": 200324709822,
+        "compression_ratio_vs_bf16": 7.7527
+      },
+      "kindex_estimate": {
+        "model_slug": "mistral-5-nano",
+        "effective_bpw": 2.0638,
+        "no_emb_gb": 24.463,
+        "score": 60.3,
+        "est_lo": 57.3,
+        "est_hi": 63.3,
+        "size_curve_score": 60.3,
+        "distortion_curve_score": null,
+        "nearest_pareto_label": "Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-1.75bpw",
+        "nearest_pareto_gb": 24.25,
+        "nearest_pareto_score": 56.1,
+        "delta_vs_pareto_at_size": 0.0,
+        "kl_mnat": null,
+        "delta_ppl_pct": null
+      }
+    },
+    {
       "tier": "q2-xs",
       "preset": "q2-xs",
       "laws_verified": true,
       "byte_accounting": {
-        "total_counted_bytes": 28487626752,
-        "weight_payload_bytes": 28108510142,
-        "scale_bytes": 372720044,
+        "total_counted_bytes": 22358745088,
+        "weight_payload_bytes": 21959995838,
+        "scale_bytes": 392348672,
         "meta_blob_bytes": 2097152,
-        "padding_bytes": 105110,
+        "padding_bytes": 109122,
         "logical_params": 100162354911,
-        "effective_bpw": 2.2753,
-        "payload_plus_scales_bpw": 2.2748,
+        "effective_bpw": 1.7858,
+        "payload_plus_scales_bpw": 1.7853,
         "bf16_baseline_bytes": 200324709822,
-        "compression_ratio_vs_bf16": 7.032
+        "compression_ratio_vs_bf16": 8.9596
       },
       "kindex_estimate": {
         "model_slug": "mistral-5-nano",
-        "effective_bpw": 2.2753,
-        "no_emb_gb": 27.112,
-        "score": 83.22,
-        "est_lo": 80.22,
-        "est_hi": 86.23,
-        "size_curve_score": 83.22,
+        "effective_bpw": 1.7858,
+        "no_emb_gb": 20.983,
+        "score": 31.45,
+        "est_lo": 28.44,
+        "est_hi": 34.45,
+        "size_curve_score": 31.45,
         "distortion_curve_score": null,
-        "nearest_pareto_label": "agentionai/NemoChonk-Nano-95B-A7B-Preview-Gyro-GGUF \u00b7 M-Fast",
-        "nearest_pareto_gb": 26.75,
-        "nearest_pareto_score": 83.2,
+        "nearest_pareto_label": "Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-1.75bpw",
+        "nearest_pareto_gb": 24.25,
+        "nearest_pareto_score": 56.1,
         "delta_vs_pareto_at_size": 0.0,
         "kl_mnat": null,
         "delta_ppl_pct": null
@@ -155,35 +188,45 @@
       "bytes": 33528416
     },
     {
+      "path": "q2/config.json",
+      "sha256": "f345c89298b0ef0fe02e4038c78af2741847944a28c94d20db7bfc8828e2ca3c",
+      "bytes": 8538
+    },
+    {
+      "path": "q2/frank_manifest.json",
+      "sha256": "337278bb45a66d001a9ed7681522d5dc3a6b914653340ca29982c63e49006fc3",
+      "bytes": 6798
+    },
+    {
+      "path": "q2/model.frk1",
+      "sha256": "3b8251ea50102bd805e256e6b68036506f9c539592be8e91b0b1c233986b652f",
+      "bytes": 25839251456
+    },
+    {
       "path": "q2-xs/config.json",
       "sha256": "205928fd89262b53277a439e60731db0199b2951a6c8fab223679de49811a134",
       "bytes": 8541
     },
     {
       "path": "q2-xs/frank_manifest.json",
-      "sha256": "99f87f49b3043836382d767c53d232fafcc4cee5871e80f8133c371d30594c27",
-      "bytes": 5300
+      "sha256": "76ae32eb608b5622a00701842c2f363e9ab26c8c4391589491480837568a89d2",
+      "bytes": 6816
     },
     {
       "path": "q2-xs/model.frk1",
-      "sha256": "17ff18ff089075c4b3761e2043dbd9222be02f58106d9957d114154dd42cd589",
-      "bytes": 28487626752
-    },
-    {
-      "path": "q2-xs/params.json",
-      "sha256": "71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297",
-      "bytes": 3908
-    },
-    {
-      "path": "q2-xs/tekken.json",
-      "sha256": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c",
-      "bytes": 33528416
+      "sha256": "b77aaa02491d997ea7e2b922b658f584a62624ca6590672da5ff3086c3b8d601",
+      "bytes": 22358745088
     },
     {
       "path": "assets/mistral_5_nano_pareto.png",
-      "sha256": "1fd385e870971881eb521108753c1021a03abe123646b1ec75426eb2f72ccf40",
-      "bytes": 368230
+      "sha256": "3c6ce52e7b9fc5fe55a027dc8ceb977c53300789f6e59211abcb726eb51aa08b",
+      "bytes": 390412
+    },
+    {
+      "path": "config.json",
+      "sha256": "d3fdbd48a45dce91d224c3fd0e4ac543b21d0c9c0f79f7909a38823c1786754a",
+      "bytes": 8703
     }
   ],
-  "created_utc": "2027-01-01T10:47:17Z"
+  "created_utc": "2027-01-01T12:17:26Z"
 }

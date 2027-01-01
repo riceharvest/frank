@@ -698,3 +698,38 @@ def test_multitier_single_pass_mistral_mxfp4_and_inkling_nvfp4(tmp_path: Path):
         assert insp["sha256_verified"] is True and insp["all_6_laws_verified"] is True
 
 
+def test_async_prefetch_iterator_slow_consumer_no_deadlock():
+    """Adversarial regression test: _AsyncPrefetchIterator must never drop its sentinel
+    or deadlock when the consumer takes >1.0s on the penultimate item while maxsize=1 is full.
+    """
+    import threading
+    import time
+    from frank.hf_quantize import _AsyncPrefetchIterator
+
+    results: list[int] = []
+    done = threading.Event()
+
+    def _consume() -> None:
+        it = _AsyncPrefetchIterator([0, 1, 2], lambda x: x * 10, enabled=True)
+        for item, val in it:
+            if item == 1:
+                time.sleep(1.25)
+            results.append(val)
+        done.set()
+
+    th = threading.Thread(target=_consume, daemon=True)
+    th.start()
+    assert done.wait(timeout=4.0), "_AsyncPrefetchIterator deadlocked on slow penultimate consumer!"
+    assert results == [0, 10, 20]
+
+    # Early break must also stop producer thread cleanly without hanging
+    it2 = _AsyncPrefetchIterator(list(range(10)), lambda x: x, enabled=True)
+    seen = []
+    for item, val in it2:
+        seen.append(val)
+        if item == 0:
+            break
+    assert seen == [0]
+
+
+

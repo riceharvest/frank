@@ -286,6 +286,8 @@ QUANTIZE_PRESETS: Dict[str, Dict[str, Any]] = {
         "lm_head_policy": _COMPACT_DEFAULTS.lm_head_policy,
         "default_calib_mode": _COMPACT_DEFAULTS.fallback_calib_mode,
         "allow_cold_mode_c": True,
+        "quantize_embed_tokens": True,
+        "quantize_vision_linears": True,
         "forward_kl_damping": _COMPACT_DEFAULTS.forward_kl_damping,
         "loop_core_sensitivity_multiplier": _COMPACT_DEFAULTS.loop_core_sensitivity_multiplier,
         "clip_percentiles": _COMPACT_DEFAULTS.clip_percentiles,
@@ -333,17 +335,17 @@ QUANTIZE_PRESETS: Dict[str, Dict[str, Any]] = {
         "clip_percentiles": _Q2_DEFAULTS.clip_percentiles,
     },
     "q2-xs": {
-        "description": "Q2-XS ultra-low pure-VRAM tier (~1.50-1.75 bpw, Mode-C 0x3600 n16=28 MoE / n16=24 dense): NVFP4 attn/edge-dense + SVH RMSNorm folding + SVD-32/16 + no_mode_c_tail lm_head + quantized embed/vision, fitting 25-30B into 8 GB and 95B into 32 GB IN VRAM",
+        "description": "Q2-XS ultra-low pure-VRAM tier (~1.50-1.65 bpw, Mode-C 0x3600 n16=24 MoE / n16=24 dense): NVFP4 attn/shared/edge + SVH RMSNorm folding + SVD-32/16 + zipf_compact lm_head + quantized embed/vision, fitting 25-35B into 8 GB and 95B into 24 GB IN VRAM",
         "base_mode": FrankMode.MODE_N_NVFP4,
         "attn_precision": "nvfp4",
         "cold_moe_mode": "mode_c",
-        "cold_mode_c_n16": 28,
+        "cold_mode_c_n16": 24,
         "dense_mode_c_n16": 24,
         "compact_nvfp4_layers": 0,
         "protect_edge_mlp_mxfp6": False,
         "elevate_down_proj_fisher": False,
         "default_compensator_rank": 32,
-        "lm_head_policy": _Q2_DEFAULTS.lm_head_policy,
+        "lm_head_policy": "zipf_compact",
         "default_calib_mode": _Q2_DEFAULTS.fallback_calib_mode,
         "allow_cold_mode_c": True,
         "quantize_embed_tokens": True,
@@ -1693,10 +1695,12 @@ class _AsyncPrefetchIterator:
                 except queue.Full:
                     continue
         finally:
-            try:
-                self._q.put(self._sentinel, timeout=1.0)
-            except queue.Full:
-                pass
+            while not self._stop.is_set():
+                try:
+                    self._q.put(self._sentinel, timeout=0.05)
+                    break
+                except queue.Full:
+                    continue
 
     def __iter__(self) -> Iterator[Tuple[Any, Any]]:
         if not self._enabled:
@@ -2839,7 +2843,7 @@ def quantize_hf_model(
                 and (mixed_rate_bpw is None)
                 and (cold_mode_c_n16 is None)
             )
-            default_q2_bpw = 1.75 if preset_name == "q2-xs" else 2.125
+            default_q2_bpw = 1.50 if preset_name == "q2-xs" else 2.00
             eff_nvfp4_layers_mra = (
                 compact_nvfp4_k
                 if preset_name is not None
@@ -3241,8 +3245,8 @@ def quantize_hf_model(
                 and (
                     (lidx_cur in edge_mlp_layer_indices)
                     or (pname in elevated_down_proj_weights)
-                    or (protect_spine and _is_layer0_moe_gate_or_up(pname))
-                    or _is_shared_expert(mod_name)
+                    or (protect_spine and preset_name != "q2-xs" and _is_layer0_moe_gate_or_up(pname))
+                    or (_is_shared_expert(mod_name) and preset_name != "q2-xs")
                 )
             ):
                 eff_mode = FrankMode.FP8_BLK128 if use_marlin_fp8_elevation else FrankMode.MODE_M_MXFP6_H32
@@ -5602,7 +5606,7 @@ def quantize_hf_model_streaming(
                 and (mixed_rate_bpw is None)
                 and (cold_mode_c_n16 is None)
             )
-            default_q2_bpw = 1.75 if preset_name == "q2-xs" else 2.125
+            default_q2_bpw = 1.50 if preset_name == "q2-xs" else 2.00
             eff_nvfp4_layers_mra = (
                 compact_nvfp4_k
                 if preset_name is not None
@@ -6061,8 +6065,8 @@ def quantize_hf_model_streaming(
                 pname, w.to(torch.float32 if w.dtype == torch.float32 else dtype), role="hyper_conn_bf16_protected"
             )
 
-        # 3c. MoE shared_expert
-        if _is_shared_expert(pname) and w.ndim == 2 and protect_spine:
+        # 3c. MoE shared_expert (NVFP4 under ultra-low q2-xs so 35B->8GB and 95B->24GB fit pure-VRAM)
+        if _is_shared_expert(pname) and w.ndim == 2 and protect_spine and preset_name != "q2-xs":
             if pname in unit_fp8_pt and pname not in absorbed_set:
                 orig_fp8, orig_sc_inv, orig_blk = unit_fp8_pt[pname]
                 return make_fp8_block_frk1_record(
@@ -6242,7 +6246,7 @@ def quantize_hf_model_streaming(
             ):
                 if lidx_cur in edge_mlp_layer_indices:
                     eff_mode = FrankMode.FP8_BLK128 if use_marlin_fp8_edge else FrankMode.MODE_M_MXFP6_H32
-                elif (protect_spine and _is_layer0_moe_gate_or_up(pname)) or _is_shared_expert(mod_name):
+                elif (protect_spine and preset_name != "q2-xs" and _is_layer0_moe_gate_or_up(pname)) or (_is_shared_expert(mod_name) and preset_name != "q2-xs"):
                     eff_mode = FrankMode.FP8_BLK128 if use_marlin_fp8_edge else FrankMode.MODE_M_MXFP6_H32
                 elif pname in elevated_down_proj_weights:
                     if use_marlin_fp8_elevation:
@@ -6784,7 +6788,7 @@ def quantize_hf_model_streaming(
             )
             if is_untied_emb or is_vis_lin:
                 if is_untied_emb and (not arch.is_moe) and preset_name == "q2-xs" and int(max_batch_m) < 32:
-                    mc_emb = quantize_mode_c(w.to(device=dev, dtype=torch.float32), n16=28)
+                    mc_emb = quantize_mode_c(_to_dev_pinned(w, dev), n16=28)
                     rec_emb = to_frk1_record(pname, mc_emb)
                     rec_emb.extra_meta["role"] = "dense_mlp_mode_c"
                     layer_specs.append(
@@ -6805,7 +6809,7 @@ def quantize_hf_model_streaming(
                     return rec_emb
                 gid_aux = name_to_gid.get(pname, 0) if is_vis_lin else 0
                 sg_aux = group_s_global.get(gid_aux, None)
-                qt_q2_aux = quantize_nvfp4(w.to(device=dev, dtype=torch.float32), s_global=sg_aux, fusion_group=gid_aux)
+                qt_q2_aux = quantize_nvfp4(_to_dev_pinned(w, dev), s_global=sg_aux, fusion_group=gid_aux)
                 qt_q2_aux = NVFP4Tensor(
                     w_packed=qt_q2_aux.w_packed.cpu(),
                     w_scales=qt_q2_aux.w_scales.cpu(),
@@ -7767,18 +7771,26 @@ def quantize_hf_model_streaming(
             safe_gamma = torch.where(eff_gamma.abs() > 1e-6, eff_gamma, torch.ones_like(eff_gamma))
             h_unit = h_bf16 / safe_gamma.unsqueeze(0)
             if isinstance(lm_obj, ZipfMCKPVocab):
-                lm_w_q = lm_obj.dequantize(dtype=torch.float32)
+                # In streaming mode, h_unit = h_bf16 / eff_gamma so h_unit * eff_gamma == h_bf16
+                # identically (initial KL == 0.0). Skip 5+ GB CPU lm_head dequantization on large vocabs.
+                lm_numel = int(lm_obj.shape[0]) * int(lm_obj.shape[1])
+                if lm_numel > 64_000_000:
+                    lm_w_q = None
+                else:
+                    lm_w_q = lm_obj.dequantize(dtype=torch.float32)
             else:
                 from .zipf_mckp import _dequantize_signed_e4m3_rows
 
                 bmap = {b.name: b.tensor for b in lm_obj.blobs}
-                lm_w_q = _dequantize_signed_e4m3_rows(bmap["w_fp8"], bmap["w_scales"])
-            # For large vocab (e.g. V>=100K, >5 GB FP32), avoid multi-minute CPU matmuls;
-            # run on GPU if enough VRAM or cap polish_steps when CPU-bound.
-            polish_dev = dev if (_is_accel(dev) and lm_w_q.numel() * 4 < 6_000_000_000) else torch.device("cpu")
-            eff_polish_steps = int(polish_steps)
-            if polish_dev.type == "cpu" and lm_w_q.numel() > 200_000_000:
+                lm_w_q = None if int(bmap["w_fp8"].numel()) > 64_000_000 else _dequantize_signed_e4m3_rows(bmap["w_fp8"], bmap["w_scales"])
+            if lm_w_q is None:
+                polish_dev = torch.device("cpu")
                 eff_polish_steps = 0
+            else:
+                polish_dev = dev if (_is_accel(dev) and lm_w_q.numel() * 4 < 6_000_000_000) else torch.device("cpu")
+                eff_polish_steps = int(polish_steps)
+                if polish_dev.type == "cpu" and lm_w_q.numel() > 200_000_000:
+                    eff_polish_steps = 0
             if eff_polish_steps > 0:
                 eos_ids, tool_ids = _extract_tool_and_eos_ids(config, tokenizer, int(lm_w_q.shape[0]))
                 h_unit_p = h_unit.to(polish_dev)
@@ -7854,8 +7866,6 @@ def quantize_hf_model_streaming(
             grp_params.clear()
             grp_fp8_pt.clear()
             del grp_params, grp_fp8_pt, nl_group_sg
-            gc.collect()
-            _empty_accel_cache(dev)
 
         rem_non_layer_single = [pn for pn in rem_non_layer if pn not in handled_fused_non_layer]
         # Group small non-layer tensors (vision norms/biases/projections, etc.) into <=128 MiB batches
@@ -8479,7 +8489,7 @@ def quantize_hf_model_multi_tier(
                 ranked_moe = sorted(((sc, li) for li, sc in moe_3d_scores.items() if li not in prom_moe), reverse=True)
                 for _, li in ranked_moe[:rem_slots]:
                     prom_moe.add(li)
-        elif protect_spine:
+        elif protect_spine and preset_name != "q2-xs":
             prom_moe.add(0)
 
         elev_down: set[str] = set()
@@ -8911,7 +8921,7 @@ def quantize_hf_model_multi_tier(
             dedup_cache[dkey] = obj
             return obj, []
 
-        if _is_shared_expert(pname) and w.ndim == 2 and st["protect_spine"]:
+        if _is_shared_expert(pname) and w.ndim == 2 and st["protect_spine"] and st["preset_name"] != "q2-xs":
             dkey = (pname, "shared_expert_spine")
             if dkey in dedup_cache:
                 st["dedup_hits"] += 1
@@ -8949,7 +8959,8 @@ def quantize_hf_model_multi_tier(
                         t1_sz = min(v - t0_sz, min(32768, v // 2))
                         t1_mode = "nvfp4" if q_mode == FrankMode.MODE_N_NVFP4 else "int4"
                         t2_n16 = 48
-                    lm_src = w.cpu() if w.numel() > 250_000_000 else w.to(device=dev)
+                    lm_bytes = int(w.numel()) * max(2, int(w.element_size()))
+                    lm_src = _to_dev_pinned(w, dev) if (_is_accel(dev) and lm_bytes <= 4_500_000_000) else w.cpu()
                     lm_q = quantize_zipf_mckp_vocab(
                         lm_src,
                         tier0_size=t0_sz,
@@ -9231,7 +9242,7 @@ def quantize_hf_model_multi_tier(
                 )
                 if lidx_cur in st["edge_set"]:
                     eff_mode = FrankMode.FP8_BLK128 if use_marlin_fp8_edge else FrankMode.MODE_M_MXFP6_H32
-                elif (st["protect_spine"] and _is_layer0_moe_gate_or_up(pname)) or _is_shared_expert(mod_name):
+                elif (st["protect_spine"] and st["preset_name"] != "q2-xs" and _is_layer0_moe_gate_or_up(pname)) or (_is_shared_expert(mod_name) and st["preset_name"] != "q2-xs"):
                     eff_mode = FrankMode.FP8_BLK128 if use_marlin_fp8_edge else FrankMode.MODE_M_MXFP6_H32
                 elif pname in st["elev_down"]:
                     eff_mode = FrankMode.FP8_BLK128 if st["use_marlin_fp8_elev"] else FrankMode.MODE_M_MXFP6_H32
@@ -9470,7 +9481,7 @@ def quantize_hf_model_multi_tier(
                     qt_q2_aux = dedup_cache[dkey]
                 else:
                     st["dedup_misses"] += 1
-                    qt_d = quantize_nvfp4(w.to(device=dev, dtype=torch.float32), s_global=sg_aux, fusion_group=gid_aux)
+                    qt_d = quantize_nvfp4(_to_dev_pinned(w, dev), s_global=sg_aux, fusion_group=gid_aux)
                     qt_q2_aux = NVFP4Tensor(
                         w_packed=qt_d.w_packed.cpu(),
                         w_scales=qt_d.w_scales.cpu(),
@@ -9825,8 +9836,6 @@ def quantize_hf_model_multi_tier(
             grp_params.clear()
             grp_fp8_pt.clear()
             del grp_dedup, grp_params, grp_fp8_pt, nl_group_sg
-            gc.collect()
-            _empty_accel_cache(dev)
 
         rem_nl_mt = [pn for pn in non_layer_keys if pn not in handled_fused_mt]
         mt_nl_batches: List[List[str]] = []
@@ -9850,8 +9859,13 @@ def quantize_hf_model_multi_tier(
         if cur_b:
             mt_nl_batches.append(cur_b)
         non_layer_stream = _AsyncPrefetchIterator(mt_nl_batches, lambda bk: _load_unit(bk), enabled=_enable_prefetch)
-        for batch_keys, (u_params, u_fp8_pt) in non_layer_stream:
+        for _nl_bi, (batch_keys, (u_params, u_fp8_pt)) in enumerate(non_layer_stream):
             big_b = False
+            if verbose and (_nl_bi == 0 or (_nl_bi + 1) % 32 == 0 or _nl_bi == len(mt_nl_batches) - 1):
+                print(
+                    f"  [multi-tier non-layer {_nl_bi+1}/{len(mt_nl_batches)} ({batch_keys[0]})] elapsed={time.perf_counter()-t_start:.1f}s",
+                    flush=True,
+                )
             for pname in batch_keys:
                 if pname not in u_params:
                     continue
@@ -9888,6 +9902,11 @@ def quantize_hf_model_multi_tier(
         import shutil
 
         for st in tier_states:
+            if verbose:
+                print(
+                    f"  [multi-tier finalizing {st['tier_label']}] elapsed={time.perf_counter()-t_start:.1f}s",
+                    flush=True,
+                )
             domain_spec = DomainPrecisionSpec(
                 gdn_state_dtype="fp8_ef" if arch.is_hybrid_gdn else "bf16",
                 gdn_state_error_feedback=True,

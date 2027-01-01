@@ -97,7 +97,7 @@ CATALOG_SPECS: Dict[str, Dict[str, Any]] = {
         },
         "tags": ["moe", "looped-transformer", "inkling2", "nvfp4", "mode-c", "marlin", "xe-serve"],
         "asset_filename": "inkling2_mini_pareto.png",
-        "extra_assets": [],
+        "extra_assets": ["fig_inkling_2_mini_ladder_card.png"],
     },
     "muse-glimmer-30b": {
         "repo_id": "darioooooo0o/Muse-Glimmer-1.5-30B-Frank",
@@ -119,7 +119,7 @@ CATALOG_SPECS: Dict[str, Dict[str, Any]] = {
         },
         "tags": ["dense", "vision-language", "nvfp4", "fp8", "mode-c", "svd-compensator", "marlin", "xe-serve"],
         "asset_filename": "muse_glimmer_30b_pareto.png",
-        "extra_assets": ["fig_muse_30b_showcase.png", "fig_muse_30b_microbenches_vs_parts.png"],
+        "extra_assets": ["fig_muse_30b_ladder_card.png", "fig_muse_30b_showcase.png", "fig_muse_30b_microbenches_vs_parts.png"],
     },
     "qwen4-35b-a3b": {
         "repo_id": "darioooooo0o/Qwen4-35B-A3B-Frank",
@@ -141,7 +141,7 @@ CATALOG_SPECS: Dict[str, Dict[str, Any]] = {
         },
         "tags": ["moe", "hybrid-gdn", "qsa", "gaterq", "nvfp4", "mode-c", "marlin", "xe-serve"],
         "asset_filename": "qwen4_35b_a3b_pareto.png",
-        "extra_assets": ["fig_qwen4_35b_showcase.png", "fig_qwen4_35b_microbenches_vs_parts.png"],
+        "extra_assets": ["fig_qwen4_35b_ladder_card.png", "fig_qwen4_35b_showcase.png", "fig_qwen4_35b_microbenches_vs_parts.png"],
     },
     "mistral-5-nano": {
         "repo_id": "darioooooo0o/Mistral-5-Nano-Frank",
@@ -165,7 +165,7 @@ CATALOG_SPECS: Dict[str, Dict[str, Any]] = {
         },
         "tags": ["moe", "nemochonk", "mistral-5-nano", "gdp", "dsa", "nvfp4", "mode-c", "xe-serve"],
         "asset_filename": "mistral_5_nano_pareto.png",
-        "extra_assets": [],
+        "extra_assets": ["fig_mistral_5_nano_ladder_card.png"],
     },
 }
 
@@ -414,62 +414,82 @@ def render_pareto_asset(
             s = f"STQ-Basalt {s}" if "stq" not in s.lower() else s
         return s[:22]
 
-    anchor_indices = sorted({0, len(curve.pareto) // 3, (2 * len(curve.pareto)) // 3, len(curve.pareto) - 1})
-    for idx in anchor_indices:
-        c = curve.pareto[idx]
-        ax.annotate(
-            f"{_short_lbl(c.label)}\n({c.no_emb_gb:.1f}G={c.score:.1f})",
-            (c.no_emb_gb, c.score),
-            xytext=(6, -14),
-            textcoords="offset points",
-            fontsize=7.4,
-            color=SLATE,
-            ha="left",
-            va="top",
-        )
+    # Plot Frank tiers (`nl`, `compact`, `q2`, `q2-xs`) with strictly non-overlapping leader callouts
+    frank_pts = [
+        (tname, float(tiers_data[tname]["kindex_estimate"]["no_emb_gb"]), float(tiers_data[tname]["kindex_estimate"]["score"]))
+        for tname in ALL_TIERS
+        if tname in tiers_data
+    ]
+    x_min_pad = max(1.5, min(float(px.min()), min(x for _, x, _ in frank_pts)) * 0.85)
+    x_max_pad = max(float(px.max()), max(x for _, x, _ in frank_pts)) * 1.14
+    y_min_pad = max(15.0, min(float(py.min()), min(y for _, _, y in frank_pts)) - 9.0)
+    y_max_pad = 107.0
 
-    # Plot Frank tiers (`nl`, `compact`, `q2`, `q2-xs`)
+    # Only annotate the left extreme Pareto endpoint when not close to any Frank dot
+    for idx in (0,):
+        c = curve.pareto[idx]
+        too_close = any(
+            abs(c.no_emb_gb - fx) / max(x_max_pad - x_min_pad, 1.0) < 0.14
+            and abs(c.score - fy) / max(y_max_pad - y_min_pad, 1.0) < 0.14
+            for _, fx, fy in frank_pts
+        )
+        if not too_close:
+            ax.annotate(
+                f"{_short_lbl(c.label)}\n({c.no_emb_gb:.1f}G={c.score:.1f})",
+                (c.no_emb_gb, c.score),
+                xytext=(8, 6),
+                textcoords="offset points",
+                fontsize=7.3,
+                color=SLATE,
+                ha="left",
+                va="bottom",
+            )
+
     tier_styles = {
-        "nl": ("Frank nl/ (Ceiling)", CYAN, "*", 260, (-12, 16), "right", "bottom"),
-        "compact": ("Frank compact/ (Mode-C)", EMERALD, "D", 130, (-12, -20), "right", "top"),
-        "q2": ("Frank q2/ (Pure-VRAM Q2)", AMBER, "s", 120, (12, 14), "left", "bottom"),
-        "q2-xs": ("Frank q2-xs/ (Ultra-Low VRAM)", VIOLET, "^", 130, (12, -18), "left", "top"),
+        "nl": ("Frank nl/", CYAN, "*", 250),
+        "compact": ("Frank compact/", EMERALD, "D", 130),
+        "q2": ("Frank q2/", AMBER, "s", 120),
+        "q2-xs": ("Frank q2-xs/", VIOLET, "^", 130),
     }
-    for tname, (tlbl, col, mk, sz, xyoff, ha_s, va_s) in tier_styles.items():
-        if tname not in tiers_data:
-            continue
+    # Place callouts in a guaranteed-disjoint staggered column on the right-lower / upper-left whitespace
+    # sorted descending by score so leader lines never cross and boxes never touch!
+    ranked_tiers = sorted(frank_pts, key=lambda tup: -tup[2])
+    y_slots = np.linspace(y_max_pad - 12.0, y_min_pad + 26.0, max(len(ranked_tiers), 2))
+    # Pick horizontal anchor in the open region (right side below curve, except top tier above-left)
+    for slot_i, (tname, gx, gy) in enumerate(ranked_tiers):
+        tlbl, col, mk, sz = tier_styles[tname]
         td = tiers_data[tname]
         ke = td["kindex_estimate"]
-        gx = float(ke["no_emb_gb"])
-        gy = float(ke["score"])
         ax.scatter([gx], [gy], s=sz, color=col, marker=mk, edgecolors=WHITE, lw=1.1, zorder=7, label=tlbl)
         ax.errorbar(
             [gx], [gy],
             yerr=[[max(0.0, gy - float(ke["est_lo"]))], [max(0.0, float(ke["est_hi"]) - gy)]],
             fmt="none", ecolor=col, elinewidth=1.4, capsize=4, zorder=6,
         )
+        tx = x_min_pad + 0.42 * (x_max_pad - x_min_pad) if slot_i == 0 and gx > (x_min_pad + 0.55 * (x_max_pad - x_min_pad)) else (x_min_pad + 0.58 * (x_max_pad - x_min_pad))
+        ty = float(y_slots[slot_i])
         ax.annotate(
-            f"{tlbl}\n{gx:.2f} GB · Est {gy:.1f} [{ke['est_lo']:.1f},{ke['est_hi']:.1f}]",
-            (gx, gy),
-            xytext=xyoff,
-            textcoords="offset points",
-            fontsize=7.8,
+            f"{tlbl} · {gx:.1f} GB · Est {gy:.1f}",
+            xy=(gx, gy),
+            xytext=(tx, ty),
+            textcoords="data",
+            fontsize=8.0,
             fontweight="bold",
             color=col,
-            ha=ha_s,
-            va=va_s,
-            bbox=dict(boxstyle="round,pad=0.22", fc="#081626", ec=col, lw=0.9),
+            ha="left",
+            va="center",
+            bbox=dict(boxstyle="round,pad=0.28", fc="#081626", ec=col, lw=1.0),
+            arrowprops=dict(arrowstyle="-|>", color=col, lw=1.1, shrinkA=2, shrinkB=5, connectionstyle="arc3,rad=0.06"),
             zorder=8,
         )
 
     ax.axhline(90.0, color=AMBER, ls=":", lw=1.1, alpha=0.8)
-    ax.text(xs_smooth.min() + 0.5, 90.6, "90.0 (Excellent)", color=AMBER, fontsize=7.8, fontweight="bold")
+    ax.text(x_min_pad + 0.02 * (x_max_pad - x_min_pad), 90.8, "90.0 (Excellent)", color=AMBER, fontsize=7.8, fontweight="bold")
     ax.set_xlabel("Core Weight Size (no_emb, GB, <- smaller)", color=WHITE, fontsize=10)
     ax.set_ylabel("KaiBrix / KIndex Quality Score (-> higher)", color=WHITE, fontsize=10)
     ax.set_title("Rate-Distortion Pareto vs KIndex Leaders", color=WHITE, fontsize=12, fontweight="bold", loc="left", pad=10)
-    x_max_pad = max(float(px.max()), max(float(tiers_data[t]["kindex_estimate"]["no_emb_gb"]) for t in tiers_data)) * 1.14
-    ax.set_xlim(max(1.5, float(px.min()) * 0.85), x_max_pad)
-    ax.set_ylim(max(25.0, float(py.min()) - 8.0), 106.5)
+    ax.set_xlim(x_min_pad, x_max_pad)
+    ax.set_ylim(y_min_pad, y_max_pad)
     ax.legend(loc="lower right", frameon=True, facecolor="#0B1322", edgecolor=BORDER, labelcolor=WHITE, fontsize=8.0)
 
     # Right panel: Tier Summary & Hardware Matrix
@@ -549,50 +569,68 @@ def _format_tier_picker_table(
     recipes: Sequence[VRAMTierRecipe],
     tiers_data: Mapping[str, Mapping[str, Any]],
 ) -> str:
-    spec = CATALOG_SPECS[model_key]
+    has_ple = any(float(r.ple_host_gib) > 0.0 for r in recipes)
+    size_col = "GPU VRAM / Disk (`model.frk1`)" if has_ple else "Weight Size (`model.frk1`)"
     lines = [
-        "| GPU VRAM | Recommended Tier | GPU Residency & Offloads | Context (Default / Max ManifoldKV) | Weight Size (`model.frk1`) | Expected Regime |",
+        f"| GPU VRAM | Recommended Tier | GPU Residency | Context (Default / Max ManifoldKV) | {size_col} | Expected Regime |",
         "| :---: | :--- | :--- | :--- | :---: | :--- |",
     ]
     max_vram = max((float(r.vram_gb) for r in recipes), default=32.0)
+    fallback_notes: List[str] = []
     for r in recipes:
         bracket = f"{int(r.vram_gb)} GB+" if (r.vram_gb >= max_vram and max_vram >= 32.0) else f"{int(r.vram_gb)} GB"
         if not r.feasible:
-            lines.append(f"| **{bracket}** | *(exceeds VRAM)* | — | — | — | — |")
             continue
+        is_offload_fallback = (r.cold_moe_cpu_offload_frac > 0.0) or (r.cpu_offload_layers > 0)
         art = r.artifact_name
         td = tiers_data.get(art, {})
         if td and td.get("byte_accounting"):
             frk1_gb = float(td["byte_accounting"]["total_counted_bytes"]) / 1e9
+            ple_gb = float(td.get("ple_bytes", 0)) / 1e9
+            gpu_gb = max(0.1, frk1_gb - ple_gb)
             dir_gb = float(td["disk_gb"])
-            if dir_gb - frk1_gb >= 0.10:
+            if has_ple and ple_gb > 0.1:
+                disk_s = f"`{gpu_gb:.2f} GB` GPU (`{frk1_gb:.2f} GB` w/ PLE)"
+            elif dir_gb - frk1_gb >= 0.10:
                 disk_s = f"`{frk1_gb:.2f} GB` (`{dir_gb:.2f} GB` dir)"
             else:
                 disk_s = f"`{frk1_gb:.2f} GB`"
             bpw_val = float(td["byte_accounting"]["effective_bpw"])
         else:
-            disk_s = "—"
+            disk_s = f"`{r.weights_gpu_gib:.2f} GiB`"
             bpw_val = float(r.effective_gpu_bpw)
-        offloads: List[str] = []
-        if r.offload_engram_ple and r.ple_host_gib > 0:
-            offloads.append(f"PLE host-mmap (`{r.ple_host_gib:.2f} GiB`, 0 B GPU)")
-        if r.offload_vision:
-            offloads.append("Vision offloaded (`--language-model-only`)")
-        if r.offload_embed_tokens:
-            offloads.append("`embed_tokens` on CPU")
-        if r.cold_moe_cpu_offload_frac > 0:
+
+        if is_offload_fallback:
             if model_key == "mistral-5-nano":
-                offloads.append(f"Hot MoE cache (`--expert-vram-slots {r.moe_cache_slots}` + host cold MoE)")
+                fallback_notes.append(
+                    f"**{bracket}** (`{art}/` + `--expert-vram-slots {r.moe_cache_slots} --moe-cpu-cold auto`)"
+                )
             else:
-                offloads.append(f"MoE cache `{int(round(r.moe_cache_frac * 100))}%` (`{r.moe_cache_slots}` slots)")
-        if r.cpu_offload_layers > 0:
-            offloads.append(f"`{r.cpu_offload_layers}` layers streamed from CPU")
-        off_s = ", ".join(offloads) if offloads else "100% GPU resident"
+                fallback_notes.append(
+                    f"**{bracket}** (`{art}/` + MoE cache `{int(round(r.moe_cache_frac * 100))}%` / `{r.moe_cache_slots}` slots)"
+                )
+            continue
+
+        residency: List[str] = []
+        if r.offload_engram_ple and r.ple_host_gib > 0:
+            residency.append(f"100% LM in-VRAM + host-mmap PLE (`{r.ple_host_gib:.2f} GiB`, 0 B GPU)")
+        if r.offload_vision:
+            residency.append("text-only (`--language-model-only`)")
+        if r.offload_embed_tokens:
+            residency.append("`embed_tokens` on CPU")
+        off_s = ", ".join(residency) if residency else "100% GPU resident"
         def_k = f"{r.achieved_ctx // 1024}K"
         max_k = f"{r.max_ctx_manifold // 1024}K"
         ctx_s = f"`{def_k}` (`{r.kv_cache_dtype}`) / `{max_k}` (`{r.max_ctx_manifold_kv_dtype}`)"
         lines.append(
             f"| **{bracket}** | **`{art}/`** (`{bpw_val:.2f} bpw`) | {off_s} | {ctx_s} | {disk_s} | `{r.serve_speed_tier}` |"
+        )
+    if fallback_notes:
+        lines.append("")
+        lines.append(
+            "> **Optional sub-VRAM hybrid MoE offload:** For GPUs smaller than the pure-VRAM tiers above, "
+            + ", ".join(fallback_notes)
+            + "."
         )
     return "\n".join(lines)
 
@@ -683,17 +721,18 @@ def render_model_card_readme(
     )
 
     # Block 2: Dynamic bracket heading & shipped-tier summary bullets
-    max_vram_hdr = max((float(r.vram_gb) for r in recipes), default=32.0)
-    if max_vram_hdr >= 64.0:
-        tier_picker_heading = "Which Tier Should I Pick? (`64+ / 48 / 32 / 24 / 16 / 12 GB`)"
-    else:
-        tier_picker_heading = "Which Tier Should I Pick? (`32+ / 24 / 16 / 12 / 8 GB`)"
+    pure_vram_recipes = [r for r in recipes if r.feasible and r.cold_moe_cpu_offload_frac == 0.0 and r.cpu_offload_layers == 0]
+    hdr_brackets = " / ".join(
+        f"{int(r.vram_gb)}+" if (i == 0 and r.vram_gb >= 32.0) else f"{int(r.vram_gb)}"
+        for i, r in enumerate(pure_vram_recipes)
+    )
+    tier_picker_heading = f"Which Tier Should I Pick? (`{hdr_brackets} GB` Pure-VRAM)"
 
     tier_role_notes = {
         "nl": "Verified quality ceiling (`NVFP4` + `FP8` attention/edge + full Law-5 spine + native `Zipf-MCKP` `lm_head`).",
-        "compact": "Calibrated downward tier (`Mode-C 0x3600` + protected layers + `SVH` norm folding) for mid-VRAM pure-GPU serving.",
-        "q2": "Hard-quantized pure-VRAM `Q2` tier (`Mode-C 0x3600` + `SVH` norm folding + quantized `embed_tokens`/vision) for `12 GB` all-GPU serving.",
-        "q2-xs": "Ultra-compact pure-VRAM `Q2-XS` tier (`Mode-C 0x3600` + quantized `embed_tokens`/vision), maximizing fit on `8–12 GB` (25–35B) and `32 GB` (95B).",
+        "compact": "Calibrated downward tier (`Mode-C 0x3600` + protected layers + `SVH` norm folding + quantized embed/vision) for mid-VRAM pure-GPU serving.",
+        "q2": "Hard-quantized pure-VRAM `Q2` tier (`Mode-C 0x3600` + `SVH` norm folding + quantized `embed_tokens`/vision) for 12 GB (25–35B) / 32 GB (95B) all-GPU serving.",
+        "q2-xs": "Ultra-compact pure-VRAM `Q2-XS` tier (`Mode-C 0x3600` `1.50 bpw` + quantized `embed_tokens`/vision), fitting 25–35B on 8 GB and 95B on 24 GB IN VRAM.",
     }
     shipped_bullets: List[str] = []
     for tname in ALL_TIERS:
@@ -702,13 +741,15 @@ def render_model_card_readme(
         td = tiers_data[tname]
         ba = td["byte_accounting"]
         frk1_gb = float(ba["total_counted_bytes"]) / 1e9
-        shipped_bullets.append(
-            f"- **`{tname}/` (`{td['preset']}` · `{ba['effective_bpw']:.2f} bpw` · `{frk1_gb:.2f} GB` `model.frk1`)**: "
-            f"{tier_role_notes.get(tname, '')}"
+        ple_gb = float(td.get("ple_bytes", 0)) / 1e9
+        sz_note = (
+            f"`{frk1_gb - ple_gb:.2f} GB` GPU + `{ple_gb:.2f} GB` host PLE (`{frk1_gb:.2f} GB` `model.frk1`)"
+            if ple_gb > 0.1
+            else f"`{frk1_gb:.2f} GB` `model.frk1`"
         )
-    if model_key == "qwen4-35b-a3b" and "compact" in tiers_data:
         shipped_bullets.append(
-            "- *Note:* `compact/` (`28.28 GB` w/ `9.84 GiB` host-mmap PLE, `15.81 GB` core) is also shipped for `20–24 GB` pure-VRAM users."
+            f"- **`{tname}/` (`{td['preset']}` · `{ba['effective_bpw']:.2f} bpw` · {sz_note})**: "
+            f"{tier_role_notes.get(tname, '')}"
         )
 
     # Block 4: Precision Layout
@@ -794,14 +835,18 @@ def render_model_card_readme(
             t_col = p_s.split("/")[0] if "/" in p_s else "root"
             sha_rows.append(f"| `{t_col}` | `{p_s}` | `{fentry['bytes']:,}` | `{fentry['sha256']}` |")
 
-    extra_imgs = "\n".join(f"![{spec['display_name']} Visual](assets/{Path(ea).name})" for ea in extra_asset_relpaths)
+    ladder_imgs = [ea for ea in extra_asset_relpaths if "ladder_card" in Path(ea).name]
+    other_imgs = [ea for ea in extra_asset_relpaths if "ladder_card" not in Path(ea).name]
+    hero_imgs = "\n".join(
+        ([f"![{spec['display_name']} Pure-VRAM Quant Ladder](assets/{Path(ea).name})" for ea in ladder_imgs] or [f"![{spec['display_name']} Frank Pareto & Hardware Coverage]({asset_relpath})"])
+        + [f"![{spec['display_name']} Visual](assets/{Path(ea).name})" for ea in other_imgs]
+    )
 
     md = f"""{yaml_header}
 
 # {repo_id.split('/')[-1]}
 
-![{spec['display_name']} Frank Pareto & Hardware Coverage]({asset_relpath})
-{extra_imgs}
+{hero_imgs}
 
 Pre-quantized **Frank (`FRK1`)** multi-tier release of [`{base_model}`](https://huggingface.co/{base_model}).
 - **Architecture:** {spec['arch_summary']}
@@ -925,7 +970,9 @@ def assemble_repo_package(
 
     extra_asset_rels: List[str] = []
     for ea in spec.get("extra_assets", []):
-        src_fig = REPO_ROOT / "figs" / ea
+        src_fig = REPO_ROOT / "assets" / ea
+        if not src_fig.is_file():
+            src_fig = REPO_ROOT / "figs" / ea
         if src_fig.is_file():
             dst_fig = assets_dir / ea
             shutil.copy2(src_fig, dst_fig)

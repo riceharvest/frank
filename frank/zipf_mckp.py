@@ -625,12 +625,16 @@ def quantize_zipf_mckp_vocab(
                     group_size=gs,
                 )
 
-    # Tier 2: Mode-C 3.0 bpw slab (quantize on CPU to avoid 4.5+ GiB GPU OOM on V>=200K vocab)
+    # Tier 2: Mode-C slab (quantize directly on compute_dev in native dtype via fused Triton Mode-C)
     t2_w: Optional[ModeCSlabTensor] = None
     if o3 > o2:
         p2 = perm[o2:o3]
-        qc = quantize_mode_c(weight[p2].to(device="cpu", dtype=torch.float32), n16=tier2_n16)
-        if w_dev.type in ("cuda", "xpu"):
+        w2 = weight[p2]
+        if w2.device != compute_dev:
+            w2 = w2.to(device=compute_dev)
+        qc = quantize_mode_c(w2, n16=tier2_n16)
+        del w2
+        if qc.slab_payload.device != w_dev:
             qc = ModeCSlabTensor(
                 slab_payload=qc.slab_payload.to(w_dev),
                 row_scales=qc.row_scales.to(w_dev),

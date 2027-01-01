@@ -943,6 +943,7 @@ _WEIGHT_REGIMES: Tuple[_WeightRegime, ...] = (
         quality_score=0.870,
         marlin_pure=False,
         requires_compact_kernel=True,
+        quantize_embed_vision=True,
     ),
     _WeightRegime(
         name="q2",
@@ -971,12 +972,12 @@ _WEIGHT_REGIMES: Tuple[_WeightRegime, ...] = (
         preset="q2-xs",
         base_mode="nvfp4",
         attn_precision="nvfp4",
-        interior_codec_moe="mode_c_n28",
+        interior_codec_moe="mode_c_n24",
         interior_codec_dense="mode_c_n24",
-        spine_codec="fp8",
-        lm_head_policy="no_mode_c_tail",
+        spine_codec="nvfp4",
+        lm_head_policy="zipf_compact",
         allow_cold_mode_c=True,
-        cold_mode_c_n16_moe=28,
+        cold_mode_c_n16_moe=24,
         cold_mode_c_n16_dense=24,
         quality_score=0.690,
         marlin_pure=False,
@@ -1088,8 +1089,8 @@ def _compensator_bytes(profile: ModelArchitectureProfile, rank: int) -> int:
 
 
 def _resolve_compact_regime_for_profile(profile: ModelArchitectureProfile, regime: _WeightRegime) -> _WeightRegime:
-    """For >=40B MoE models (e.g. Mistral 5 Nano 95B), tune `compact/` to n16=40 + 1 NVFP4 layer +
-    NVFP4 embed/vision so `compact/` fits <= 41-43 GB (48 GB GPU pure-VRAM), leaving <=35B MoEs untouched.
+    """For >=40B MoE models (e.g. Mistral 5 Nano 95B), tune `compact/` to n16=40 (48 GB pure-VRAM)
+    and `q2/` to n16=28 (32 GB pure-VRAM), leaving <=35B MoEs on their default rungs.
     """
     if (
         regime.name == "compact"
@@ -1113,6 +1114,32 @@ def _resolve_compact_regime_for_profile(profile: ModelArchitectureProfile, regim
             marlin_pure=regime.marlin_pure,
             requires_compact_kernel=regime.requires_compact_kernel,
             compact_nvfp4_layers_cap=1,
+            quantize_embed_vision=True,
+            dense_edge_codec=regime.dense_edge_codec,
+            dense_attn_codec=regime.dense_attn_codec,
+        )
+    if (
+        regime.name == "q2"
+        and profile.is_moe
+        and profile.lm_core_params >= LARGE_MODEL_CORE_PARAMS_THRESHOLD
+    ):
+        return _WeightRegime(
+            name=regime.name,
+            artifact_name=regime.artifact_name,
+            preset=regime.preset,
+            base_mode=regime.base_mode,
+            attn_precision=regime.attn_precision,
+            interior_codec_moe="mode_c_n28",
+            interior_codec_dense=regime.interior_codec_dense,
+            spine_codec=regime.spine_codec,
+            lm_head_policy=regime.lm_head_policy,
+            allow_cold_mode_c=regime.allow_cold_mode_c,
+            cold_mode_c_n16_moe=28,
+            cold_mode_c_n16_dense=regime.cold_mode_c_n16_dense,
+            quality_score=regime.quality_score,
+            marlin_pure=regime.marlin_pure,
+            requires_compact_kernel=regime.requires_compact_kernel,
+            compact_nvfp4_layers_cap=0,
             quantize_embed_vision=True,
             dense_edge_codec=regime.dense_edge_codec,
             dense_attn_codec=regime.dense_attn_codec,

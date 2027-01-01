@@ -571,6 +571,12 @@ def _quantize_mode_c_2d_with_optional_ldlq(
     rs_3d = rs_eval.unsqueeze(-1).unsqueeze(-1)
 
     if hessian_plan is None and h_inv is None and woodbury is None:
+        from .quant_triton import quant_triton_available, triton_mode_c_rtn_words_and_dequant
+
+        if quant_triton_available(dev):
+            pw_tri, wh_tri = triton_mode_c_rtn_words_and_dequant(wf, rs_fp16, n16)
+            return rs_fp16, pw_tri, wh_tri
+
         # Row-chunked bucketize RTN (zero [N, K//8, r] memory blowup!)
         row_chunk = max(1, min(n, max(1, 16_777_216 // max(1, k))))
         for r0 in range(0, n, row_chunk):
@@ -615,6 +621,9 @@ def _quantize_mode_c_2d_with_optional_ldlq(
     ss_col = safe_scale.unsqueeze(-1)
     single_radix = len(rad_groups) == 1
     only_r = radices[0]
+    from .quant_triton import quant_triton_available, triton_mode_c_rtn_words_and_dequant
+
+    use_tri_sub = quant_triton_available(dev)
 
     for b0, b1, h_inv_bb, s_bb, s_16_all in plan.blocks:
         bw = b1 - b0
@@ -627,24 +636,27 @@ def _quantize_mode_c_2d_with_optional_ldlq(
             sc0 = sub * 16
             sc1 = sc0 + 16
             wb_s = w_blk[:, sc0:sc1]
-            wn = (wb_s.to(torch.float32) / ss_col).clamp(-1.0, 1.0)
-            if single_radix:
-                codes_16 = torch.bucketize(wn, mid_cache[only_r], right=False)
-                codes_2x8 = torch.where(nz_3d, codes_16.reshape(n, 2, 8), torch.zeros((1, 1, 1), device=dev, dtype=torch.int64))
-                wh_16 = torch.where(nz_col, level_cache[only_r][codes_16] * rs_col, torch.zeros((1, 1), device=dev, dtype=torch.float32))
-            else:
-                wn_2x8 = wn.reshape(n, 2, 8)
-                codes_2x8 = torch.zeros((n, 2, 8), device=dev, dtype=torch.int64)
-                wh_2x8 = torch.zeros((n, 2, 8), device=dev, dtype=torch.float32)
-                for r, idxs in rad_groups.items():
-                    c_r = torch.bucketize(wn_2x8[:, :, idxs], mid_cache[r], right=False)
-                    c_r = torch.where(nz_3d, c_r, torch.zeros_like(c_r))
-                    codes_2x8[:, :, idxs] = c_r
-                    wh_2x8[:, :, idxs] = torch.where(nz_3d, level_cache[r][c_r] * rs_3d, torch.zeros((1, 1, 1), device=dev, dtype=torch.float32))
-                wh_16 = wh_2x8.reshape(n, 16)
-
             pw_idx = (b0 // 8) + 2 * sub
-            packed_words[:, pw_idx : pw_idx + 2] = (codes_2x8 * strides_t).sum(dim=-1)
+            if use_tri_sub:
+                pw_sub, wh_16 = triton_mode_c_rtn_words_and_dequant(wb_s.to(torch.float32), rs_fp16, n16)
+                packed_words[:, pw_idx : pw_idx + 2] = pw_sub
+            else:
+                wn = (wb_s.to(torch.float32) / ss_col).clamp(-1.0, 1.0)
+                if single_radix:
+                    codes_16 = torch.bucketize(wn, mid_cache[only_r], right=False)
+                    codes_2x8 = torch.where(nz_3d, codes_16.reshape(n, 2, 8), torch.zeros((1, 1, 1), device=dev, dtype=torch.int64))
+                    wh_16 = torch.where(nz_col, level_cache[only_r][codes_16] * rs_col, torch.zeros((1, 1), device=dev, dtype=torch.float32))
+                else:
+                    wn_2x8 = wn.reshape(n, 2, 8)
+                    codes_2x8 = torch.zeros((n, 2, 8), device=dev, dtype=torch.int64)
+                    wh_2x8 = torch.zeros((n, 2, 8), device=dev, dtype=torch.float32)
+                    for r, idxs in rad_groups.items():
+                        c_r = torch.bucketize(wn_2x8[:, :, idxs], mid_cache[r], right=False)
+                        c_r = torch.where(nz_c if False else nz_3d, c_r, torch.zeros_like(c_r))
+                        codes_2x8[:, :, idxs] = c_r
+                        wh_2x8[:, :, idxs] = torch.where(nz_3d, level_cache[r][c_r] * rs_3d, torch.zeros((1, 1, 1), device=dev, dtype=torch.float32))
+                    wh_16 = wh_2x8.reshape(n, 16)
+                packed_words[:, pw_idx : pw_idx + 2] = (codes_2x8 * strides_t).sum(dim=-1)
             wh_16_w = wh_16.to(work_dtype)
             w_hat_b[:, sc0:sc1] = wh_16_w
             w_hat_out[:, b0 + sc0 : b0 + sc1] = wh_16
@@ -682,9 +694,14 @@ def pack_mode_c_2d_rows(
     unpadded_expert_bytes = (num_words * n8 + 7) // 8
     slab_stride_bytes = pad_to_4kib(unpadded_expert_bytes)
     dev = packed_words.device
-    slabs = torch.zeros((1, slab_stride_bytes), device=dev, dtype=torch.uint8)
-    packed_bytes = _pack_bits_u32(packed_words.reshape(-1), nbits=n8)
-    slabs[0, : packed_bytes.numel()] = packed_bytes
+    from .quant_triton import quant_triton_available, triton_pack_words_to_slab
+
+    if quant_triton_available(dev):
+        slabs = triton_pack_words_to_slab(packed_words, n16, unpadded_expert_bytes, slab_stride_bytes)
+    else:
+        slabs = torch.zeros((1, slab_stride_bytes), device=dev, dtype=torch.uint8)
+        packed_bytes = _pack_bits_u32(packed_words.reshape(-1), nbits=n8)
+        slabs[0, : packed_bytes.numel()] = packed_bytes
     return ModeCSlabTensor(
         slab_payload=slabs.contiguous(),
         row_scales=row_scales_fp16.reshape(1, n).to(device=dev, dtype=torch.float16).contiguous(),

@@ -1324,6 +1324,26 @@ def forward_kl_zero_byte_polish(
     best_params = [p.detach().clone() for p in opt_params]
     best_norms = [p.detach().clone() for p in opt_norms]
 
+    if init_loss <= 1e-10:
+        return ForwardKLPolishResult(
+            polished_scale_params=tuple(best_params),
+            initial_loss=init_loss,
+            final_loss=init_loss,
+            initial_kl=init_kl,
+            final_kl=init_kl,
+            initial_top16_tv=init_tv,
+            final_top16_tv=init_tv,
+            initial_eos_ce=init_eos,
+            final_eos_ce=init_eos,
+            initial_h_cosine=init_cos,
+            final_h_cosine=init_cos,
+            extra_bytes_added=0,
+            damping_applied=0.0,
+            assistant_tokens_used=asst_count,
+            polished_norm_params=tuple(best_norms),
+            rolled_back=False,
+        )
+
     for _ in range(max(1, int(steps))):
         optimizer.zero_grad()
         loss, _, _, _, _ = _eval_terms(opt_params, opt_norms)
@@ -1833,11 +1853,8 @@ def _schur_replay_mode_c_2d_with_plan(
 
     # 2. Run Block-512 Schur-Replay LDLQ using precomputed Hessian plan
     if hessian_plan is not None:
-        if (n * k) > 4_000_000 and len(clips_ordered) > 2:
-            anchor_clip = 1.0 if 1.0 in clips_ordered else clips_ordered[0]
-            ldlq_clips = [anchor_clip]
-            if not math.isclose(best_global_rtn_clip, anchor_clip, abs_tol=1e-9):
-                ldlq_clips.append(best_global_rtn_clip)
+        if (n * k) > 4_000_000:
+            ldlq_clips = [best_global_rtn_clip]
         else:
             ldlq_clips = clips_ordered
 

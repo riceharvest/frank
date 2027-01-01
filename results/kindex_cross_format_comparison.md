@@ -7,10 +7,11 @@ Snapshot source: `/home/dario/.gemini/antigravity-cli/brain/67130376-b474-42e6-9
 | Model | Tier | Disk (`GB` / `GiB`) | `no_emb` (GB) | `bpw` | KL (mnat) | ΔPPL | Est. KaiBrix | 95% Band | Live Speed (`tok/s`) | Nearest KIndex Pareto |
 | :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- | :--- |
 | Qwen4-35B-A3B | `nl/` | 33.79G / 31.47GiB | 21.316 | 4.7568 | 35.58 | -0.23% | **94.94** | [92.27, 97.61] | B70: 123.89 | Honkware/Qwen4-35B-A3B-exl3-HQ-5.00bpw (95.1) |
-| Qwen4-35B-A3B | `compact/` | 28.28G / 26.34GiB | 15.807 | 3.9812 | — | — | **89.80** | [87.25, 92.36] | — | spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.50bpw (89.9) |
-| Qwen4-35B-A3B | `q2-xs/` | 22.07G / 20.55GiB | 10.771 | 3.1069 | — | — | **63.54** | [60.21, 66.86] | — | Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-12GB (59.1) |
+| Qwen4-35B-A3B | `compact/` | 25.54G / 23.79GiB | 14.246 | 3.5963 | — | — | **84.18** | [81.54, 86.83] | — | beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw (82.1) |
+| Qwen4-35B-A3B | `q2/` | 23.32G / 21.72GiB | 12.023 | 3.2833 | — | — | **71.35** | [67.92, 74.78] | — | kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ · Q2_K_S (71.2) |
+| Qwen4-35B-A3B | `q2-xs/` | 19.87G / 18.51GiB | 8.577 | 2.7981 | — | — | **45.64** | [43.08, 48.20] | — | kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ · IQ2_XXS (36.3) |
 | Muse-Glimmer-1.5-30B | `nl/` | 23.57G / 21.95GiB | 17.171 | 6.3319 | 8.21 | +0.32% | **99.18** | [95.72, 100.00] | L4 B16: 169.51, B70: 27.58 | spiritbuun/Muse-Glimmer-1.5-30B-EXL3-KFC-5.10bpw (99.3) |
-| Muse-Glimmer-1.5-30B | `compact/` | 19.73G / 18.37GiB | 13.333 | 5.3007 | — | — | **94.14** | [90.79, 97.49] | — | felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw (94.1) |
+| Muse-Glimmer-1.5-30B | `compact/` | 15.09G / 14.05GiB | 13.283 | 4.0541 | — | — | **94.00** | [90.65, 97.35] | — | felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw (94.1) |
 | Muse-Glimmer-1.5-30B | `q2/` | 12.21G / 11.37GiB | 10.399 | 3.2793 | — | — | **84.74** | [81.39, 88.09] | — | Honkware/Muse-Glimmer-1.5-30B-exl3-3.0bpw (84.9) |
 | Muse-Glimmer-1.5-30B | `q2-xs/` | 8.26G / 7.69GiB | 6.910 | 2.2179 | — | — | **49.69** | [46.34, 53.04] | — | florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt · 2.00bpw-Attn2.50 (54.4) |
 | Inkling-2-Mini | `nl/` | 16.86G / 15.70GiB | 15.295 | 5.1109 | — | — | **98.21** | [95.25, 100.00] | — | unsloth/Inkling-2-Mini-GGUF · UD-IQ4_XS (98.2) |
@@ -19,7 +20,8 @@ Snapshot source: `/home/dario/.gemini/antigravity-cli/brain/67130376-b474-42e6-9
 | Inkling-2-Mini | `q2-xs/` | 7.43G / 6.92GiB | 6.990 | 2.2532 | — | — | **82.60** | [79.52, 85.67] | — | kaitchup/Inkling-2-Mini-chimachima-kaiPTQ · Q2_K_XXS (74.9) |
 | Mistral 5 Nano | `nl/` | 63.01G / 58.68GiB | 58.124 | 5.0325 | — | — | **99.20** | [96.20, 100.00] | — | ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF · MXFP4 (99.2) |
 | Mistral 5 Nano | `compact/` | 37.88G / 35.28GiB | 36.507 | 3.0257 | — | — | **92.69** | [89.69, 95.70] | — | turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 · sc_3.12bpw (94.5) |
-| Mistral 5 Nano | `q2-xs/` | 28.49G / 26.53GiB | 27.112 | 2.2753 | — | — | **83.22** | [80.22, 86.23] | — | agentionai/NemoChonk-Nano-95B-A7B-Preview-Gyro-GGUF · M-Fast (83.2) |
+| Mistral 5 Nano | `q2/` | 25.84G / 24.06GiB | 24.463 | 2.0638 | — | — | **60.29** | [57.29, 63.29] | — | Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-1.75bpw (56.1) |
+| Mistral 5 Nano | `q2-xs/` | 22.36G / 20.82GiB | 20.983 | 1.7858 | — | — | **31.45** | [28.44, 34.45] | — | Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-1.75bpw (56.1) |
 
 ## Live Consumer CUDA Verification (`NVIDIA GeForce RTX 3060 12 GiB`)
 
@@ -32,8 +34,9 @@ Snapshot source: `/home/dario/.gemini/antigravity-cli/brain/67130376-b474-42e6-9
 | Checkpoint / Method | Format | `no_emb` (GB) | `bpw` | KaiBrix Score | Pareto |
 | :--- | :--- | ---: | ---: | ---: | :---: |
 | **Frank nl/ (near-lossless)** | `frank-nl` | 21.316 | 4.7568 | **94.94** *(est [92.27, 97.61])* | Frank |
-| **Frank compact/ (compact)** | `frank-compact` | 15.807 | 3.9812 | **89.80** *(est [87.25, 92.36])* | Frank |
-| **Frank q2-xs/ (q2-xs)** | `frank-q2-xs` | 10.771 | 3.1069 | **63.54** *(est [60.21, 66.86])* | Frank |
+| **Frank compact/ (compact)** | `frank-compact` | 14.246 | 3.5963 | **84.18** *(est [81.54, 86.83])* | Frank |
+| **Frank q2/ (q2)** | `frank-q2` | 12.023 | 3.2833 | **71.35** *(est [67.92, 74.78])* | Frank |
+| **Frank q2-xs/ (q2-xs)** | `frank-q2-xs` | 8.577 | 2.7981 | **45.64** *(est [43.08, 48.20])* | Frank |
 | Morrowmake/Qwen4-35B-A3B-FITQ2-1.75bpw · FITQ2 1.75bpw | `fitq2` | 7.89 | 1.78 | 31.5 | yes |
 | kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ · IQ2_XXS | `gguf-itq` | 7.97 | 1.80 | 36.3 | yes |
 | kaitchup/Qwen4-35B-A3B-chimachima-kaiPTQ · IQ2_XS | `gguf-itq` | 9.97 | 2.25 | 55.9 | yes |
@@ -68,7 +71,7 @@ Snapshot source: `/home/dario/.gemini/antigravity-cli/brain/67130376-b474-42e6-9
 | Checkpoint / Method | Format | `no_emb` (GB) | `bpw` | KaiBrix Score | Pareto |
 | :--- | :--- | ---: | ---: | ---: | :---: |
 | **Frank nl/ (near-lossless)** | `frank-nl` | 17.171 | 6.3319 | **99.18** *(est [95.72, 100.00])* | Frank |
-| **Frank compact/ (compact)** | `frank-compact` | 13.333 | 5.3007 | **94.14** *(est [90.79, 97.49])* | Frank |
+| **Frank compact/ (compact)** | `frank-compact` | 13.283 | 4.0541 | **94.00** *(est [90.65, 97.35])* | Frank |
 | **Frank q2/ (q2)** | `frank-q2` | 10.399 | 3.2793 | **84.74** *(est [81.39, 88.09])* | Frank |
 | **Frank q2-xs/ (q2-xs)** | `frank-q2-xs` | 6.910 | 2.2179 | **49.69** *(est [46.34, 53.04])* | Frank |
 | oracomputing/Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR · 1.9bpw-OR-EXL3 | `exl3` | 6.25 | 1.76 | 38.5 | yes |
@@ -123,7 +126,8 @@ Snapshot source: `/home/dario/.gemini/antigravity-cli/brain/67130376-b474-42e6-9
 | :--- | :--- | ---: | ---: | ---: | :---: |
 | **Frank nl/ (near-lossless)** | `frank-nl` | 58.124 | 5.0325 | **99.20** *(est [96.20, 100.00])* | Frank |
 | **Frank compact/ (compact)** | `frank-compact` | 36.507 | 3.0257 | **92.69** *(est [89.69, 95.70])* | Frank |
-| **Frank q2-xs/ (q2-xs)** | `frank-q2-xs` | 27.112 | 2.2753 | **83.22** *(est [80.22, 86.23])* | Frank |
+| **Frank q2/ (q2)** | `frank-q2` | 24.463 | 2.0638 | **60.29** *(est [57.29, 63.29])* | Frank |
+| **Frank q2-xs/ (q2-xs)** | `frank-q2-xs` | 20.983 | 1.7858 | **31.45** *(est [28.44, 34.45])* | Frank |
 | Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-1.75bpw | `sushi-stq` | 24.25 | 2.03 | 56.1 | yes |
 | turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 · sc_2.12bpw | `exl3` | 25.51 | 2.13 | 75.6 | yes |
 | agentionai/NemoChonk-Nano-95B-A7B-Preview-Gyro-GGUF · M-Fast | `gyro-gguf` | 26.75 | 2.24 | 83.2 | yes |
