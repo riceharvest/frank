@@ -786,14 +786,21 @@ def estimate_frank_ladder(
     *,
     tiers: Sequence[str] = FRANK_LADDER_TIER_ORDER,
     snapshot_path: Optional[str | Path] = None,
+    results_dir: Optional[str | Path] = None,
 ) -> Dict[str, KaiBrixEstimate]:
-    """Estimate calibrated KaiBrix scores across `(nl, compact, q2)` for one model."""
+    """Estimate calibrated KaiBrix scores across Frank tiers (preferring verified receipts)."""
     slug = resolve_model_slug(slug_or_name)
     curve = fit_kindex_model(slug, snapshot_path=snapshot_path)
-    specs = DEFAULT_FRANK_LADDER_PROFILES[slug]
+    receipt_specs = load_frank_receipt_profiles(results_dir=results_dir).get(slug, {})
+    fallback_specs = DEFAULT_FRANK_LADDER_PROFILES[slug]
     out: Dict[str, KaiBrixEstimate] = {}
     for tier in tiers:
-        sp = specs[tier]
+        if tier in receipt_specs:
+            sp = receipt_specs[tier]
+        elif tier == "q2" and "q2-xs" in receipt_specs:
+            sp = receipt_specs["q2-xs"]
+        else:
+            sp = fallback_specs[tier]
         out[tier] = curve.estimate(
             effective_bpw=sp["effective_bpw"],
             no_emb_gb=sp["no_emb_gb"],

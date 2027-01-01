@@ -91,6 +91,8 @@ LAW5_FP32_SPINE_PATTERNS = (
     re.compile(r"(?:^|[._-])(?:router_biases|router_bias|attn_res|block_attn_res)(?:$|[._-])", re.IGNORECASE),
     re.compile(r"(?:^|[._-])middle_cycle_cross_pass", re.IGNORECASE),
     re.compile(r"(?:^|\.)(?:moe\.gate|block_sparse_moe\.gate|mlp\.gate\.(?:weight|bias)|router)(?:$|\.)", re.IGNORECASE),
+    re.compile(r"(?:^|\.)(?:layers|h|blocks|layer)\.\d+\.gate(?:\.(?:weight|bias)(?:$|\.)|$)", re.IGNORECASE),
+    re.compile(r"(?:^|\.)feed_forward\.gate(?:\.(?:weight|bias)(?:$|\.)|$)", re.IGNORECASE),
 )
 
 LAW5_BF16_SPINE_PATTERNS = (
@@ -100,6 +102,7 @@ LAW5_BF16_SPINE_PATTERNS = (
     re.compile(r"(?:^|[._-])(?:ple_key|ple_value|ssm_beta|ssm_alpha|beta_alpha)(?:$|[._-])", re.IGNORECASE),
     re.compile(r"(?:^|\.)ple\.(?:key_proj|value_proj)(?:$|\.)", re.IGNORECASE),
     re.compile(r"(?:^|[._-])(?:attention_connection|ffn_connection|wide_residual_readout|routed_expert_norm)(?:$|[._-])", re.IGNORECASE),
+    re.compile(r"(?:^|[._-])(?:shortcut_moe_reader|read_logit|write_logit|retention_logit)(?:$|[._-])", re.IGNORECASE),
 )
 
 LAW5_GDP_RECURRENCE_PATTERNS = (
@@ -632,13 +635,16 @@ def classify_law5_spine_role(name: str) -> Optional[str]:
     """Classify whether `name` belongs to a Law-5 protected spine domain.
 
     Returns one of:
-      - `"fp32_spine"`: MoE routers, `router_biases`, `attn_res` queries (strict FP32)
+      - `"fp32_spine"`: MoE routers (`layers.{i}.gate.{weight,bias}`, `feed_forward.gate.{weight,bias}`,
+        `mlp.gate.{weight,bias}`, `moe.gate`), `router_biases`, `attn_res`, `middle_cycle_cross_pass` (strict FP32)
       - `"fp16_or_fp32_k_bias"`: `k_proj.bias` / `k_bias`
       - `"bf16_spine"`: `controllers.*`, `sconv`, `q_l2_clip`/`rel_l2_clip`, `indexer.*`,
-        `attention_connection`/`ffn_connection`/`wide_residual_readout`, `routed_expert_norm`,
-        `decay.A_log`/`decay.dt_bias`, `ple_{key,value}`, `ssm_beta_alpha` (strict BF16/FP32)
+        `attention_connection`/`ffn_connection`/`wide_residual_readout`/`routed_expert_norm`,
+        `shortcut_moe_reader`/`read_logit`/`write_logit`/`retention_logit`,
+        `ple_{key,value}`, `ssm_beta_alpha` (strict BF16/FP32)
       - `"gdp_gdn_recurrent"`: `q_conv1d`/`k_conv1d`/`v_conv1d`/`w_beta`/`w_decay`/`wo_gate`,
-        GDN `linear_attn`/`in_proj_qkvz`/`in_proj_ba`/`ssm_out` (`>= fp8_ef` / BF16 / FP32)
+        `decay.A_log`/`decay.dt_bias`, GDN `linear_attn`/`in_proj_qkvz`/`in_proj_ba`/`ssm_out`
+        (`>= fp8_ef` / BF16 / FP32)
       - `None`: standard quantizable projection or non-spine tensor
     """
     s = str(name or "")
@@ -787,16 +793,13 @@ def validate_frank_config(config: FrankConfig) -> None:
         validate_law_3_smoothquant_e2m1(layer)
         spine_role = classify_law5_spine_role(layer.name)
         if spine_role is not None:
-            if spine_role == "gdp_gdn_recurrent" and layer.mode == FrankMode.FP8_BLK128:
-                pass
-            else:
-                validate_law5_spine_tensor(
-                    layer.name,
-                    precision="fp8" if layer.mode == FrankMode.FP8_BLK128 else layer.mode.name.lower(),
-                    mode=layer.mode,
-                    error_feedback=config.domain_precision.gdn_state_error_feedback,
-                    role=spine_role,
-                )
+            validate_law5_spine_tensor(
+                layer.name,
+                precision="fp8" if layer.mode == FrankMode.FP8_BLK128 else layer.mode.name.lower(),
+                mode=layer.mode,
+                error_feedback=config.domain_precision.gdn_state_error_feedback,
+                role=spine_role,
+            )
     validate_law_4_fused_global_scales(config.layers, config.fused_group_members)
     validate_law_5_domain_precision(config.domain_precision)
     if config.spine_specs:

@@ -366,24 +366,182 @@ def from_frk1_record(rec: FRK1TensorRecord) -> Any:
     return rec
 
 
-def _validate_records_laws(records: Sequence[FRK1TensorRecord]) -> None:
+def _validate_record_quant_geometry(
+    rec: FRK1TensorRecord,
+    blob_shapes: Optional[Mapping[str, Tuple[int, ...]]] = None,
+) -> None:
+    """Validate `(mode, group_size, superblock_size)` and scale tensor shape invariants per record."""
+    gs = int(rec.group_size)
+    sb = int(rec.superblock_size)
+    if gs <= 0 or sb <= 0:
+        raise NonCompositionLawError(
+            1,
+            "INVALID_QUANT_GROUP_GEOMETRY",
+            f"Tensor {rec.name!r} has non-positive group_size={gs}, superblock_size={sb}.",
+        )
+    bmap = blob_shapes or (
+        {b.name: tuple(int(d) for d in b.tensor.shape) for b in rec.blobs}
+        if rec.blobs
+        else {}
+    )
+    lshape = tuple(int(d) for d in rec.logical_shape)
+    n_rows = 1
+    for d in lshape[:-1]:
+        n_rows *= d
+    k_dim = int(lshape[-1]) if lshape else 0
+
+    def _numel(shape: Sequence[int]) -> int:
+        p = 1
+        for d in shape:
+            p *= int(d)
+        return p
+
+    if rec.mode == FrankMode.MODE_N_NVFP4:
+        if gs != 16 or sb != 32:
+            raise NonCompositionLawError(
+                1,
+                "NVFP4_GROUP_GEOMETRY",
+                f"Tensor {rec.name!r} MODE_N_NVFP4 requires group_size=16, superblock_size=32; got ({gs}, {sb}).",
+            )
+        if len(lshape) < 2:
+            raise ValueError(f"Tensor {rec.name!r} MODE_N_NVFP4 requires >=2D shape, got {lshape}")
+        assert_nested_group_geometry(k_dim, group_size=16, superblock_size=32)
+        if "w_scales" in bmap:
+            exp_sc = n_rows * (k_dim // 16)
+            act_sc = _numel(bmap["w_scales"])
+            if act_sc != exp_sc:
+                raise FRK1IntegrityError(
+                    f"Tensor {rec.name!r} MODE_N_NVFP4 w_scales element count {act_sc} != expected {exp_sc}"
+                )
+        return
+
+    if rec.mode in (FrankMode.MODE_M_MXFP4_H32, FrankMode.MODE_M_MXFP6_H32):
+        if gs != 32 or sb != 32:
+            raise NonCompositionLawError(
+                1,
+                "MXFP_GROUP_GEOMETRY",
+                f"Tensor {rec.name!r} {rec.mode.name} requires group_size=32, superblock_size=32; got ({gs}, {sb}).",
+            )
+        if len(lshape) < 2:
+            raise ValueError(f"Tensor {rec.name!r} {rec.mode.name} requires >=2D shape, got {lshape}")
+        assert_nested_group_geometry(k_dim, group_size=16, superblock_size=32)
+        if "w_scales" in bmap:
+            exp_sc = n_rows * (k_dim // 32)
+            act_sc = _numel(bmap["w_scales"])
+            if act_sc != exp_sc:
+                raise FRK1IntegrityError(
+                    f"Tensor {rec.name!r} {rec.mode.name} w_scales element count {act_sc} != expected {exp_sc}"
+                )
+        return
+
+    if rec.mode == FrankMode.MODE_N_INT4_G128:
+        if gs not in (32, 64, 128) or sb != 32:
+            raise NonCompositionLawError(
+                1,
+                "INT4_GROUP_GEOMETRY",
+                f"Tensor {rec.name!r} MODE_N_INT4_G128 requires group_size in (32,64,128), superblock_size=32; got ({gs}, {sb}).",
+            )
+        if len(lshape) < 2:
+            raise ValueError(f"Tensor {rec.name!r} MODE_N_INT4_G128 requires >=2D shape, got {lshape}")
+        assert_nested_group_geometry(k_dim, group_size=16, superblock_size=32)
+        if k_dim % gs != 0:
+            raise ValueError(f"Tensor {rec.name!r} K={k_dim} must be divisible by group_size={gs}")
+        if "w_scales" in bmap:
+            exp_sc = n_rows * (k_dim // gs)
+            act_sc = _numel(bmap["w_scales"])
+            if act_sc != exp_sc:
+                raise FRK1IntegrityError(
+                    f"Tensor {rec.name!r} MODE_N_INT4_G128 w_scales element count {act_sc} != expected {exp_sc}"
+                )
+        return
+
+    if rec.mode == FrankMode.MODE_C_SLAB:
+        if gs != 16 or sb != 32:
+            raise NonCompositionLawError(
+                2,
+                "MODE_C_GROUP_GEOMETRY",
+                f"Tensor {rec.name!r} MODE_C_SLAB requires group_size=16, superblock_size=32; got ({gs}, {sb}).",
+            )
+        if len(lshape) < 2:
+            raise ValueError(f"Tensor {rec.name!r} MODE_C_SLAB requires >=2D shape, got {lshape}")
+        assert_nested_group_geometry(k_dim, group_size=16, superblock_size=32)
+        return
+
+    if rec.mode == FrankMode.ZIPF_MCKP_VOCAB:
+        if gs != 16 or sb != 32:
+            raise NonCompositionLawError(
+                1,
+                "ZIPF_GROUP_GEOMETRY",
+                f"Tensor {rec.name!r} ZIPF_MCKP_VOCAB requires group_size=16, superblock_size=32; got ({gs}, {sb}).",
+            )
+        return
+
+    if rec.mode == FrankMode.FP8_BLK128:
+        storage = str((rec.extra_meta or {}).get("storage", ""))
+        if storage == "raw":
+            if (gs, sb) != (1, 1):
+                raise NonCompositionLawError(
+                    5,
+                    "RAW_GROUP_GEOMETRY",
+                    f"Tensor {rec.name!r} raw storage requires group_size=1, superblock_size=1; got ({gs}, {sb}).",
+                )
+        elif storage == "fp8_row":
+            if (gs, sb) not in ((128, 128), (16, 32), (1, 1)):
+                raise NonCompositionLawError(
+                    5,
+                    "FP8_ROW_GROUP_GEOMETRY",
+                    f"Tensor {rec.name!r} fp8_row requires group_size=128, superblock_size=128; got ({gs}, {sb}).",
+                )
+            if "w_scales" in bmap and len(lshape) >= 2:
+                act_sc = _numel(bmap["w_scales"])
+                if act_sc != n_rows:
+                    raise FRK1IntegrityError(
+                        f"Tensor {rec.name!r} fp8_row w_scales element count {act_sc} != expected {n_rows}"
+                    )
+        elif storage == "fp8_block":
+            blk = (rec.extra_meta or {}).get("block_size", [128, 128])
+            if not isinstance(blk, (list, tuple)) or len(blk) != 2:
+                raise FRK1IntegrityError(f"Tensor {rec.name!r} invalid fp8_block block_size={blk!r}")
+            b0, b1 = int(blk[0]), int(blk[1])
+            if b0 <= 0 or b1 <= 0 or gs != b1 or sb != b1:
+                raise NonCompositionLawError(
+                    5,
+                    "FP8_BLOCK_GEOMETRY",
+                    f"Tensor {rec.name!r} fp8_block with block_size={blk} requires group_size=superblock_size={b1}; got ({gs}, {sb}).",
+                )
+            if "weight_scale_inv" in bmap and len(lshape) >= 2:
+                exp_sc = ((n_rows + b0 - 1) // b0) * ((k_dim + b1 - 1) // b1)
+                act_sc = _numel(bmap["weight_scale_inv"])
+                if act_sc != exp_sc:
+                    raise FRK1IntegrityError(
+                        f"Tensor {rec.name!r} fp8_block weight_scale_inv element count {act_sc} != expected {exp_sc}"
+                    )
+        elif storage in ("linear_compensator", "nonlinear_compensator", "moe_outer_compensator"):
+            return
+        else:
+            if (gs, sb) not in ((128, 128), (16, 32)):
+                raise NonCompositionLawError(
+                    5,
+                    "FP8_GROUP_GEOMETRY",
+                    f"Tensor {rec.name!r} FP8_BLK128 requires group_size=128, superblock_size=128; got ({gs}, {sb}).",
+                )
+
+
+def _validate_records_laws(
+    records: Sequence[FRK1TensorRecord],
+    blob_shapes_by_idx: Optional[Sequence[Mapping[str, Tuple[int, ...]]]] = None,
+) -> None:
     """Enforce FRK1 container laws (Law 1 & Law 4) and geometry invariants."""
     layer_specs: List[LayerQuantSpec] = []
-    for rec in records:
+    for idx, rec in enumerate(records):
         if not math.isfinite(rec.s_global) or rec.s_global <= 0.0:
             raise NonCompositionLawError(
                 4,
                 "SHARED_S_GLOBAL_ACROSS_FUSED_GEMMS",
                 f"Tensor {rec.name!r} has invalid s_global={rec.s_global}",
             )
-        if rec.mode in (
-            FrankMode.MODE_N_NVFP4,
-            FrankMode.MODE_N_INT4_G128,
-            FrankMode.MODE_M_MXFP4_H32,
-            FrankMode.MODE_M_MXFP6_H32,
-            FrankMode.MODE_C_SLAB,
-        ):
-            assert_nested_group_geometry(rec.logical_shape[-1], group_size=16, superblock_size=32)
+        b_shapes = blob_shapes_by_idx[idx] if blob_shapes_by_idx is not None else None
+        _validate_record_quant_geometry(rec, blob_shapes=b_shapes)
 
         rot_kind = "none"
         rot_blk = 1
@@ -1635,6 +1793,7 @@ def read_frk1_header(
     }
 
     records_meta: List[FRK1TensorRecord] = []
+    records_blob_shapes: List[Dict[str, Tuple[int, ...]]] = []
     per_tensor_reports: List[TensorByteBreakdown] = []
     total_w = total_s = total_m = total_pad = total_params = 0
     prev_end = 0
@@ -1648,12 +1807,24 @@ def read_frk1_header(
             raw_blobs = tm["blobs"]
             if not isinstance(raw_blobs, list):
                 raise FRK1IntegrityError(f"Tensor {t_name!r} blobs must be a list")
+            raw_gs = tm["group_size"]
+            raw_sb = tm["superblock_size"]
+            if (
+                isinstance(raw_gs, bool)
+                or not isinstance(raw_gs, int)
+                or isinstance(raw_sb, bool)
+                or not isinstance(raw_sb, int)
+            ):
+                raise FRK1IntegrityError(
+                    f"Tensor {t_name!r} invalid group_size/superblock_size: ({raw_gs!r}, {raw_sb!r})"
+                )
         except FRK1IntegrityError:
             raise
         except Exception as exc:
             raise FRK1IntegrityError(f"FRK1 malformed tensor manifest entry: {exc}") from exc
 
         tw = ts = tmb = tpad = 0
+        blob_shapes_map: Dict[str, Tuple[int, ...]] = {}
         for bd in raw_blobs:
             b_name = str(bd["name"])
             rel_off = bd["rel_offset"]
@@ -1662,6 +1833,7 @@ def read_frk1_header(
             dtype_str = bd["dtype"]
             b_shape = bd["shape"]
             kind = str(bd["kind"])
+            blob_shapes_map[b_name] = tuple(int(d) for d in b_shape)
 
             if (
                 isinstance(align, bool)
@@ -1717,11 +1889,12 @@ def read_frk1_header(
                 fusion_group=int(tm["fusion_group"]),
                 rot_seed=int(tm["rot_seed"]),
                 s_global=float(tm["s_global"]),
-                group_size=int(tm["group_size"]),
-                superblock_size=int(tm["superblock_size"]),
+                group_size=int(raw_gs),
+                superblock_size=int(raw_sb),
                 extra_meta=dict(tm.get("extra_meta", {})),
             )
         )
+        records_blob_shapes.append(blob_shapes_map)
         lp = 1
         for d in lshape:
             lp *= d
@@ -1745,7 +1918,7 @@ def read_frk1_header(
         raise FRK1IntegrityError("Negative trailing payload length")
     total_pad += trailing
 
-    _validate_records_laws(records_meta)
+    _validate_records_laws(records_meta, blob_shapes_by_idx=records_blob_shapes)
 
     counted = PREAMBLE_SIZE + header_len + header_pad_bytes + total_w + total_s + total_m + total_pad
     if counted != file_size:

@@ -260,9 +260,13 @@ def test_default_ctx_and_low_hkv_kv_floor():
             assert r.default_ctx == (32768 if r.vram_gb <= 12.0 else 65536)
             assert r.max_ctx_manifold >= r.achieved_ctx
 
-    # Qwen4 (hybrid GDN/QSA MoE) fits 16GB pure VRAM (`compact`, no MoE CPU offload) and allows ManifoldKV
+    # Qwen4 (hybrid GDN/QSA MoE): honest receipt non-PLE sizing puts compact at 16.50 GiB (20 GB bracket)
+    # and q2-xs at 10.72 GiB (16 GB all-GPU IN VRAM, zero MoE CPU offload) while allowing ManifoldKV.
+    q4_20 = plan_vram_tier(q4, 20.0, shippable_only=False)
+    assert q4_20.artifact_name == "compact"
+    assert q4_20.cold_moe_cpu_offload_frac == 0.0
     q4_16 = plan_vram_tier(q4, 16.0, shippable_only=False)
-    assert q4_16.artifact_name == "compact"
+    assert q4_16.artifact_name == "q2-xs"
     assert q4_16.cold_moe_cpu_offload_frac == 0.0
     assert q4_16.kv_cache_dtype in ("bf16", "fp8", "manifold_4b4b")
     assert q4_16.max_ctx_manifold >= q4_16.achieved_ctx
@@ -288,7 +292,6 @@ def test_artifact_dedup_and_5_bracket_serve_matrix():
         by_tier = {r.tier_label: r for r in m_all}
         assert by_tier["32GB"].artifact_name == "nl"
         assert by_tier["24GB"].artifact_name == "nl"
-        assert by_tier["16GB"].artifact_name == "compact"
         assert by_tier["16GB"].cold_moe_cpu_offload_frac == 0.0
         assert by_tier["16GB"].cpu_offload_layers == 0
 
@@ -316,14 +319,21 @@ def test_artifact_dedup_and_5_bracket_serve_matrix():
                 assert by_tier[t].cpu_offload_layers == 0
                 assert by_tier[t].cold_moe_cpu_offload_frac == 0.0
                 assert "--cpu-offload-layers" not in by_tier[t].xe_serve_cmd
+                assert "--kv-quant fp8" not in by_tier[t].xe_serve_cmd
+                assert "--kv-cache-dtype" not in by_tier[t].xe_serve_cmd
+                assert "--ctx-len" not in by_tier[t].xe_serve_cmd
+                assert "--max-seq" in by_tier[t].xe_serve_cmd
             for t in ("32GB", "24GB", "12GB", "8GB"):
                 assert by_tier[t].offload_embed_tokens is False
         else:
-            assert art_names == ["nl", "compact", "q2-xs"]
-            assert by_tier["16GB"].artifact_name == "compact"
+            # Honest receipt sizing for Qwen4-35B-A3B: 32/24 GB -> nl, 20 GB -> compact, 16 GB -> q2-xs (all-GPU),
+            # 12 GB -> q2-xs (vis->off, emb->CPU, cold_moe_cpu_offload_frac=0.0), 8 GB -> q2-xs + moe_cache fallback.
+            assert art_names == ["nl", "q2-xs"]
+            assert by_tier["16GB"].artifact_name == "q2-xs"
+            assert by_tier["16GB"].offload_embed_tokens is False
+            assert by_tier["16GB"].offload_vision is False
             assert by_tier["12GB"].artifact_name == "q2-xs"
             assert by_tier["12GB"].cold_moe_cpu_offload_frac == 0.0
-            assert by_tier["12GB"].offload_embed_tokens is False
             assert "--moe-cache-slots" not in by_tier["12GB"].xe_serve_cmd
             # 8 GB physically exceeds 7.20 GiB for 35.3B + GDN FP8 -> explicit fallback on q2-xs
             assert by_tier["8GB"].artifact_name == "q2-xs"
@@ -1170,22 +1180,47 @@ def test_offline_flagship_aliases_and_zero_drift_against_receipts(monkeypatch):
     for slug, rpath in receipt_map.items():
         receipt = json.loads(rpath.read_text(encoding="utf-8"))
         by_receipt_tier = {t["tier"]: t for t in receipt["tiers"]}
-        ladder = build_vram_ladder(slug, vram_tiers_gb=None)
+        vram_override = (32.0, 24.0, 20.0, 16.0, 12.0, 8.0) if slug == "qwen4-35b-a3b" else None
+        ladder = build_vram_ladder(slug, vram_tiers_gb=vram_override)
         arts = deduplicate_ladder_artifacts(ladder)
         assert [a.artifact_name for a in arts] == [t["tier"] for t in receipt["tiers"]]
         for row in ladder:
             if row.feasible:
                 expected_bpw = float(by_receipt_tier[row.artifact_name]["byte_accounting"]["effective_bpw"])
                 assert row.effective_gpu_bpw == pytest.approx(expected_bpw, abs=1e-4)
+                assert "--max-seq" in row.xe_serve_cmd
+                assert "--ctx-len" not in row.xe_serve_cmd
+                assert "--kv-cache-dtype" not in row.xe_serve_cmd
+        # All-GPU weight + host PLE parity against exact receipt `total_counted_bytes`
+        prof = load_model_profile(slug)
+        for tname, t_entry in by_receipt_tier.items():
+            rec_total_gib = float(t_entry["byte_accounting"]["total_counted_bytes"]) / GIB
+            reg = next(r for r in _WEIGHT_REGIMES if r.artifact_name == tname)
+            rank = (32 if reg.name == "q2-xs" else 64) if (not prof.is_moe and prof.compensable_linear_count > 0) else 0
+            from frank.vram_ladder import _compute_gpu_weight_bytes
+
+            lm_b, comp_b, vis_b, ple_b, ple_h = _compute_gpu_weight_bytes(
+                prof,
+                reg,
+                offload_engram_ple=(prof.engram_ple_params > 0),
+                offload_vision=False,
+                offload_embed_tokens=False,
+                compensator_rank=rank,
+            )
+            assert (lm_b + comp_b + vis_b + ple_b + ple_h) / GIB == pytest.approx(rec_total_gib, abs=0.01)
 
     # Mistral 5 Nano default ladder (vram_tiers_gb=None) includes 64GB -> nl, 48GB -> compact, 32GB -> q2-xs
+    # and emits ./Mistral-5-Nano-Frank/... in CLI recipes.
     m5_ladder = build_vram_ladder("mistral-5-nano", vram_tiers_gb=None)
     assert [r.tier_label for r in m5_ladder] == ["64GB", "48GB", "32GB", "24GB", "16GB", "12GB"]
     m5_by = {r.tier_label: r for r in m5_ladder}
     assert m5_by["64GB"].artifact_name == "nl"
+    assert "./Mistral-5-Nano-Frank/nl" in m5_by["64GB"].xe_serve_cmd
     assert m5_by["48GB"].artifact_name == "compact"
+    assert "./Mistral-5-Nano-Frank/compact" in m5_by["48GB"].xe_serve_cmd
     assert (m5_by["48GB"].weights_gpu_gib + m5_by["48GB"].vision_gpu_gib) == pytest.approx(35.281, abs=0.01)
     assert m5_by["32GB"].artifact_name == "q2-xs"
+    assert "./Mistral-5-Nano-Frank/q2-xs" in m5_by["32GB"].xe_serve_cmd
     assert (m5_by["32GB"].weights_gpu_gib + m5_by["32GB"].vision_gpu_gib) == pytest.approx(26.531, abs=0.01)
 
 

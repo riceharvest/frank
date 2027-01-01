@@ -108,6 +108,8 @@ Receipts: [`b70_xe_serve_qwen4_quantsep_2m.json`](../results/b70_xe_serve_qwen4_
 
 ## 4. Cross-Format KIndex / KaiBrix Calibration (All 4 Flagship Models)
 
+> *Note:* KaiBrix scores for `q2/` and experimental `q2-xs/` ultra-compression tiers are KIndex Pareto size-curve estimates (`95%` band) pending full `QuantSep-2m` KL/ΔPPL runs.
+
 Reproduce [`results/kindex_cross_format_comparison.json`](../results/kindex_cross_format_comparison.json) and [`results/kindex_estimates_4models.json`](../results/kindex_estimates_4models.json) with:
 
 ```bash

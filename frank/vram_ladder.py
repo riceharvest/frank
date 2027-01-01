@@ -1205,11 +1205,12 @@ def _compute_gpu_weight_bytes(
     ple_gpu = 0 if offload_engram_ple else ple_total
     ple_host = ple_total if offload_engram_ple else 0
 
-    # Reconcile non-PLE flagship artifacts against verified `results/*_frank_receipt.json` totals
-    # so weight GiB matches published HF `model.frk1` files cleanly.
+    # Reconcile all 4 flagship models against verified `results/*_frank_receipt.json` totals
+    # so `weights_gpu_gib + vision_gpu_gib + compensators_gpu_gib + ple_host_gib == total_counted_bytes`
+    # matches published HF `model.frk1` files cleanly with zero under-estimation.
     slug = _canonical_flagship_slug(profile)
     if (
-        slug in ("inkling-2-mini", "muse-glimmer-30b", "mistral-5-nano")
+        slug in ("inkling-2-mini", "muse-glimmer-30b", "mistral-5-nano", "qwen4-35b-a3b")
         and lm_head_mode == "zipf_native"
         and cpu_offload_layers == 0
     ):
@@ -1224,7 +1225,8 @@ def _compute_gpu_weight_bytes(
             full_lm = attn_b + spine_b + int(round(profile.interior_mlp_params * eff_int_bpp)) + lm_head_b + int(round(profile.embed_tokens_params * embed_bpp))
             full_comp = _compensator_bytes(profile, can_comp_rank)
             full_vis = int(round(profile.vision_params * vis_bpp))
-            delta = rec_total - (full_lm + full_comp + full_vis)
+            non_ple_target = max(0, rec_total - ple_total)
+            delta = non_ple_target - (full_lm + full_comp + full_vis)
             if slug == "mistral-5-nano" and regime.name == "nl" and delta > 0:
                 # Reconcile full-artifact residual across LM and BF16 vision so `vis->off` yields ~56.05 GiB LM-only (64GB fit).
                 lm_bump = int(round(0.375 * GIB))
@@ -1420,6 +1422,9 @@ def plan_vram_tier(
         eligible_regimes.append(compact_reg)
     if q2_eligible:
         eligible_regimes.extend([q2_reg, q2_xs_reg])
+    receipt_tiers = _load_verified_receipt_tables().get(_canonical_flagship_slug(profile) or "", None)
+    if receipt_tiers is not None:
+        eligible_regimes = [r for r in eligible_regimes if r.artifact_name in receipt_tiers] or [nl_reg]
 
     def _pick_comp_rank(reg: _WeightRegime, max_budget: int) -> Tuple[int, int]:
         if profile.is_moe or profile.compensable_linear_count <= 0:
@@ -1798,7 +1803,12 @@ def plan_vram_tier(
         )
 
     # Construct ready-to-run CLI commands pointing at the deduplicated artifact folder (`nl` or `compact` / `q2` / `q2-xs`)
-    slug = profile.name.split("/")[-1]
+    is_nemochonk = profile.model_type in ("nemochonk", "nemochonk_text", "mistral_5_nano")
+    slug = (
+        "Mistral-5-Nano"
+        if (is_nemochonk or profile.name.strip().lower().endswith("nemochonk-nano-95b-a7b-preview"))
+        else profile.name.split("/")[-1]
+    )
     artifact_dir = f"./{slug}-Frank/{reg.artifact_name}"
     eff_cmd_attn = (
         eff_reg.dense_attn_codec
@@ -1844,11 +1854,24 @@ def plan_vram_tier(
     xe_parts = [
         "xe-serve",
         f"--model {artifact_dir}",
-        f"--ctx-len {achieved_ctx}",
+        f"--max-seq {achieved_ctx}",
     ]
     if kv_name != "bf16":
-        xe_parts.append(f"--kv-cache-dtype {kv_name}")
-    is_nemochonk = profile.model_type in ("nemochonk", "nemochonk_text", "mistral_5_nano")
+        if profile.model_type in ("muse_glimmer", "muse_glimmer_text"):
+            # `xe-serve` does not support `--kv-quant fp8` for Muse-Glimmer (bf16 or int4 only).
+            xe_kv_val: Optional[str] = "int4" if kv_name == "int4" else None
+        else:
+            xe_kv_map = {
+                "fp8": "int8",
+                "manifold_4b4b": "manifold_4b",
+                "manifold_4b3b": "manifold_3b",
+                "manifold_3b3b": "manifold_3b",
+                "manifold_4b2b": "manifold_4b_s4d2b",
+                "manifold_s4d_2b2b": "manifold_s4d2b",
+            }
+            xe_kv_val = xe_kv_map.get(kv_name, kv_name)
+        if xe_kv_val is not None:
+            xe_parts.append(f"--kv-quant {xe_kv_val}")
     if profile.is_moe and moe_cache_slots > 0:
         if is_nemochonk:
             routed_total_gib = (profile.interior_mlp_params * _interior_codec_bpp(profile, reg)) / float(GIB)
@@ -2281,10 +2304,32 @@ def build_hf_ladder_release(
         if push_hf_repo:
             api.create_repo(repo_id=push_hf_repo, repo_type="model", exist_ok=True)
 
+    def _requires_streaming_path(src: Any) -> bool:
+        try:
+            src_p = Path(src)
+            if not src_p.is_dir():
+                return load_model_profile(src).model_type in ("inkling2_loop", "nemochonk", "nemochonk_text", "mistral_5_nano")
+            from .arch_adapters import is_mistral_params_dir
+            from .hf_quantize import SafetensorsShardReader, _detect_native_quant_from_safetensors
+
+            if is_mistral_params_dir(src_p):
+                return True
+            if load_model_profile(src_p).model_type in ("inkling2_loop", "nemochonk", "nemochonk_text", "mistral_5_nano"):
+                return True
+            reader_chk = SafetensorsShardReader(src_p)
+            nq_chk = _detect_native_quant_from_safetensors(src_p, None, reader_chk)
+            return (
+                bool(nq_chk.is_native_fp4_qat)
+                or bool(nq_chk.is_mixed_prequantized)
+                or any(f in ("nvfp4", "mxfp4", "mxfp8") for f in (nq_chk.source_formats or ()))
+            )
+        except Exception:
+            return False
+
     use_single_pass = (
         bool(single_pass)
         if single_pass is not None
-        else (len(artifacts) > 1 and not cleanup_after_upload)
+        else (len(artifacts) > 1 and not cleanup_after_upload and not _requires_streaming_path(model_or_path))
     )
 
     tmp_cache_ctx = None

@@ -86,31 +86,32 @@ xe-serve --model ./muse-frank/nl --max-seq 65536 --no-vision
 
 ### Pick Your Model & VRAM Tier (`8 / 12 / 16 / 24 / 32 / 48 / 64+ GB`)
 
-Frank uses a **pure-VRAM downward ladder** (`nl/` → `compact/` → `q2/` → `q2-xs/`) derived from one verified ground truth (`results/*_frank_receipt.json` + `frank ladder`) so every model runs **100% in GPU VRAM** wherever the quantized weights fit (`Muse-30B` and `Inkling-2-Mini` across `8–64+ GB`; `Qwen4-35B-A3B` across `12–64+ GB` with host-mmap `GateRQ` PLE; `Mistral 5 Nano` across `32–64+ GB` — `64 GB+ nl/`, `48 GB compact/` at `37.88 GB / 3.03 bpw`, `32 GB q2-xs/` at `28.49 GB / 2.28 bpw`). Host offload is used **only** as an explicit fallback when a model physically exceeds small-GPU VRAM (`<= 24 GB` for 95B `Mistral 5 Nano`, `8 GB` for 35B `Qwen4`).
+Frank uses a **pure-VRAM downward ladder** (`nl/` → `compact/` → `q2/` → `q2-xs/`) derived from one verified ground truth (`results/*_frank_receipt.json` + `frank ladder`) so models run **in GPU VRAM** across consumer & workstation brackets (`Muse-30B` and `Inkling-2-Mini` across `8–64+ GB`; `Qwen4-35B-A3B` across `12–64+ GB` with host-mmap `GateRQ` PLE; `Mistral 5 Nano` across `32–64+ GB` — `64 GB+ nl/`, `48 GB compact/` at `37.88 GB / 3.03 bpw`, `32 GB q2-xs/` at `28.49 GB / 2.28 bpw`). Explicit host offload is used only when a model physically exceeds small-GPU VRAM (`<= 24 GB` for 95B `Mistral 5 Nano`, `8 GB` for 35B `Qwen4`).
 
 | Model | Shipped Tiers (`Disk / no_emb / bpw`) | `48–64+ GB` | `32 GB` | `24 GB` | `16 GB` | `12 GB` | `8 GB` |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **[`Muse-Glimmer-1.5-30B`](https://huggingface.co/darioooooo0o/Muse-Glimmer-1.5-30B-Frank)** | `nl/` (`23.57G` / `17.17G` / `6.33`) · `compact/` (`19.73G` / `13.33G` / `5.30`) · `q2/` (`12.21G` / `10.40G` / `3.28`) · `q2-xs/` (`8.26G` / `6.91G` / `2.22`) | `nl/` all-GPU (`23.14G`, `64K BF16`) | `nl/` all-GPU (`23.14G`, `64K BF16`) | `nl/` `vis→off` (`19.55G`, `64K BF16`) | `compact/` (`13.48G`, `64K BF16`, 100% VRAM) | `q2/` (`10.80G`, `16K FP8`, 100% VRAM) | `q2-xs/` (`7.20G`, `28K FP8`, 100% VRAM) |
-| **[`Qwen4-35B-A3B`](https://huggingface.co/darioooooo0o/Qwen4-35B-A3B-Frank)** | `nl/` (`33.79G` / `21.32G` / `4.76`) · `compact/` (`28.28G` / `15.81G` / `3.98`) · `q2-xs/` (`22.07G` / `10.77G` / `3.11`; `9.70G` GPU + `9.84G` PLE) | `nl/` `PLE→host` (`23.21G`, `64K BF16`) | `nl/` `PLE→host` (`23.21G`, `64K BF16`) | `nl/` `PLE→host` (`21.43G`, `64K BF16`) | `compact/` `PLE→host` (`14.36G`, `64K 4b4b`, 100% VRAM) | `q2-xs/` `PLE→host` (`10.75G`, `32K BF16`, 100% VRAM) | `q2-xs/` fallback (`7.08G`, `moe_cache=55%`) |
-| **[`Inkling-2-Mini`](https://huggingface.co/darioooooo0o/Inkling-2-Mini-Frank)** | `nl/` (`16.86G` / `15.30G` / `5.11`) · `compact/` (`12.49G` / `10.93G` / `3.79`) · `q2/` (`8.54G` / `8.09G` / `2.59`) · `q2-xs/` (`7.43G` / `6.99G` / `2.25`) | `nl/` all-GPU (`17.08G`, `64K BF16`) | `nl/` all-GPU (`17.08G`, `64K BF16`) | `nl/` all-GPU (`17.08G`, `64K BF16`) | `compact/` all-GPU (`13.01G`, `64K BF16`) | `q2/` all-GPU (`8.82G`, `32K BF16`) | `q2-xs/` `vis→off` (`7.19G`, `32K 4b3b`, 100% VRAM) |
-| **[`Mistral 5 Nano`](https://huggingface.co/darioooooo0o/Mistral-5-Nano-Frank)** | `nl/` (`63.01G` / `58.12G` / `5.03`) · `compact/` (`37.88G` / `36.51G` / `3.03`) · `q2-xs/` (`28.49G` / `27.11G` / `2.28`) | `64G+`: `nl/` (`56.86G`); `48G`: `compact/` (`36.09G`, 100% VRAM) | `q2-xs/` all-GPU (`27.34G`, `64K BF16`, **100% VRAM**) | `q2-xs/` fallback (`--expert-vram-slots 358 --moe-cpu-cold auto --moe-host-gb 8`) | `q2-xs/` fallback (`--expert-vram-slots 179 --moe-cpu-cold auto --moe-host-gb 15`) | `q2-xs/` fallback (`--expert-vram-slots 77 --moe-cpu-cold auto --moe-host-gb 18`) | *Exceeds `7.20 GiB` at `2.28 bpw`* |
+| **[`Muse-Glimmer-1.5-30B`](https://huggingface.co/darioooooo0o/Muse-Glimmer-1.5-30B-Frank)** | `nl/` (`23.57G` / `17.17G` / `6.33`) · `compact/` (`19.73G` / `13.33G` / `5.30`) · `q2/` (`12.21G` / `10.40G` / `3.28`) · `q2-xs/` (`8.26G` / `6.91G` / `2.22`) | `nl/` all-GPU (`23.14G`, `64K bf16`) | `nl/` all-GPU (`23.14G`, `64K bf16`) | `nl/` `vis→off` (`19.55G`, `64K bf16`) | `compact/` `vis→off, emb→CPU` (`13.48G`, `64K bf16`) | `q2/` `vis→off` (`10.80G`, `16K / 36K`) | `q2-xs/` `vis→off` (`7.20G`, `28K / 60K`) |
+| **[`Qwen4-35B-A3B`](https://huggingface.co/darioooooo0o/Qwen4-35B-A3B-Frank)** | `nl/` (`33.79G` / `21.32G` / `4.76`) · `compact/` (`28.28G` / `15.81G` / `3.98`) · `q2-xs/` (`22.07G` / `10.77G` / `3.11`; `9.70G` GPU + `9.84G` PLE) | `nl/` `PLE→host` (`23.21G`, `64K bf16`) | `nl/` `PLE→host` (`23.21G`, `64K bf16`) | `nl/` `PLE→host, vis→off, emb→CPU` (`21.43G`) *(or `compact/` `20–24G`)* | `q2-xs/` `PLE→host` (`12.29G` tot / `10.72G` W, `64K bf16`) | `q2-xs/` `PLE→host, vis→off, emb→CPU` (`10.71G`, `32K manifold_4b`) | `q2-xs/` fallback (`7.11G`, `moe_cache=45%`) |
+| **[`Inkling-2-Mini`](https://huggingface.co/darioooooo0o/Inkling-2-Mini-Frank)** | `nl/` (`16.86G` / `15.30G` / `5.11`) · `compact/` (`12.49G` / `10.93G` / `3.79`) · `q2/` (`8.54G` / `8.09G` / `2.59`) · `q2-xs/` (`7.43G` / `6.99G` / `2.25`) | `nl/` all-GPU (`17.08G`, `64K bf16`) | `nl/` all-GPU (`17.08G`, `64K bf16`) | `nl/` all-GPU (`17.08G`, `64K bf16`) | `compact/` all-GPU (`13.01G`, `64K bf16`) | `q2/` all-GPU (`8.82G`, `32K bf16`) | `q2-xs/` `vis→off` (`7.19G`, `32K manifold_4b3b 0.13G`) |
+| **[`Mistral 5 Nano`](https://huggingface.co/darioooooo0o/Mistral-5-Nano-Frank)** | `nl/` (`63.01G` / `58.12G` / `5.03`) · `compact/` (`37.88G` / `36.51G` / `3.03`) · `q2-xs/` (`28.49G` / `27.11G` / `2.28`) | `64G+`: `nl/` (`56.86G`); `48G`: `compact/` (`36.09G` all-GPU) | `q2-xs/` all-GPU (`27.34G`, `64K bf16`, **100% VRAM**) | `q2-xs/` fallback (`--expert-vram-slots 358 --moe-cpu-cold auto --moe-host-gb 8`) | `q2-xs/` fallback (`--expert-vram-slots 179 --moe-cpu-cold auto --moe-host-gb 15`) | `q2-xs/` fallback (`--expert-vram-slots 77 --moe-cpu-cold auto --moe-host-gb 18`) | *Exceeds `7.20 GiB` at `2.28 bpw`* |
 
-> **Note (`Mistral 5 Nano`):** On `32 GB` (`q2-xs/`), `48 GB` (`compact/`), and `64 GB+` (`nl/`), all weights run **100% in VRAM**. On `<= 24 GB` fallback tiers, launch `xe-serve` with `--expert-vram-slots <N> --moe-cpu-cold auto --moe-host-gb <GiB>` (never `--moe-cache-slots`). Generate exact commands anytime via `frank ladder mistral-5-nano --serve-matrix`.
+> **Notes:** (1) On `Mistral 5 Nano` `32 GB` (`q2-xs/`), `48 GB` (`compact/`), and `64 GB+` (`nl/`), all weights run in VRAM; `<= 24 GB` fallbacks require `xe-serve --expert-vram-slots <N> --moe-cpu-cold auto --moe-host-gb <GiB>` (never `--moe-cache-slots`). (2) `Qwen4` `compact/` (`3.98 bpw`, `15.81 GB` core) is also shipped for `20–24 GB` pure-VRAM users. (3) Run `frank ladder <model> --serve-matrix` for exact per-GPU commands.
 
 ```bash
-# Muse-Glimmer-1.5-30B (24 GB nl/ or 12 GB q2/, 100% in-VRAM):
+# Muse-Glimmer-1.5-30B (24 GB nl/ via vLLM, or 12 GB q2/ via xe-serve --max-seq):
 vllm serve ./muse-frank/nl --quantization frank --load-format frank --gpu-memory-utilization 0.9 --max-model-len 65536 --language-model-only
-vllm serve ./muse-frank/q2 --quantization frank --load-format frank --gpu-memory-utilization 0.9 --max-model-len 16384 --language-model-only --kv-cache-dtype fp8
+xe-serve --model ./muse-frank/q2 --max-seq 16384 --no-vision
 
-# Qwen4-35B-A3B (12 GB q2-xs/ 100% weights in-VRAM + 9.84 GiB host-mmap GateRQ PLE):
-FRANK_HOST_MMAP_PLE=1 vllm serve ./qwen4-frank/q2-xs --quantization frank --load-format frank --gpu-memory-utilization 0.9 --max-model-len 32768 --language-model-only
+# Qwen4-35B-A3B (16 GB q2-xs/ pure-VRAM core + 9.84 GiB host-mmap GateRQ PLE):
+FRANK_HOST_MMAP_PLE=1 vllm serve ./qwen4-frank/q2-xs --quantization frank --load-format frank --gpu-memory-utilization 0.9 --max-model-len 65536
 
-# Inkling-2-Mini (16 GB compact/ or 12 GB q2/, all-GPU 100% in-VRAM):
+# Inkling-2-Mini (12 GB q2/ all-GPU, or 8 GB q2-xs/ w/ ManifoldKV 3-bit on xe-serve):
 xe-serve --model ./inkling-frank/q2 --max-seq 32768
+xe-serve --model ./inkling-frank/q2-xs --max-seq 32768 --kv-quant manifold_3b --no-vision
 
 # Mistral 5 Nano (32 GB q2-xs/ all-GPU in-VRAM, or 24 GB fallback via --expert-vram-slots):
-xe-serve --model ./mistral5-frank/q2-xs --ctx-len 65536
-xe-serve --model ./mistral5-frank/q2-xs --ctx-len 65536 --expert-vram-slots 358 --moe-cpu-cold auto --moe-host-gb 8 --no-vision
+xe-serve --model ./mistral5-frank/q2-xs --max-seq 65536
+xe-serve --model ./mistral5-frank/q2-xs --max-seq 65536 --expert-vram-slots 358 --moe-cpu-cold auto --moe-host-gb 8 --no-vision
 ```
 
 ---
@@ -186,6 +187,8 @@ Full telemetry, ablations, B70 `QuantSep-2m` tables, and KIndex breakdowns live 
 | **Qwen4-35B-A3B** | `21.32G` / `4.76` → **94.94** | `15.81G` / `3.98` → **89.80** | `q2-xs`: `10.77G` / `3.11` → **63.54** | `EXL3-HQ 5.00` (`95.1`), `EXL3-KFC 3.50` (`89.9`), `EXL3-v3-12GB` (`59.1`) |
 | **Inkling-2-Mini** | `15.30G` / `5.11` → **98.21** | `10.93G` / `3.79` → **96.64** | `q2`: `8.09G` / `2.59` → **89.47** · `q2-xs`: `6.99G` / `2.25` → **82.60** | `UD-IQ4_XS` (`98.2`), `EXL3 3.10` (`96.1`), `kaiPTQ Q2_K_S` (`88.6`) |
 | **Mistral 5 Nano** | `58.12G` / `5.03` → **99.20** | `36.51G` / `3.03` → **92.69** | `q2-xs`: `27.11G` / `2.28` → **83.22** | `GGUF MXFP4` (`99.2`), `EXL3 sc_3.12` (`94.5`), `Gyro-GGUF` (`83.2`) |
+
+> *Note:* KaiBrix scores for `q2/` and experimental `q2-xs/` ultra-compression tiers are KIndex Pareto size-curve estimates (`95%` band) pending full `QuantSep-2m` KL/ΔPPL runs.
 
 ---
 

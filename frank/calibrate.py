@@ -87,7 +87,10 @@ def classify_layer_protection(name: str) -> str:
     if spine_role in ("bf16_spine", "gdp_gdn_recurrent"):
         return "fp8_or_bf16_protected"
     lname = name.lower()
-    if any(tok in lname for tok in ("router", "moe.gate", "mlp.gate.weight", "block_sparse_moe.gate")):
+    if (
+        any(tok in lname for tok in ("router", "moe.gate", "mlp.gate.weight", "block_sparse_moe.gate", "feed_forward.gate."))
+        or re.search(r"(?:^|\.)(?:layers|h|blocks|layer)\.\d+\.gate(?:\.(?:weight|bias)(?:$|\.)|$)", lname)
+    ):
         return "fp32_router"
     if "k_proj.bias" in lname or "k_bias" in lname:
         return "fp16_k_bias"
@@ -471,7 +474,7 @@ def _resolve_rank_aware_hessian_regime(
     if t >= k:
         return float(base_damping), True
     ratio = float(k) / float(t)
-    if t < max(int(min_full_hessian_t), k // 4):
+    if t <= max(int(min_full_hessian_t), k // 4):
         eff_damping = max(float(base_damping), min(4.0, 0.50 * ratio))
         return eff_damping, False
     eff_damping = max(float(base_damping), min(4.0, 0.15 * ratio))
@@ -813,6 +816,12 @@ def schur_replay_gptaq_quantize(
         w_scaled = wf * d.unsqueeze(0)
         t_rows = int(x_scaled.shape[0])
         eff_damping, allow_dense_ldlq = _resolve_rank_aware_hessian_regime(t_rows, k, damping)
+        # Mode-M already equalizes block energy with H_32; for K >= 256, require T > K//2
+        # (and heavy ridge shrinkage for T < K) so rank-deficient LDLQ cannot overfit unseen tokens.
+        if t_rows < int(k) and int(k) >= 256:
+            eff_damping = max(eff_damping, min(4.0, 0.50 * float(k) / float(max(t_rows, 1))))
+            if t_rows <= max(128, int(k) // 2):
+                allow_dense_ldlq = False
         use_woodbury = t_rows < int(k) and int(k) >= 512
         woodbury_fac: Optional[Tuple[float, float, torch.Tensor]] = None
         h = None
@@ -1574,6 +1583,12 @@ def schur_replay_mxfp_quantize(
         w_scaled = wf * d.unsqueeze(0)
         t_rows = int(x_scaled.shape[0])
         eff_damping, allow_dense_ldlq = _resolve_rank_aware_hessian_regime(t_rows, k, damping)
+        # Mode-M already equalizes block energy with H_32; for K >= 256, require T > K//2
+        # (and heavy ridge shrinkage for T < K) so rank-deficient LDLQ cannot overfit unseen tokens.
+        if t_rows < int(k) and int(k) >= 256:
+            eff_damping = max(eff_damping, min(4.0, 0.50 * float(k) / float(max(t_rows, 1))))
+            if t_rows <= max(128, int(k) // 2):
+                allow_dense_ldlq = False
         use_woodbury = t_rows < int(k)
 
         seed_cands = [chosen_seed]
@@ -1680,7 +1695,13 @@ def schur_replay_mxfp_quantize(
     mse_uncal = _eval_obj(torch.matmul(x_best_scaled, q_uncal.dequantize().T))
     w_mse_uncal = float((w_best_scaled - q_uncal.dequantize()).pow(2).mean().item())
     w_mse_best = float((w_best_scaled - best_q.dequantize()).pow(2).mean().item())
-    overfit_guard = int(xq_f.shape[0]) < k and w_mse_best > 1.25 * max(w_mse_uncal, 1e-18)
+    t_eff = int(xq_f.shape[0])
+    if t_eff < k and int(k) >= 256:
+        # Strict isotropic generalization guard: on unseen tokens outside span(X_cal),
+        # unseen MSE tracks weight-space MSE; reject LDLQ if it inflates ||W - W_hat||^2.
+        overfit_guard = w_mse_best > 1.005 * max(w_mse_uncal, 1e-18)
+    else:
+        overfit_guard = t_eff < k and w_mse_best > 1.25 * max(w_mse_uncal, 1e-18)
     if mse_uncal < best_mse or overfit_guard:
         best_q = q_uncal
         best_mse = mse_uncal

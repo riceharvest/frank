@@ -168,6 +168,7 @@ _HYPER_CONN_RE = re.compile(
 )
 
 _BF16_SPINE_KEYWORDS = (
+    "indexer.",
     "indexer.q",
     "indexer.k",
     "indexer_q",
@@ -551,7 +552,9 @@ def _extract_expert_index(name: str) -> Optional[int]:
 
 def _is_gdn_or_recurrent(name: str) -> bool:
     lname = name.lower()
-    return any(tok in lname for tok in _GDN_KEYWORDS)
+    return any(tok in lname for tok in _GDN_KEYWORDS) or (
+        classify_law5_spine_role(name) == "gdp_gdn_recurrent"
+    )
 
 
 def _is_shared_expert(name: str) -> bool:
@@ -565,7 +568,11 @@ def _is_hyper_conn_or_residual_mixer(name: str) -> bool:
 
 def _is_bf16_strict_spine(name: str) -> bool:
     lname = name.lower()
-    return any(tok in lname for tok in _BF16_SPINE_KEYWORDS)
+    return (
+        lname.startswith("indexer.")
+        or any(tok in lname for tok in _BF16_SPINE_KEYWORDS)
+        or classify_law5_spine_role(name) == "bf16_spine"
+    )
 
 
 def _quantize_engram_gaterq_4bit(
@@ -6390,8 +6397,8 @@ def quantize_hf_model_streaming(
                         fusion_group=0,
                         rot_seed=0,
                         s_global=1.0,
-                        group_size=1,
-                        superblock_size=1,
+                        group_size=128,
+                        superblock_size=128,
                         extra_meta={
                             "storage": "fp8_row",
                             "role": "moe_packed_3d_l0_fp8" if (lidx_cur == 0 or lidx_cur == first_moe_li) else "moe_packed_3d_fp8",
@@ -6753,8 +6760,8 @@ def quantize_hf_model_streaming(
                 fusion_group=0,
                 rot_seed=0,
                 s_global=1.0,
-                group_size=1,
-                superblock_size=1,
+                group_size=128,
+                superblock_size=128,
                 extra_meta={
                     "storage": "fp8_row",
                     "role": "moe_packed_3d_l0_fp8" if (lidx_cur == 0 or lidx_cur == first_moe_li) else "moe_packed_3d_fp8",
@@ -7983,13 +7990,28 @@ def quantize_hf_model_multi_tier(
     reader = SafetensorsShardReader(model_dir)
     native_q = _detect_native_quant_from_safetensors(model_dir, config, reader)
     arch = _detect_architecture_from_safetensors(config, reader)
+    has_unstacked_mistral_2d_moe = any(
+        ".feed_forward.experts." in k and re.search(r"\.experts\.\d+\.w[123]\.weight$", k)
+        for k in reader.weight_map.keys()
+    )
+    if (
+        bool(native_q.is_native_fp4_qat)
+        or bool(native_q.is_mixed_prequantized)
+        or any(f in ("nvfp4", "mxfp4", "mxfp8") for f in (native_q.source_formats or ()))
+        or arch.model_type == "inkling2_loop"
+        or has_unstacked_mistral_2d_moe
+    ):
+        raise NotImplementedError(
+            f"quantize_hf_model_multi_tier does not support pre-quantized ({native_q.kind}/{native_q.source_formats}), "
+            f"inkling2_loop, or unstacked Mistral-2D-MoE checkpoints; use quantize_hf_model(..., streaming=True) / quantize_hf_model_streaming."
+        )
 
     lm_head_weight_name = f"{arch.lm_head_name}.weight" if arch.lm_head_name else None
     embed_weight_name = f"{arch.embed_tokens_name}.weight" if arch.embed_tokens_name else None
 
     all_param_keys = [
         k for k in sorted(reader.weight_map.keys())
-        if not k.endswith(".weight_scale_inv") and not k.endswith(".scale_inv")
+        if not _is_quant_aux_tensor(k)
     ]
     bf16_baseline_bytes = 0
     lm_core_param_count_mt = 0
@@ -8398,13 +8420,34 @@ def quantize_hf_model_multi_tier(
             return None, []
 
         # Build canonical dedup key so identical quantized tensors across tiers are computed ONCE!
-        if _is_bf16_strict_spine(pname):
-            dkey: Any = (pname, "bf16_spine")
+        # Check M1 Law-5 predicates FIRST so fp32_spine / bf16_spine / k_bias / gdp_gdn_recurrent
+        # follow the exact same strict precision hierarchy as quantize_hf_model_streaming.
+        law5_role = classify_law5_spine_role(pname)
+        if law5_role == "fp32_spine" or pname in router_weight_names or pname in router_bias_names:
+            validate_law5_spine_tensor(pname, precision="fp32", role=law5_role or "fp32_spine")
+            rec_role = (
+                "hyper_conn_bf16_protected"
+                if _is_hyper_conn_or_residual_mixer(pname)
+                else ("fp32_router" if (pname in router_weight_names or pname in router_bias_names) else "fp32_spine")
+            )
+            dkey: Any = (pname, "fp32_spine", rec_role)
             if dkey in dedup_cache:
                 st["dedup_hits"] += 1
                 return dedup_cache[dkey], []
             st["dedup_misses"] += 1
-            obj = make_raw_frk1_record(pname, w.to(torch.bfloat16), role="bf16_spine_protected")
+            obj = make_raw_frk1_record(pname, w.to(torch.float32), role=rec_role)
+            dedup_cache[dkey] = obj
+            return obj, []
+
+        if law5_role == "bf16_spine" or _is_bf16_strict_spine(pname):
+            spine_dt = torch.float32 if w.dtype == torch.float32 else torch.bfloat16
+            validate_law5_spine_tensor(pname, precision=("fp32" if spine_dt == torch.float32 else "bf16"), role="bf16_spine")
+            dkey = (pname, "bf16_spine", spine_dt)
+            if dkey in dedup_cache:
+                st["dedup_hits"] += 1
+                return dedup_cache[dkey], []
+            st["dedup_misses"] += 1
+            obj = make_raw_frk1_record(pname, w.to(spine_dt), role="bf16_spine_protected")
             dedup_cache[dkey] = obj
             return obj, []
 
@@ -8455,18 +8498,10 @@ def quantize_hf_model_multi_tier(
             dedup_cache[dkey] = rec_e8
             return rec_e8, []
 
-        if pname in router_weight_names or pname in router_bias_names:
-            dkey = (pname, "fp32_router")
-            if dkey in dedup_cache:
-                st["dedup_hits"] += 1
-                return dedup_cache[dkey], []
-            st["dedup_misses"] += 1
-            obj = make_raw_frk1_record(pname, w.to(torch.float32), role="fp32_router")
-            dedup_cache[dkey] = obj
-            return obj, []
-
-        if pname in k_bias_by_name:
-            st["k_proj_biases_meta"][pname] = {"layer_idx": int(k_bias_by_name[pname]), "dtype_contract": "fp32"}
+        if law5_role == "fp16_or_fp32_k_bias" or pname in k_bias_by_name:
+            validate_law5_spine_tensor(pname, precision="fp32", role="fp16_or_fp32_k_bias")
+            if pname in k_bias_by_name:
+                st["k_proj_biases_meta"][pname] = {"layer_idx": int(k_bias_by_name[pname]), "dtype_contract": "fp32"}
             dkey = (pname, "fp32_k_bias")
             if dkey in dedup_cache:
                 st["dedup_hits"] += 1
@@ -8476,7 +8511,7 @@ def quantize_hf_model_multi_tier(
             dedup_cache[dkey] = obj
             return obj, []
 
-        if pname in gdn_weight_names or _is_gdn_or_recurrent(pname):
+        if law5_role == "gdp_gdn_recurrent" or pname in gdn_weight_names or _is_gdn_or_recurrent(pname):
             dkey = (pname, "gdn")
             if dkey in dedup_cache:
                 st["dedup_hits"] += 1
@@ -8484,11 +8519,15 @@ def quantize_hf_model_multi_tier(
             st["dedup_misses"] += 1
             if pname in unit_fp8_pt:
                 orig_fp8, orig_sc_inv, orig_blk = unit_fp8_pt[pname]
+                validate_law5_spine_tensor(pname, precision="fp8", error_feedback=True, role="gdp_gdn_recurrent")
                 obj = make_fp8_block_frk1_record(pname, orig_fp8, orig_sc_inv, block_size=orig_blk, role="gdn_native_fp8_passthrough")
             elif w.ndim == 2 and min(w.shape) >= 32:
+                validate_law5_spine_tensor(pname, precision="fp8", error_feedback=True, role="gdp_gdn_recurrent")
                 obj = make_fp8_row_frk1_record(pname, w, role="gdn_fp8_ef", device=dev)
             else:
-                obj = make_raw_frk1_record(pname, w.to(dtype), role="gdn_bf16_protected")
+                gdn_dt = torch.float32 if w.dtype == torch.float32 else dtype
+                validate_law5_spine_tensor(pname, precision=("fp32" if gdn_dt == torch.float32 else "bf16"), role="gdp_gdn_recurrent")
+                obj = make_raw_frk1_record(pname, w.to(gdn_dt), role="gdn_bf16_protected")
             dedup_cache[dkey] = obj
             return obj, []
 

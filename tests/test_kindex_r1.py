@@ -11,6 +11,7 @@ from frank.kindex import (
     DEFAULT_KINDEX_SNAPSHOT_PATH,
     MonotonePCHIP,
     TARGET_MODEL_SLUGS,
+    estimate_frank_ladder,
     estimate_kaibrix_score,
     fit_all_kindex_models,
     fit_kindex_model,
@@ -148,3 +149,11 @@ def test_estimate_kindex_cli_script_runs_and_emits_json_and_markdown(tmp_path: P
     assert "Mistral 5 Nano" in md_txt
     forbidden_tok = "qwen" + "3"
     assert forbidden_tok not in md_txt.lower()
+
+    # Verify estimate_frank_ladder prefers receipt profiles & supports q2-xs cleanly
+    qwen_ladder = estimate_frank_ladder("qwen4-35b-a3b", tiers=("nl", "compact", "q2-xs"))
+    assert list(qwen_ladder.keys()) == ["nl", "compact", "q2-xs"]
+    assert math.isclose(qwen_ladder["q2-xs"].no_emb_gb, 10.771, abs_tol=1e-3)
+    glimmer_ladder = estimate_frank_ladder("glimmer-1.5-30b", tiers=("nl", "compact", "q2", "q2-xs"))
+    assert list(glimmer_ladder.keys()) == ["nl", "compact", "q2", "q2-xs"]
+    assert math.isclose(glimmer_ladder["q2"].no_emb_gb, 10.399, abs_tol=1e-3)

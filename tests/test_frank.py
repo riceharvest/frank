@@ -1646,6 +1646,9 @@ class TestMilestoneM1Upgrades:
             "model.llm.middle_cycle_cross_pass_queries",
             "model.llm.middle_cycle_cross_pass_kv_queries",
             "layers.3.feed_forward.gate.router_biases",
+            "layers.3.gate.weight",
+            "model.layers.12.gate.bias",
+            "layers.5.feed_forward.gate.weight",
             "layers.0.mlp.gate.weight",
         ]
         bf16_names = [
@@ -1658,6 +1661,9 @@ class TestMilestoneM1Upgrades:
             "layers.4.ffn_connection.weight",
             "layers.71.wide_residual_readout.weight",
             "layers.5.feed_forward.routed_expert_norm.weight",
+            "layers.5.shortcut_moe_reader.read_logit",
+            "layers.4.attention_connection.writer.write_logit",
+            "layers.4.attention_connection.writer.discount.retention_logit",
         ]
         gdp_names = [
             "layers.1.gdp.q_conv1d.weight",
@@ -1728,6 +1734,31 @@ class TestMilestoneM1Upgrades:
                 )
             )
         assert exc_cfg.value.law_id == 5
+
+        # gdp_gdn_recurrent FP8_BLK128 fails closed if domain_precision.gdn_state_error_feedback=False
+        # even when gdn_state_dtype == "bf16"
+        with pytest.raises(NonCompositionLawError) as exc_gdn_ef:
+            validate_frank_config(
+                FrankConfig(
+                    layers=[
+                        LayerQuantSpec(
+                            name="layers.1.gdp.wo_gate.weight",
+                            mode=FrankMode.FP8_BLK128,
+                        )
+                    ],
+                    domain_precision=DomainPrecisionSpec(
+                        gdn_state_dtype="bf16",
+                        gdn_state_error_feedback=False,
+                    ),
+                )
+            )
+        assert exc_gdn_ef.value.law_id == 5
+
+        # Mistral-5-Nano style sublayer router names also lock in classify_layer_protection
+        from frank.calibrate import classify_layer_protection
+
+        assert classify_layer_protection("layers.3.gate.weight") == "fp32_router"
+        assert classify_layer_protection("layers.5.feed_forward.gate.weight") == "fp32_router"
 
     @pytest.mark.parametrize("bits", [4, 6])
     def test_schur_replay_mxfp_beats_rtn_including_woodbury_t_lt_k(self, bits):

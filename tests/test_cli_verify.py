@@ -434,6 +434,76 @@ def test_zero_drift_across_receipts_kindex_ladder_and_docs():
         assert legacy_offload_tok not in readme_txt, f"Unexpected primary offload token {legacy_offload_tok!r} in README.md"
     assert "q2-xs" in spec_txt
 
+    # Zero --ctx-len / --kv-cache-dtype / Muse --kv-quant fp8 in docs and xe-serve commands from build_vram_ladder
+    for doc_name, doc_txt in (("README.md", readme_txt), ("docs/benchmarks.md", bench_txt), ("docs/format_spec.md", spec_txt)):
+        assert "--ctx-len" not in doc_txt, f"Unexpected --ctx-len in {doc_name}"
+        assert "--kv-cache-dtype" not in doc_txt, f"Unexpected --kv-cache-dtype in {doc_name}"
+        assert "--kv-quant fp8" not in doc_txt, f"Unexpected --kv-quant fp8 in {doc_name}"
+
+    for slug, lkey in ladder_keys.items():
+        for rec in build_vram_ladder(lkey, shippable_only=False):
+            assert "--ctx-len" not in rec.xe_serve_cmd, f"Unexpected --ctx-len in {lkey} xe_serve_cmd"
+            assert "--kv-cache-dtype" not in rec.xe_serve_cmd, f"Unexpected --kv-cache-dtype in {lkey} xe_serve_cmd"
+            if lkey == "muse-glimmer-30b":
+                assert "--kv-quant fp8" not in rec.xe_serve_cmd, "Muse xe_serve_cmd must never emit --kv-quant fp8"
+
+    # Verify render_model_card_readme against receipts with zero hardcoded drift
+    import importlib.util
+    import sys
+    import types
+    if importlib.util.find_spec("matplotlib") is None:
+        mpl = types.ModuleType("matplotlib")
+        mpl.use = lambda *a, **kw: None
+        mpl_plt = types.ModuleType("matplotlib.pyplot")
+        mpl_patches = types.ModuleType("matplotlib.patches")
+        mpl_patches.FancyBboxPatch = object
+        mpl.pyplot = mpl_plt
+        mpl.patches = mpl_patches
+        sys.modules.setdefault("matplotlib", mpl)
+        sys.modules.setdefault("matplotlib.pyplot", mpl_plt)
+        sys.modules.setdefault("matplotlib.patches", mpl_patches)
+    from scripts.publish_hf_catalog import render_model_card_readme
+
+    for slug, rname in receipt_files.items():
+        rdata = json.loads((results_dir / rname).read_text(encoding="utf-8"))
+        tiers_data = {}
+        for tr in rdata["tiers"]:
+            tname = tr["tier"]
+            ba = tr["byte_accounting"]
+            tiers_data[tname] = {
+                "tier": tname,
+                "preset": tr["preset"],
+                "disk_gb": round(float(ba["total_counted_bytes"]) / 1e9, 3),
+                "disk_gib": round(float(ba["total_counted_bytes"]) / float(1024 ** 3), 3),
+                "byte_accounting": ba,
+                "kindex_estimate": tr["kindex_estimate"],
+                "mode_breakdown": tr.get("mode_breakdown", []),
+                "extra_metrics": tr.get("extra_metrics", {}),
+            }
+        card_md = render_model_card_readme(
+            ladder_keys[slug],
+            tiers_data,
+            rdata,
+            asset_relpath=f"assets/{ladder_keys[slug]}.png",
+        )
+        assert "--ctx-len" not in card_md
+        assert "2.75–3.00" not in card_md and "2.75-3.00" not in card_md
+        if ladder_keys[slug] == "muse-glimmer-30b":
+            assert "--kv-quant fp8" not in card_md
+        card_lines = card_md.splitlines()
+        for idx, line in enumerate(card_lines[:-1]):
+            if "xe-serve" in card_lines[idx + 1]:
+                assert "--kv-cache-dtype" not in card_lines[idx + 1]
+            if "pure-VRAM" in line:
+                nxt = card_lines[idx + 1]
+                assert "--expert-vram-slots" not in nxt
+                assert "--moe-cache-slots" not in nxt
+                assert "FRANK_OFFLOAD_EMBED_TOKENS" not in nxt
+                assert "FRANK_HOST_MMAP_PLE" not in nxt
+        for tr in rdata["tiers"]:
+            assert f"{tr['byte_accounting']['effective_bpw']:.2f}" in card_md
+            assert f"{tr['kindex_estimate']['score']:.1f}" in card_md
+
     needle = "qwen" + "3"
     targets = [
         root / "README.md",
@@ -441,6 +511,7 @@ def test_zero_drift_across_receipts_kindex_ladder_and_docs():
         root / "docs" / "format_spec.md",
         root / "scripts" / "bench_kindex_compare.py",
         root / "scripts" / "estimate_kindex.py",
+        root / "scripts" / "publish_hf_catalog.py",
         root / "tests" / "test_cli_verify.py",
         *sorted((root / "frank").glob("*.py")),
     ]

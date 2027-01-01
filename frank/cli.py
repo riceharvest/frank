@@ -1364,7 +1364,11 @@ def build_xe_serve_plan(
             pass
 
     if kv_cache_dtype and "--kv-quant" not in extra_args and "--kv-cache-dtype" not in extra_args:
-        xe_argv.extend(["--kv-cache-dtype", kv_cache_dtype])
+        kv_map = {"manifold_4b4b": "manifold_4b", "manifold_4b3b": "manifold_3b"}
+        xe_kv = kv_map.get(str(kv_cache_dtype), str(kv_cache_dtype))
+        is_muse = "muse" in model_type or "glimmer" in model_type or "muse" in str(model_dir).lower()
+        if not (is_muse and xe_kv.lower() == "fp8"):
+            xe_argv.extend(["--kv-quant", xe_kv])
     xe_argv.extend(extra_args)
 
     summary = {
