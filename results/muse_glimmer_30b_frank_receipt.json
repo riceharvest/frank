@@ -13,15 +13,15 @@
         "scale_bytes": 1411250176,
         "meta_blob_bytes": 1616384,
         "padding_bytes": 18,
-        "logical_params": 51075826688,
-        "effective_bpw": 3.6914,
-        "payload_plus_scales_bpw": 3.691,
+        "logical_params": 29776626688,
+        "effective_bpw": 6.3319,
+        "payload_plus_scales_bpw": 6.3312,
         "bf16_baseline_bytes": 59553253376,
         "compression_ratio_vs_bf16": 2.5269
       },
       "kindex_estimate": {
         "model_slug": "glimmer-1.5-30b",
-        "effective_bpw": 3.6914,
+        "effective_bpw": 6.3319,
         "no_emb_gb": 23.568,
         "score": 99.38,
         "est_lo": 95.79,
@@ -46,15 +46,15 @@
         "scale_bytes": 56470556,
         "meta_blob_bytes": 1616384,
         "padding_bytes": 458852,
-        "logical_params": 46689895424,
-        "effective_bpw": 3.3805,
-        "payload_plus_scales_bpw": 3.3795,
+        "logical_params": 29776626688,
+        "effective_bpw": 5.3007,
+        "payload_plus_scales_bpw": 5.299,
         "bf16_baseline_bytes": 59553253376,
         "compression_ratio_vs_bf16": 3.0185
       },
       "kindex_estimate": {
         "model_slug": "glimmer-1.5-30b",
-        "effective_bpw": 3.3805,
+        "effective_bpw": 5.3007,
         "no_emb_gb": 19.73,
         "score": 99.59,
         "est_lo": 96.24,
@@ -64,6 +64,72 @@
         "nearest_pareto_label": "Honkware/Muse-Glimmer-1.5-30B-exl3-6.0bpw",
         "nearest_pareto_gb": 19.9,
         "nearest_pareto_score": 99.6,
+        "delta_vs_pareto_at_size": 0.0,
+        "kl_mnat": null,
+        "delta_ppl_pct": null
+      }
+    },
+    {
+      "tier": "q2",
+      "preset": "q2",
+      "laws_verified": true,
+      "byte_accounting": {
+        "total_counted_bytes": 12205632896,
+        "weight_payload_bytes": 11886163712,
+        "scale_bytes": 313197596,
+        "meta_blob_bytes": 1616384,
+        "padding_bytes": 460900,
+        "logical_params": 29776626688,
+        "effective_bpw": 3.2793,
+        "payload_plus_scales_bpw": 3.2776,
+        "bf16_baseline_bytes": 59553253376,
+        "compression_ratio_vs_bf16": 4.8792
+      },
+      "kindex_estimate": {
+        "model_slug": "glimmer-1.5-30b",
+        "effective_bpw": 3.2793,
+        "no_emb_gb": 10.399,
+        "score": 84.74,
+        "est_lo": 81.38,
+        "est_hi": 88.09,
+        "size_curve_score": 84.74,
+        "distortion_curve_score": null,
+        "nearest_pareto_label": "Honkware/Muse-Glimmer-1.5-30B-exl3-3.0bpw",
+        "nearest_pareto_gb": 10.46,
+        "nearest_pareto_score": 84.9,
+        "delta_vs_pareto_at_size": 0.0,
+        "kl_mnat": null,
+        "delta_ppl_pct": null
+      }
+    },
+    {
+      "tier": "q2-xs",
+      "preset": "q2-xs",
+      "laws_verified": true,
+      "byte_accounting": {
+        "total_counted_bytes": 8255117952,
+        "weight_payload_bytes": 7879922688,
+        "scale_bytes": 368921856,
+        "meta_blob_bytes": 1616384,
+        "padding_bytes": 462720,
+        "logical_params": 29776626688,
+        "effective_bpw": 2.2179,
+        "payload_plus_scales_bpw": 2.2162,
+        "bf16_baseline_bytes": 59553253376,
+        "compression_ratio_vs_bf16": 7.2141
+      },
+      "kindex_estimate": {
+        "model_slug": "glimmer-1.5-30b",
+        "effective_bpw": 2.2179,
+        "no_emb_gb": 6.91,
+        "score": 49.69,
+        "est_lo": 46.34,
+        "est_hi": 53.05,
+        "size_curve_score": 49.69,
+        "distortion_curve_score": null,
+        "nearest_pareto_label": "florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt \u00b7 2.00bpw-Attn2.50",
+        "nearest_pareto_gb": 7.34,
+        "nearest_pareto_score": 54.4,
         "delta_vs_pareto_at_size": 0.0,
         "kl_mnat": null,
         "delta_ppl_pct": null
@@ -157,6 +223,86 @@
       "bytes": 80016
     },
     {
+      "path": "q2/chat_template.jinja",
+      "sha256": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+      "bytes": 17034
+    },
+    {
+      "path": "q2/config.json",
+      "sha256": "2862c465819fd140202e99b3291121d05a1a529565b96b7d6680c15c22fd86de",
+      "bytes": 6633
+    },
+    {
+      "path": "q2/frank_manifest.json",
+      "sha256": "0e21c312b47089442aff1b1323fb9b4bc4459563b330eb2d0eae8d8e4ac60f3f",
+      "bytes": 15224
+    },
+    {
+      "path": "q2/generation_config.json",
+      "sha256": "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9",
+      "bytes": 178
+    },
+    {
+      "path": "q2/model.frk1",
+      "sha256": "0fa061d692e612bb51d494f085dd34719cb21a61b719d18e0ebd844f590b1312",
+      "bytes": 12205632896
+    },
+    {
+      "path": "q2/processor_config.json",
+      "sha256": "784f0c92dc2a04ba1656d5b7f76be180d3d53a28eb20be83d1b11f8bee6849f8",
+      "bytes": 1119
+    },
+    {
+      "path": "q2/tokenizer.json",
+      "sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+      "bytes": 28129897
+    },
+    {
+      "path": "q2/tokenizer_config.json",
+      "sha256": "dc8304d83225293c06839b8773252e531dc34d109a7aa1e93ebc66a65966ef27",
+      "bytes": 80016
+    },
+    {
+      "path": "q2-xs/chat_template.jinja",
+      "sha256": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+      "bytes": 17034
+    },
+    {
+      "path": "q2-xs/config.json",
+      "sha256": "87c2d25bb76cf9a9cfea3a3fe334b3120dd831e84dc671c804e65032f7d0498a",
+      "bytes": 6638
+    },
+    {
+      "path": "q2-xs/frank_manifest.json",
+      "sha256": "b38b4fdad1b1775923abadc7c197865516af268e60c44715836ad3eb2fdd1bab",
+      "bytes": 15234
+    },
+    {
+      "path": "q2-xs/generation_config.json",
+      "sha256": "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9",
+      "bytes": 178
+    },
+    {
+      "path": "q2-xs/model.frk1",
+      "sha256": "c0f1d70814a14ccb0f30969edbbf4af0496eb7b054bcbcfc13846c9fd95ad9a7",
+      "bytes": 8255117952
+    },
+    {
+      "path": "q2-xs/processor_config.json",
+      "sha256": "784f0c92dc2a04ba1656d5b7f76be180d3d53a28eb20be83d1b11f8bee6849f8",
+      "bytes": 1119
+    },
+    {
+      "path": "q2-xs/tokenizer.json",
+      "sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+      "bytes": 28129897
+    },
+    {
+      "path": "q2-xs/tokenizer_config.json",
+      "sha256": "dc8304d83225293c06839b8773252e531dc34d109a7aa1e93ebc66a65966ef27",
+      "bytes": 80016
+    },
+    {
       "path": "assets/fig_muse_30b_microbenches_vs_parts.png",
       "sha256": "0e5f7db8c51c77987284087c94c8c5c86f6f6c972eef61471696c3904518960a",
       "bytes": 836141
@@ -168,14 +314,14 @@
     },
     {
       "path": "assets/muse_glimmer_30b_pareto.png",
-      "sha256": "158848ac33bf48517e0c562ed64bb7c0f6d78126cb3984a1fe75651bbf19d294",
-      "bytes": 346654
+      "sha256": "8ec76a224446997a8f3815ac9ccc1dc96cf999bfb7fe8de8b6651cc4005d653b",
+      "bytes": 403705
     },
     {
       "path": "config.json",
-      "sha256": "78d77fa48a141e3ff263b3bc39ed959c657fdf2b53bf79e0716c3c3b7fbcba80",
-      "bytes": 6776
+      "sha256": "f9a6e7ee6e200c5c983de7ba7ae14a7a52d79302ff2c9f48dd8d44ee20fd6dd8",
+      "bytes": 6790
     }
   ],
-  "created_utc": "2027-01-01T01:43:37Z"
+  "created_utc": "2027-01-01T09:02:43Z"
 }
