@@ -260,12 +260,12 @@ def test_default_ctx_and_low_hkv_kv_floor():
             assert r.default_ctx == (32768 if r.vram_gb <= 12.0 else 65536)
             assert r.max_ctx_manifold >= r.achieved_ctx
 
-    # Qwen4 (hybrid GDN/QSA MoE) allows `manifold_4b4b` on tight brackets (e.g. 16GB compact / 24GB bf16 lm_head)
-    q4_16_compact = plan_vram_tier(q4, 16.0, shippable_only=False)
-    assert q4_16_compact.artifact_name == "compact"
-    assert q4_16_compact.cold_moe_cpu_offload_frac == 0.0
-    assert q4_16_compact.kv_cache_dtype in ("fp8", "manifold_4b4b")
-    assert q4_16_compact.max_ctx_manifold >= q4_16_compact.achieved_ctx
+    # Qwen4 (hybrid GDN/QSA MoE) fits 16GB pure VRAM (`compact`, no MoE CPU offload) and allows ManifoldKV
+    q4_16 = plan_vram_tier(q4, 16.0, shippable_only=False)
+    assert q4_16.artifact_name == "compact"
+    assert q4_16.cold_moe_cpu_offload_frac == 0.0
+    assert q4_16.kv_cache_dtype in ("bf16", "fp8", "manifold_4b4b")
+    assert q4_16.max_ctx_manifold >= q4_16.achieved_ctx
 
 
 # =============================================================================
@@ -292,27 +292,44 @@ def test_artifact_dedup_and_5_bracket_serve_matrix():
         assert by_tier["16GB"].cold_moe_cpu_offload_frac == 0.0
         assert by_tier["16GB"].cpu_offload_layers == 0
 
+        # Every artifact tier MUST have ONE invariant effective_gpu_bpw across all GPU columns,
+        # strictly monotone (`nl > compact > q2 > q2-xs`)!
+        bpw_by_art: Dict[str, set[float]] = {}
+        for row in m_all:
+            if row.feasible:
+                bpw_by_art.setdefault(row.artifact_name, set()).add(row.effective_gpu_bpw)
+        assert all(len(v) == 1 for v in bpw_by_art.values()), f"Inconsistent bpw across columns: {bpw_by_art}"
+        ordered_bpws = [next(iter(bpw_by_art[a])) for a in art_names]
+        assert ordered_bpws == sorted(ordered_bpws, reverse=True) and len(set(ordered_bpws)) == len(ordered_bpws)
+
         if key == "muse-glimmer-30b":
             assert art_names == ["nl", "compact", "q2", "q2-xs"]
+            assert by_tier["16GB"].artifact_name == "compact"
             assert by_tier["12GB"].artifact_name == "q2"
             assert by_tier["8GB"].artifact_name == "q2-xs"
+            assert by_tier["8GB"].compensator_rank == 32
             for t in ("32GB", "24GB", "16GB", "12GB", "8GB"):
                 assert by_tier[t].cpu_offload_layers == 0
                 assert by_tier[t].cold_moe_cpu_offload_frac == 0.0
                 assert "--cpu-offload-layers" not in by_tier[t].xe_serve_cmd
+            for t in ("32GB", "24GB", "12GB", "8GB"):
+                assert by_tier[t].offload_embed_tokens is False
         else:
             assert art_names == ["nl", "compact", "q2-xs"]
+            assert by_tier["16GB"].artifact_name == "compact"
             assert by_tier["12GB"].artifact_name == "q2-xs"
             assert by_tier["12GB"].cold_moe_cpu_offload_frac == 0.0
+            assert by_tier["12GB"].offload_embed_tokens is False
             assert "--moe-cache-slots" not in by_tier["12GB"].xe_serve_cmd
             # 8 GB physically exceeds 7.20 GiB for 35.3B + GDN FP8 -> explicit fallback on q2-xs
             assert by_tier["8GB"].artifact_name == "q2-xs"
+            assert by_tier["8GB"].effective_gpu_bpw == by_tier["12GB"].effective_gpu_bpw
             assert by_tier["8GB"].moe_cache_frac < 1.0 and by_tier["8GB"].moe_cache_slots > 0
             assert "FRANK_MOE_CACHE_FRAC=" in by_tier["8GB"].serve_cmd
             assert "--moe-cache-slots" in by_tier["8GB"].xe_serve_cmd
 
         txt = format_serve_matrix(m_all)
-        assert f"Distinct HF artifacts ({len(art_names)}): nl/ (near-lossless), compact/ (compact)" in txt
+        assert f"Distinct HF artifacts ({len(art_names)}): nl/ (near-lossless)," in txt
         assert "vllm:" in txt and "xe-serve:" in txt
 
     # Small dense 7B model where `compact` saves < 2.5 GiB -> NEVER emits redundant `compact`!
@@ -1037,11 +1054,15 @@ def test_inkling2_compact_savings_override_and_mistral5_serve_matrix():
     # Compact must NOT be deduplicated away on <15 GiB Inkling-2-Mini, and 8 GB uses q2-xs IN VRAM
     assert "nl" in names_ink
     assert "compact" in names_ink
+    assert "q2" in names_ink
     assert "q2-xs" in names_ink
+    bpw_ink = [r.effective_gpu_bpw for r in arts_ink]
+    assert bpw_ink == sorted(bpw_ink, reverse=True) and len(set(bpw_ink)) == 4
     for row_ink in ladder_ink:
         if row_ink.vram_gb in (32.0, 24.0, 16.0, 12.0, 8.0):
             assert row_ink.cold_moe_cpu_offload_frac == 0.0
             assert row_ink.cpu_offload_layers == 0
+            assert row_ink.offload_embed_tokens is False
             assert "--moe-cache-slots" not in row_ink.xe_serve_cmd
 
     small_prof = ModelArchitectureProfile(
@@ -1074,8 +1095,12 @@ def test_inkling2_compact_savings_override_and_mistral5_serve_matrix():
     assert by_m5["32GB"].feasible is True
     assert by_m5["32GB"].artifact_name == "q2-xs"
     assert by_m5["32GB"].cold_moe_cpu_offload_frac == 0.0
+    assert by_m5["32GB"].offload_embed_tokens is False
     assert "--moe-cpu-cold" not in by_m5["32GB"].xe_serve_cmd
     assert "--moe-cache-slots" not in by_m5["32GB"].xe_serve_cmd
+    # Invariant bpw across all feasible Mistral 5 Nano brackets using q2-xs
+    m5_q2xs_bpws = {r.effective_gpu_bpw for r in matrix if r.feasible and r.artifact_name == "q2-xs"}
+    assert len(m5_q2xs_bpws) == 1
 
     offloaded_checked = 0
     for row in matrix:

@@ -2097,9 +2097,9 @@ def quantize_hf_model(
     if calib_mode_norm not in ("online", "full"):
         raise ValueError(f"calib_mode must be 'online' or 'full', got {eff_calib_arg!r}")
     attn_prec_norm = str(eff_attn_arg).strip().lower()
-    if attn_prec_norm not in ("elevated", "mxfp6", "fp8", "bf16", "nvfp4", "same"):
+    if attn_prec_norm not in ("elevated", "mxfp6", "fp8", "bf16", "nvfp4", "mode_c", "same"):
         raise ValueError(
-            f"attn_precision must be 'elevated', 'mxfp6', 'fp8', 'bf16', 'nvfp4', or 'same', got {eff_attn_arg!r}"
+            f"attn_precision must be 'elevated', 'mxfp6', 'fp8', 'bf16', 'nvfp4', 'mode_c', or 'same', got {eff_attn_arg!r}"
         )
     act_quant_norm = str(act_quant).strip().lower()
 
@@ -2797,7 +2797,7 @@ def quantize_hf_model(
         for gid, members in arch.fusion_groups.items():
             # Skip norm folding for groups elevated to MXFP6/FP8/BF16 (attention or near-lossless edge MLP)
             is_attn_grp = any(_is_attention_projection(m[: -len(".weight")]) for m in members if m.endswith(".weight"))
-            if is_attn_grp and attn_prec_norm not in ("same", "nvfp4"):
+            if is_attn_grp and attn_prec_norm not in ("same", "nvfp4", "mode_c"):
                 continue
             if edge_mlp_layer_indices and any(_extract_layer_index(m) in edge_mlp_layer_indices for m in members):
                 continue
@@ -3142,6 +3142,8 @@ def quantize_hf_model(
                     eff_mode = FrankMode.FP8_BLK128
                 elif attn_prec_norm == "nvfp4":
                     eff_mode = FrankMode.MODE_N_NVFP4
+                elif attn_prec_norm == "mode_c":
+                    eff_mode = FrankMode.MODE_C_SLAB
                 elif attn_prec_norm in ("elevated", "mxfp6") and q_mode in (
                     FrankMode.MODE_N_NVFP4,
                     FrankMode.MODE_N_INT4_G128,
@@ -3227,7 +3229,7 @@ def quantize_hf_model(
                 continue
 
             if eff_mode == FrankMode.MODE_C_SLAB:
-                mc_n16_d = mixed_rate_n16_map.get(pname, eff_dense_mc_n16)
+                mc_n16_d = 36 if is_attn_proj else mixed_rate_n16_map.get(pname, eff_dense_mc_n16)
                 if calib_mode_norm == "full" and (x_cal is not None or rf_dev is not None):
                     mc_dense = schur_replay_mode_c_quantize(
                         w_f32,
@@ -4834,9 +4836,9 @@ def quantize_hf_model_streaming(
     if calib_mode_norm not in ("online", "full"):
         raise ValueError(f"calib_mode must be 'online' or 'full', got {eff_calib_arg!r}")
     attn_prec_norm = str(eff_attn_arg).strip().lower()
-    if attn_prec_norm not in ("elevated", "mxfp6", "fp8", "bf16", "nvfp4", "same"):
+    if attn_prec_norm not in ("elevated", "mxfp6", "fp8", "bf16", "nvfp4", "mode_c", "same"):
         raise ValueError(
-            f"attn_precision must be 'elevated', 'mxfp6', 'fp8', 'bf16', 'nvfp4', or 'same', got {eff_attn_arg!r}"
+            f"attn_precision must be 'elevated', 'mxfp6', 'fp8', 'bf16', 'nvfp4', 'mode_c', or 'same', got {eff_attn_arg!r}"
         )
     act_quant_norm = str(act_quant).strip().lower()
 
@@ -5971,6 +5973,8 @@ def quantize_hf_model_streaming(
                     eff_mode = FrankMode.FP8_BLK128
                 elif attn_prec_norm == "nvfp4":
                     eff_mode = FrankMode.MODE_N_NVFP4
+                elif attn_prec_norm == "mode_c":
+                    eff_mode = FrankMode.MODE_C_SLAB
                 elif attn_prec_norm in ("elevated", "mxfp6") and q_mode in (
                     FrankMode.MODE_N_NVFP4,
                     FrankMode.MODE_N_INT4_G128,
@@ -6053,7 +6057,7 @@ def quantize_hf_model_streaming(
                 return rec_fp8
 
             if eff_mode == FrankMode.MODE_C_SLAB:
-                mc_n16_d = mixed_rate_n16_map.get(pname, eff_dense_mc_n16)
+                mc_n16_d = 36 if is_attn_proj else mixed_rate_n16_map.get(pname, eff_dense_mc_n16)
                 rf_s = cached_row_fisher_flat.get(mod_name)
                 rf_s_dev = rf_s.to(dev) if rf_s is not None else None
                 if calib_mode_norm == "full" and (x_q_cal is not None or rf_s_dev is not None):
@@ -7120,7 +7124,7 @@ def quantize_hf_model_streaming(
                         if m.endswith(".weight")
                     )
                     skip_fold = (
-                        is_attn_grp and attn_prec_norm not in ("same", "nvfp4")
+                        is_attn_grp and attn_prec_norm not in ("same", "nvfp4", "mode_c")
                     ) or (
                         bool(edge_mlp_layer_indices)
                         and any(_extract_layer_index(m) in edge_mlp_layer_indices for m in members)
@@ -8691,6 +8695,8 @@ def quantize_hf_model_multi_tier(
                     eff_mode = FrankMode.FP8_BLK128
                 elif attn_prec == "nvfp4":
                     eff_mode = FrankMode.MODE_N_NVFP4
+                elif attn_prec == "mode_c":
+                    eff_mode = FrankMode.MODE_C_SLAB
                 elif attn_prec in ("elevated", "mxfp6") and q_mode in (
                     FrankMode.MODE_N_NVFP4,
                     FrankMode.MODE_N_INT4_G128,
@@ -8746,7 +8752,7 @@ def quantize_hf_model_multi_tier(
             comp_list: List[Tuple[str, FRK1TensorRecord]] = []
 
             if eff_mode == FrankMode.MODE_C_SLAB:
-                n16_d = st["dense_mc_n16"]
+                n16_d = 36 if is_attn_proj else st["dense_mc_n16"]
                 dkey = (pname, "dense_mode_c", n16_d)
                 if dkey in dedup_cache:
                     st["dedup_hits"] += 1

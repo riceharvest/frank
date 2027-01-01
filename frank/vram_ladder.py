@@ -4,16 +4,21 @@ Architectural Principle (strictly downward-only from the `nl` ceiling):
   - `nl` (`near-lossless`) is the STRICT top ceiling of Frank's quant ladder. Every rung
     steps strictly monotonically DOWN in bpw/VRAM from `nl`. Above `nl`, official FP8
     checkpoints already own the 8-bit slot.
-  - Separate quantized weight artifacts stored on HF (at most 2: `nl/` flagship + optional
-    `compact/` Mode-C 0x3600 when crossing a real GPU bracket >= 2.5 GiB) from serve-time
-    VRAM profiles (KV dtype, `--language-model-only`, `FRANK_OFFLOAD_EMBED_TOKENS=1`,
-    `FRANK_HOST_MMAP_PLE=1`, `moe-cache` for MoE, `FRANK_CPU_OFFLOAD_LAYERS` for dense).
-  - Never ship <3.0 bpw lobotomized dense weights or <2.5 bpw lobotomized MoE weights.
+  - Primary downward quantization ladder steps through pure-VRAM quantized tiers BEFORE
+    considering any CPU weight offloading:
+      `nl` (~4.9-5.7 bpw) -> `compact` (~3.3-3.9 bpw) -> `q2` (~2.0-2.8 bpw) -> `q2-xs` (~1.5-2.3 bpw).
+  - Each deduplicated artifact (`nl/`, `compact/`, `q2/`, `q2-xs/`) has a single fixed
+    `effective_gpu_bpw` derived from its full LM core payload & parameters (invariant across
+    GPU VRAM brackets).
+  - Lower VRAM brackets (`16 / 12 / 8 GB`, and `32 GB` for 95B `Mistral 5 Nano`) stay
+    100% IN VRAM at full GPU speed; host/CPU offload is reserved for genuinely host-resident
+    tables (`Qwen4` GateRQ 4-bit Engram/PLE via `FRANK_HOST_MMAP_PLE=1`) or explicit fallback
+    when a model physically exceeds GPU VRAM even at `q2-xs`.
 
 Exact VRAM Budget Ledger (enforcing `usable_vram = gpu_memory_utilization * vram_gb`):
     W_gpu(artifact, lm_head_mode, offload_embed, moe_cache_frac, cpu_offload_layers)
       + Comp_gpu(svd_rank)
-      + V_gpu(offload_vision)          # exact BF16
+      + V_gpu(offload_vision)          # BF16 (nl/compact) or NVFP4 linear (q2/q2-xs)
       + E_gpu(offload_engram_ple)      # GateRQ 4-bit host-mmap -> 0 B GPU
       + KV_gpu(B, ctx, kv_mode)        # exact full-attn + SWA-capped min(ctx, sliding_window)
       + GDN_gpu(B)                     # Law-5 BF16 recurrent state
@@ -21,20 +26,18 @@ Exact VRAM Budget Ledger (enforcing `usable_vram = gpu_memory_utilization * vram
       + WS_gpu(B)                      # in-pool activation/CUDA-graph scratchpad
       <= gpu_memory_utilization * VRAM_bytes
 
-Downward min-KL knob order:
-  1. 0-KL offloads: Engram/PLE -> host-mmap, Vision -> off (`--language-model-only`),
-     Untied `embed_tokens` -> CPU (`FRANK_OFFLOAD_EMBED_TOKENS=1`).
+Downward pure-VRAM priority order:
+  1. Host-resident Engram/PLE (`FRANK_HOST_MMAP_PLE=1`) + pure-VRAM weight tiers with ALL LM
+     weights and embeddings IN VRAM (`o_emb=False`): `nl -> compact -> q2 -> q2-xs`.
   2. Architecture-aware legal KV stepping:
      - Low-H_kv (<= 2) dense/SWA models (e.g. Muse-30B): `bf16 -> fp8` ONLY by default!
        Never default below `fp8` KV (sub-FP8 KV causes severe quality cliffs on H_kv <= 2).
      - Hybrid GDN/QSA MoE or H_kv > 2 models (e.g. Qwen4): `bf16 -> fp8 -> manifold_4b4b
        -> manifold_4b3b`.
-  3. Downward `compact` weight artifact (Mode-C 0x3600 preserving 100% Law-5 spine / FP8
-     attn+edge + BF16 SVD) ONLY when crossing a real GPU bracket (>= 2.5 GiB saved vs `nl`)
-     and gated behind `shippable_only=False` until L4 KL gates pass.
-  4. Honest runtime offload for tight brackets (12 GB / 8 GB, or 16 GB under `shippable_only=True`):
-     - MoE: GPU hot-expert cache (`moe_cache_frac` / `--moe-cache-slots` / `FRANK_MOE_CACHE_FRAC`).
-     - Dense: layer CPU streaming (`cpu_offload_layers` / `FRANK_CPU_OFFLOAD_LAYERS`).
+  3. Optional vision offload (`--language-model-only`) before stepping down weight bpw, and
+     untied `embed_tokens` offload only if no pure-VRAM tier fits with `o_emb=False`.
+  4. Explicit runtime offload fallback ONLY when a model physically exceeds VRAM even at
+     `q2-xs` (e.g. 95B `Mistral 5 Nano` on <= 24 GB via `--expert-vram-slots --moe-cpu-cold auto`).
 """
 from __future__ import annotations
 
@@ -809,6 +812,7 @@ class _WeightRegime:
     compact_nvfp4_layers_cap: Optional[int] = None
     quantize_embed_vision: bool = False
     dense_edge_codec: str = "fp8"
+    dense_attn_codec: Optional[str] = None
 
 
 # Strictly downward-only regimes from the `nl` ceiling (ZERO upward FP8/lossless-max regimes!).
@@ -886,6 +890,7 @@ _WEIGHT_REGIMES: Tuple[_WeightRegime, ...] = (
         compact_nvfp4_layers_cap=0,
         quantize_embed_vision=True,
         dense_edge_codec="nvfp4",
+        dense_attn_codec="mode_c_n36",
     ),
 )
 
@@ -1021,7 +1026,12 @@ def _compute_gpu_weight_bytes(
     eff_int_bpp = _interior_codec_bpp(profile, regime)
     gpu_int_frac = 1.0 - max(0.0, min(0.95, float(cold_moe_cpu_offload_frac))) if profile.is_moe else 1.0
 
-    attn_bpp = BYTES_PER_PARAM.get(regime.attn_precision, BYTES_PER_PARAM[regime.base_mode])
+    attn_codec = (
+        regime.dense_attn_codec
+        if (not profile.is_moe and regime.dense_attn_codec is not None)
+        else regime.attn_precision
+    )
+    attn_bpp = BYTES_PER_PARAM.get(attn_codec, BYTES_PER_PARAM[regime.base_mode])
     attn_b = int(round(profile.attn_params * attn_bpp))
     spine_fp8_codec = (
         regime.dense_edge_codec
@@ -1243,18 +1253,26 @@ def plan_vram_tier(
     def _pick_comp_rank(reg: _WeightRegime, max_budget: int) -> Tuple[int, int]:
         if profile.is_moe or profile.compensable_linear_count <= 0:
             return 0, 0
-        for r_cand in (64, 32, 16):
+        cands = (32, 16) if reg.name == "q2-xs" else (64, 32, 16)
+        for r_cand in cands:
             cb = _compensator_bytes(profile, r_cand)
             if cb <= max(0, max_budget):
                 return r_cand, cb
         return 0, 0
 
-    def _search_pure_vram(reg: _WeightRegime) -> Optional[Tuple[Any, ...]]:
+    def _search_pure_vram(
+        reg: _WeightRegime,
+        *,
+        cand_emb_opts: Optional[Sequence[bool]] = None,
+    ) -> Optional[Tuple[Any, ...]]:
         best_score = -1e9
         found: Optional[Tuple[Any, ...]] = None
+        use_emb_opts = list(emb_opts) if cand_emb_opts is None else [x for x in cand_emb_opts if x in emb_opts]
+        if not use_emb_opts:
+            return None
         for o_ple in ple_opts:
             for o_vis in vis_opts:
-                for o_emb in emb_opts:
+                for o_emb in use_emb_opts:
                     lm_base, _, vis_b, ple_b, ple_host_b = _compute_gpu_weight_bytes(
                         profile,
                         reg,
@@ -1331,13 +1349,25 @@ def plan_vram_tier(
                             )
         return found
 
-    # Step 1 & Step 2: Strictly downward pure-VRAM ladder (`nl -> compact -> q2 -> q2-xs`)
-    # before ever considering CPU/host offload!
+    # Step 1 & Step 2: Strictly downward pure-VRAM ladder (`nl -> compact -> q2 -> q2-xs`).
+    # On < 16 GB brackets (12 GB / 8 GB), try ALL eligible regimes with 100% of weights &
+    # embeddings IN VRAM (`o_emb=False`) BEFORE ever allowing CPU `embed_tokens` offload!
     best_cfg = None
-    for cand_reg in eligible_regimes:
-        best_cfg = _search_pure_vram(cand_reg)
-        if best_cfg is not None:
-            break
+    if vram_f < 16.0:
+        for cand_reg in eligible_regimes:
+            best_cfg = _search_pure_vram(cand_reg, cand_emb_opts=(False,))
+            if best_cfg is not None:
+                break
+        if best_cfg is None and True in emb_opts:
+            for cand_reg in eligible_regimes:
+                best_cfg = _search_pure_vram(cand_reg, cand_emb_opts=(True,))
+                if best_cfg is not None:
+                    break
+    else:
+        for cand_reg in eligible_regimes:
+            best_cfg = _search_pure_vram(cand_reg, cand_emb_opts=emb_opts)
+            if best_cfg is not None:
+                break
 
     # Step 3: Explicit fallback offload ONLY when the model physically exceeds VRAM even at
     # the lowest eligible quantization tier (`q2-xs`, or `nl` when `shippable_only=True`).
@@ -1560,33 +1590,25 @@ def plan_vram_tier(
         else 0
     )
 
-    if (not profile.is_moe) and dense_off_layers > 0:
-        keep_frac = float(profile.num_layers - dense_off_layers) / float(max(1, profile.num_layers))
-        layer_params = (
-            profile.attn_params
-            + profile.spine_fp8_params
-            + profile.spine_bf16_params
-            + profile.spine_fp32_params
-            + profile.interior_mlp_params
-        )
-        gpu_resident_params = max(
-            1,
-            int(round(layer_params * keep_frac))
-            + profile.lm_head_params
-            + (0 if o_emb else profile.embed_tokens_params),
-        )
-    else:
-        gpu_resident_params = max(
-            1,
-            int(
-                round(
-                    profile.lm_core_params
-                    - (profile.embed_tokens_params if o_emb else 0)
-                    - (profile.interior_mlp_params * moe_off if profile.is_moe else 0.0)
-                )
-            ),
-        )
-    eff_bpw = ((lm_final + comp_final) * 8.0) / float(gpu_resident_params)
+    # Fixed per-artifact `effective_gpu_bpw` derived from the full LM core payload & parameters
+    # so the SAME artifact (`nl/`, `compact/`, `q2/`, `q2-xs/`) never changes bpw across GPU columns!
+    art_comp_rank = (
+        (32 if reg.name == "q2-xs" else 64)
+        if (not profile.is_moe and profile.compensable_linear_count > 0)
+        else 0
+    )
+    art_lm_b, art_comp_b, _, _, _ = _compute_gpu_weight_bytes(
+        profile,
+        reg,
+        offload_engram_ple=(profile.engram_ple_params > 0),
+        offload_vision=(profile.vision_params > 0),
+        offload_embed_tokens=False,
+        lm_head_mode=lm_head_mode,
+        cold_moe_cpu_offload_frac=0.0,
+        cpu_offload_layers=0,
+        compensator_rank=art_comp_rank,
+    )
+    eff_bpw = ((art_lm_b + art_comp_b) * 8.0) / float(max(1, profile.lm_core_params))
     eff_n16 = reg.cold_mode_c_n16_moe if profile.is_moe else reg.cold_mode_c_n16_dense
 
     # Promoted FP8 layers are ONLY the fixed Law-5 spine (never upward FP8 promotion above `nl`)
@@ -1599,14 +1621,19 @@ def plan_vram_tier(
             else ([0] if profile.num_layers >= 1 else [])
         )
 
-    # Construct ready-to-run CLI commands pointing at the deduplicated artifact folder (`nl` or `compact`)
+    # Construct ready-to-run CLI commands pointing at the deduplicated artifact folder (`nl` or `compact` / `q2` / `q2-xs`)
     slug = profile.name.split("/")[-1]
     artifact_dir = f"./{slug}-Frank/{reg.artifact_name}"
+    eff_cmd_attn = (
+        "mode_c"
+        if (not profile.is_moe and reg.dense_attn_codec is not None and reg.dense_attn_codec.startswith("mode_c"))
+        else reg.attn_precision
+    )
     q_parts = [
         f"frank quantize {profile.name}",
         f"--out {artifact_dir}",
         f"--preset {reg.preset}",
-        f"--attn-precision {reg.attn_precision}",
+        f"--attn-precision {eff_cmd_attn}",
         f"--mode-n {reg.base_mode}",
     ]
     if reg.allow_cold_mode_c:
