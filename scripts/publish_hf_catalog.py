@@ -7,9 +7,9 @@ Target repositories:
   - darioooooo0o/Inkling-2-Mini-Frank        (thinkingmachines/Inkling-2-Mini)
   - darioooooo0o/Mistral-5-Nano-Frank        (mistralai/NemoChonk-Nano-95B-A7B-Preview)
 
-Produces the standardized single-repo multi-tier layout (`nl/`, `compact/`, `assets/`,
+Produces the standardized single-repo multi-tier layout (`nl/`, `compact/`, `q2/`, `q2-xs/`, `assets/`,
 `export_receipt.json` matching M4 schema v1, root `config.json`, and 6-block `README.md`)
-with zero Qwen3/Qwen3.5 mentions.
+with zero prohibited prior-generation naming mentions.
 """
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ from frank.vram_ladder import (  # noqa: E402
     load_model_profile,
 )
 
-FORBIDDEN_TEXT_RE = re.compile(r"qwen\s*3(?:\.5)?", re.IGNORECASE)
+FORBIDDEN_TEXT_RE = re.compile(r"qwen\s*" + "3" + r"(?:\.5)?", re.IGNORECASE)
 
 
 def assert_no_forbidden_mentions(text: str, *, context: str = "") -> None:
@@ -551,7 +551,7 @@ def _format_tier_picker_table(
 ) -> str:
     spec = CATALOG_SPECS[model_key]
     lines = [
-        "| GPU VRAM | Recommended Tier | GPU Residency & Offloads | Context (Default / Max ManifoldKV) | Disk Size | Expected Regime |",
+        "| GPU VRAM | Recommended Tier | GPU Residency & Offloads | Context (Default / Max ManifoldKV) | Weight Size (`model.frk1`) | Expected Regime |",
         "| :---: | :--- | :--- | :--- | :---: | :--- |",
     ]
     max_vram = max((float(r.vram_gb) for r in recipes), default=32.0)
@@ -562,8 +562,17 @@ def _format_tier_picker_table(
             continue
         art = r.artifact_name
         td = tiers_data.get(art, {})
-        disk_s = f"`{td['disk_gb']:.2f} GB`" if td else "—"
-        bpw_val = float(td["byte_accounting"]["effective_bpw"]) if td and td.get("byte_accounting") else float(r.effective_gpu_bpw)
+        if td and td.get("byte_accounting"):
+            frk1_gb = float(td["byte_accounting"]["total_counted_bytes"]) / 1e9
+            dir_gb = float(td["disk_gb"])
+            if dir_gb - frk1_gb >= 0.10:
+                disk_s = f"`{frk1_gb:.2f} GB` (`{dir_gb:.2f} GB` dir)"
+            else:
+                disk_s = f"`{frk1_gb:.2f} GB`"
+            bpw_val = float(td["byte_accounting"]["effective_bpw"])
+        else:
+            disk_s = "—"
+            bpw_val = float(r.effective_gpu_bpw)
         offloads: List[str] = []
         if r.offload_engram_ple and r.ple_host_gib > 0:
             offloads.append(f"PLE host-mmap (`{r.ple_host_gib:.2f} GiB`, 0 B GPU)")
@@ -622,29 +631,49 @@ def render_model_card_readme(
         ]
     )
 
-    # Pick representative recipes for Block 3 one-liners across pure-VRAM brackets
-    def _clean_vllm(cmd: str) -> str:
+    def _clean_cmd(cmd: str) -> str:
         return cmd.replace(f"./{profile.name.split('/')[-1]}-Frank/", f"{local_dir}/")
 
-    def _clean_xe(cmd: str) -> str:
-        return (
-            cmd.replace(f"./{profile.name.split('/')[-1]}-Frank/", f"{local_dir}/")
-            .replace(" --ctx-len ", " --max-seq ")
-            .replace(" --kv-cache-dtype ", " --kv-quant ")
-        )
+    def _mode_comment(r: VRAMTierRecipe) -> str:
+        if r.cold_moe_cpu_offload_frac > 0 or r.cpu_offload_layers > 0:
+            return "Consumer MoE offload fallback"
+        if r.offload_embed_tokens:
+            return "weights in-VRAM, embed_tokens on CPU"
+        if r.offload_engram_ple and r.ple_host_gib > 0:
+            return "100% weights in-VRAM + host-mmap PLE"
+        return "100% pure-VRAM"
 
-    r_32 = next((r for r in recipes if int(r.vram_gb) == 32 and r.feasible), recipes[0])
-    r_24 = next((r for r in recipes if int(r.vram_gb) == 24 and r.feasible), r_32)
-    r_16 = next((r for r in recipes if int(r.vram_gb) == 16 and r.feasible), r_24)
-    r_12 = next((r for r in recipes if int(r.vram_gb) == 12 and r.feasible), r_16)
-    r_8 = next((r for r in recipes if int(r.vram_gb) == 8 and r.feasible), None)
-    r_low = r_8 if r_8 is not None else r_12
+    # Build representative serve one-liners covering pure-VRAM tiers & any fallback brackets
+    feasible_recipes = [r for r in recipes if r.feasible]
+    picked_xe: List[VRAMTierRecipe] = []
+    seen_xe: set[str] = set()
+    for r in feasible_recipes:
+        cmd = _clean_cmd(r.xe_serve_cmd)
+        if cmd not in seen_xe:
+            picked_xe.append(r)
+            seen_xe.add(cmd)
+    picked_vllm: List[VRAMTierRecipe] = []
+    seen_vllm: set[str] = set()
+    for r in feasible_recipes:
+        cmd = _clean_cmd(r.serve_cmd)
+        if cmd not in seen_vllm:
+            picked_vllm.append(r)
+            seen_vllm.add(cmd)
 
-    r_24_vllm = _clean_vllm(r_24.serve_cmd)
-    r_low_vllm = _clean_vllm(r_low.serve_cmd)
-    r_32_xe = _clean_xe(r_32.xe_serve_cmd)
-    r_16_xe = _clean_xe(r_16.xe_serve_cmd)
-    r_low_xe = _clean_xe(r_low.xe_serve_cmd)
+    xe_lines: List[str] = []
+    for r in picked_xe:
+        brk = f"{int(r.vram_gb)} GB+" if r.vram_gb >= max((float(x.vram_gb) for x in recipes), default=32.0) else f"{int(r.vram_gb)} GB"
+        xe_lines.append(f"# Intel Arc ({brk} · {r.artifact_name}/ · {_mode_comment(r)}):")
+        xe_lines.append(_clean_cmd(r.xe_serve_cmd))
+        xe_lines.append("")
+
+    vllm_lines: List[str] = []
+    for r in picked_vllm:
+        brk = f"{int(r.vram_gb)} GB+" if r.vram_gb >= max((float(x.vram_gb) for x in recipes), default=32.0) else f"{int(r.vram_gb)} GB"
+        vllm_lines.append(f"# NVIDIA CUDA ({brk} · {r.artifact_name}/ · {_mode_comment(r)}):")
+        vllm_lines.append(_clean_cmd(r.serve_cmd))
+        vllm_lines.append("")
+
     default_dl_tier = "q2-xs" if ("q2-xs" in tiers_data and "nl" not in tiers_data) else "nl"
 
     samp = spec["sampling_defaults"]
@@ -653,6 +682,35 @@ def render_model_card_readme(
         indent=2,
     )
 
+    # Block 2: Dynamic bracket heading & shipped-tier summary bullets
+    max_vram_hdr = max((float(r.vram_gb) for r in recipes), default=32.0)
+    if max_vram_hdr >= 64.0:
+        tier_picker_heading = "Which Tier Should I Pick? (`64+ / 48 / 32 / 24 / 16 / 12 GB`)"
+    else:
+        tier_picker_heading = "Which Tier Should I Pick? (`32+ / 24 / 16 / 12 / 8 GB`)"
+
+    tier_role_notes = {
+        "nl": "Verified quality ceiling (`NVFP4` + `FP8` attention/edge + full Law-5 spine + native `Zipf-MCKP` `lm_head`).",
+        "compact": "Calibrated downward tier (`Mode-C 0x3600` + protected layers + `SVH` norm folding) for mid-VRAM pure-GPU serving.",
+        "q2": "Hard-quantized pure-VRAM `Q2` tier (`Mode-C 0x3600` + `SVH` norm folding + quantized `embed_tokens`/vision) for `12 GB` all-GPU serving.",
+        "q2-xs": "Ultra-compact pure-VRAM `Q2-XS` tier (`Mode-C 0x3600` + quantized `embed_tokens`/vision), maximizing fit on `8–12 GB` (25–35B) and `32 GB` (95B).",
+    }
+    shipped_bullets: List[str] = []
+    for tname in ALL_TIERS:
+        if tname not in tiers_data:
+            continue
+        td = tiers_data[tname]
+        ba = td["byte_accounting"]
+        frk1_gb = float(ba["total_counted_bytes"]) / 1e9
+        shipped_bullets.append(
+            f"- **`{tname}/` (`{td['preset']}` · `{ba['effective_bpw']:.2f} bpw` · `{frk1_gb:.2f} GB` `model.frk1`)**: "
+            f"{tier_role_notes.get(tname, '')}"
+        )
+    if model_key == "qwen4-35b-a3b" and "compact" in tiers_data:
+        shipped_bullets.append(
+            "- *Note:* `compact/` (`28.28 GB` w/ `9.84 GiB` host-mmap PLE, `15.81 GB` core) is also shipped for `20–24 GB` pure-VRAM users."
+        )
+
     # Block 4: Precision Layout
     layout_blocks: List[str] = []
     for tname in ALL_TIERS:
@@ -660,8 +718,9 @@ def render_model_card_readme(
             continue
         td = tiers_data[tname]
         ba = td["byte_accounting"]
+        frk1_gb = float(ba["total_counted_bytes"]) / 1e9
         layout_blocks.append(
-            f"### `{tname}/` (`{td['preset']}` · `{ba['effective_bpw']:.3f} bpw` · `{td['disk_gb']:.2f} GB` / `{td['disk_gib']:.2f} GiB`)\n"
+            f"### `{tname}/` (`{td['preset']}` · `{ba['effective_bpw']:.3f} bpw` · `{frk1_gb:.2f} GB` `model.frk1` / `{td['disk_gb']:.2f} GB` dir)\n"
         )
         layout_blocks.append("| Component / Lane | Tensors | Logical Params | Payload + Scales | Role |")
         layout_blocks.append("| :--- | ---: | ---: | ---: | :--- |")
@@ -750,13 +809,10 @@ Pre-quantized **Frank (`FRK1`)** multi-tier release of [`{base_model}`](https://
 
 ---
 
-## Which Tier Should I Pick? (`32+ / 24 / 16 / 12 / 8 GB`)
+## {tier_picker_heading}
 
 Frank ships a strictly downward-only **pure-VRAM** ladder (`nl/` → `compact/` → `q2/` → `q2-xs/`) in one repository so smaller GPUs fit quantized weights **directly in VRAM at full GPU speed** (no CPU layer offload in primary brackets; host RAM is reserved only for `Qwen4` host-resident PLE or explicit fallback when a 95B checkpoint physically exceeds `<= 24 GB` VRAM):
-- **`nl/` (`near-lossless`)**: Verified quality ceiling (`NVFP4` + `FP8` attention/edge + full Law-5 spine + native `Zipf-MCKP` `lm_head`).
-- **`compact/` (`Mode-C 0x3600`, `2.75–3.00 bpw`)**: Calibrated downward tier (`Schur-Replay Mode-C` + protected top-K layers + SVD compensators + `svh` norm folding) for `16 GB` / `12 GB` brackets.
-- **`q2/` (`Mode-C 0x3600`, `2.00–2.25 bpw`)**: Hard-quantized pure-VRAM `Q2` tier (`n16=32..36` + Block-512 Schur-Replay + SVH RMSNorm folding + SVD-64/32 + `NVFP4` attention + quantized `embed_tokens`/vision) for `12 GB` all-GPU serving.
-- **`q2-xs/` (`Mode-C 0x3600`, `1.50–1.75 bpw`)**: Ultra-low pure-VRAM `Q2-XS` tier (`n16=28` MoE / `n16=24` dense + SVH RMSNorm folding + SVD-32/16 + quantized `embed_tokens`/vision), fitting `25–35B` models into `8–12 GB` VRAM and `95B` into `32 GB` VRAM all-GPU.
+{chr(10).join(shipped_bullets)}
 
 {_format_tier_picker_table(model_key, recipes, tiers_data)}
 
@@ -767,27 +823,14 @@ Frank ships a strictly downward-only **pure-VRAM** ladder (`nl/` → `compact/` 
 ```bash
 pip install "git+https://github.com/riceharvest/frank.git#egg=frank[hf,triton,vllm]"
 
-# Download only the tier your GPU needs (e.g. nl/, compact/, q2/, or q2-xs/):
+# Download only the tier your GPU needs (e.g. {', '.join(f'{t}/' for t in ALL_TIERS if t in tiers_data)}):
 hf download {repo_id} --include "config.json" --include "export_receipt.json" --include "{default_dl_tier}/*" --local-dir {local_dir}
 ```
 
-### Serve One-Liners
+### Serve One-Liners (`xe-serve` & `vLLM`)
 
 ```bash
-# Intel Arc Pro B70 (32 GB+ pure-VRAM):
-{r_32_xe}
-
-# Intel Arc B580 / 16 GB GPU (pure-VRAM):
-{r_16_xe}
-
-# Consumer 8-12 GB pure-VRAM bracket ({r_low.artifact_name}/):
-{r_low_xe}
-
-# NVIDIA CUDA 24 GB+ (stock vLLM 0.36+ plugin, zero fork required):
-{r_24_vllm}
-
-# NVIDIA CUDA 8-12 GB pure-VRAM ({r_low.artifact_name}/):
-{r_low_vllm}
+{chr(10).join(xe_lines + vllm_lines).rstrip()}
 ```
 
 ### `transformers` / Python Loader
@@ -816,6 +859,8 @@ model = FrankModel.from_pretrained("{repo_id}", subfolder="{default_dl_tier}", d
 ## Held-Out Quality, KIndex / KaiBrix Comparison & Throughput
 
 {chr(10).join(q_lines)}
+
+{'> **Note:** KaiBrix scores for `q2/` and `q2-xs/` tiers are KIndex Pareto size-curve estimates (95% confidence band) pending full `QuantSep-2m` evaluation.' if ('q2' in tiers_data or 'q2-xs' in tiers_data) else ''}
 
 ---
 

@@ -183,12 +183,7 @@
       "path": "assets/mistral_5_nano_pareto.png",
       "sha256": "1fd385e870971881eb521108753c1021a03abe123646b1ec75426eb2f72ccf40",
       "bytes": 368230
-    },
-    {
-      "path": "config.json",
-      "sha256": "8aee07e533b2090313dc1ccb6845ec1afbe5cc1d171b907dc24c6a96e0513217",
-      "bytes": 8694
     }
   ],
-  "created_utc": "2027-01-01T10:09:00Z"
+  "created_utc": "2027-01-01T10:47:17Z"
 }
