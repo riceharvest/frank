@@ -20,51 +20,18 @@ if str(REPO_ROOT) not in sys.path:
 
 from frank.kindex import (  # noqa: E402
     DEFAULT_FRANK_LADDER_PROFILES,
-    FRANK_LADDER_TIER_ORDER,
+    FRANK_SHIPPED_TIER_ORDER,
     KIndexCheckpoint,
     KIndexModelCurve,
     TARGET_MODEL_SLUGS,
     fit_all_kindex_models,
+    load_frank_receipt_profiles,
     load_kindex_snapshot,
     resolve_model_slug,
 )
 
 
-def _load_measured_frank_arms(results_dir: Path) -> Dict[str, Dict[str, Dict[str, Any]]]:
-    """Load real measured Frank telemetry from `results/*.json` when available."""
-    measured: Dict[str, Dict[str, Dict[str, Any]]] = {}
-
-    muse_p = results_dir / "colab_l4_muse_glimmer_30b_v2_marlin_svd.json"
-    if muse_p.is_file():
-        d = json.loads(muse_p.read_text(encoding="utf-8"))
-        q = d.get("quantization", {})
-        ev = d.get("eval_6domain", {})
-        measured.setdefault("glimmer-1.5-30b", {})["nl"] = {
-            "source": str(muse_p),
-            "no_emb_gb": float(q.get("no_emb_gb", 16.226)),
-            "effective_bpw": float(q.get("bpw_no_emb", 5.159)),
-            "kl_mnat": float(ev.get("mean_kl_mnat", 8.208)),
-            "delta_ppl_pct": float(ev.get("delta_ppl_pct", 0.319)),
-        }
-
-    qwen4_p = results_dir / "colab_l4_qwen4_35b_a3b_e2e.json"
-    if qwen4_p.is_file():
-        d = json.loads(qwen4_p.read_text(encoding="utf-8"))
-        arm = d.get("arms", {}).get("frank_near_lossless", {})
-        ev = arm.get("eval_6domain", {})
-        if arm:
-            measured.setdefault("qwen4-35b-a3b", {})["nl"] = {
-                "source": str(qwen4_p),
-                "no_emb_gb": float(arm.get("no_emb_gb", 20.144)),
-                "effective_bpw": float(arm.get("bpw_no_emb", 4.546)),
-                "kl_mnat": float(ev.get("mean_kl_mnat", 35.584)),
-                "delta_ppl_pct": float(ev.get("delta_ppl_pct", -0.226)),
-            }
-
-    return measured
-
-
-# Canonical Frank `nl/`, `compact/`, and `q2/` profile points across all 4 models
+# Canonical Frank `nl/`, `compact/`, `q2/`, and `q2-xs/` profile points across all 4 models
 _DEFAULT_FRANK_TIERS: Dict[str, Dict[str, Dict[str, Any]]] = DEFAULT_FRANK_LADDER_PROFILES
 
 
@@ -115,7 +82,7 @@ def build_kindex_report(
     _, snap_src = load_kindex_snapshot(snapshot_path=snapshot_path)
     curves = fit_all_kindex_models(snapshot_path=snapshot_path)
     res_dir = results_dir if results_dir is not None else (REPO_ROOT / "results")
-    measured = _load_measured_frank_arms(res_dir)
+    receipt_profiles = load_frank_receipt_profiles(res_dir)
 
     slugs = (
         [resolve_model_slug(m) for m in models]
@@ -126,14 +93,24 @@ def build_kindex_report(
     report_models: Dict[str, Any] = {}
     for slug in slugs:
         curve = curves[slug]
-        tier_specs = dict(_DEFAULT_FRANK_TIERS[slug])
-        for tier_name, m_data in measured.get(slug, {}).items():
-            merged = dict(tier_specs.get(tier_name, {}))
-            merged.update(m_data)
-            tier_specs[tier_name] = merged
+        if slug in receipt_profiles:
+            tier_specs = dict(receipt_profiles[slug])
+        else:
+            tier_specs = {
+                t: v
+                for t, v in _DEFAULT_FRANK_TIERS[slug].items()
+                if t in FRANK_SHIPPED_TIER_ORDER
+            }
+            # Avoid duplicating q2 and q2-xs when they point to the same receipt
+            if "q2" in tier_specs and "q2-xs" in tier_specs:
+                if tier_specs["q2"].get("effective_bpw") == tier_specs["q2-xs"].get("effective_bpw"):
+                    del tier_specs["q2"]
 
         frank_estimates: Dict[str, Any] = {}
-        for tier_name in FRANK_LADDER_TIER_ORDER:
+        ordered_tiers = [t for t in FRANK_SHIPPED_TIER_ORDER if t in tier_specs] + [
+            t for t in tier_specs if t not in FRANK_SHIPPED_TIER_ORDER
+        ]
+        for tier_name in ordered_tiers:
             spec = tier_specs[tier_name]
             est = curve.estimate(
                 effective_bpw=spec.get("effective_bpw"),
@@ -144,7 +121,7 @@ def build_kindex_report(
             entry = est.to_dict()
             entry["tier"] = tier_name
             entry["tier_label"] = spec.get("tier_label", f"Frank {tier_name}/")
-            entry["source"] = spec.get("source", "projection")
+            entry["source"] = spec.get("source", "receipt")
             frank_estimates[tier_name] = entry
 
         comp = _select_competitor_benchmarks(curve)
@@ -177,8 +154,7 @@ def format_markdown_summary(report: Dict[str, Any]) -> str:
         "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- | :--- |",
     ]
     for slug, m in report["models"].items():
-        for tier_name in FRANK_LADDER_TIER_ORDER:
-            f = m["frank"][tier_name]
+        for tier_name, f in m["frank"].items():
             kl_s = f"{f['kl_mnat']:.1f}" if f.get("kl_mnat") is not None else "-"
             ppl_s = f"{f['delta_ppl_pct']:+.2f}%" if f.get("delta_ppl_pct") is not None else "-"
             band = f"[{f['est_lo']:.1f}, {f['est_hi']:.1f}]"
@@ -218,14 +194,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--json-out",
         type=Path,
-        default=None,
-        help="Optional path to write full JSON report.",
+        default=REPO_ROOT / "results" / "kindex_estimates_4models.json",
+        help="Path to write full JSON report (defaults to results/kindex_estimates_4models.json).",
     )
     parser.add_argument(
         "--markdown-out",
         type=Path,
-        default=None,
-        help="Optional path to write Markdown summary.",
+        default=REPO_ROOT / "results" / "kindex_estimates_4models.md",
+        help="Path to write Markdown summary (defaults to results/kindex_estimates_4models.md).",
     )
     parser.add_argument(
         "--format",

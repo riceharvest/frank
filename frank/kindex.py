@@ -571,113 +571,195 @@ def fit_all_kindex_models(
 
 
 FRANK_LADDER_TIER_ORDER: Tuple[str, ...] = ("nl", "compact", "q2")
+FRANK_SHIPPED_TIER_ORDER: Tuple[str, ...] = ("nl", "compact", "q2", "q2-xs")
+
+_RECEIPT_FILENAMES: Dict[str, str] = {
+    "qwen4-35b-a3b": "qwen4_35b_a3b_frank_receipt.json",
+    "glimmer-1.5-30b": "muse_glimmer_30b_frank_receipt.json",
+    "inkling-2-mini": "inkling2_mini_frank_receipt.json",
+    "mistral-5-nano": "mistral_5_nano_frank_receipt.json",
+}
 
 DEFAULT_FRANK_LADDER_PROFILES: Dict[str, Dict[str, Dict[str, Any]]] = {
     "qwen4-35b-a3b": {
         "nl": {
             "tier_label": "Frank nl/ (NVFP4 + FP8 spine)",
-            "no_emb_gb": 20.144,
-            "effective_bpw": 4.546,
+            "no_emb_gb": 21.316,
+            "effective_bpw": 4.7568,
             "kl_mnat": 35.58,
-            "delta_ppl_pct": -0.226,
-            "source": "calibrated_baseline",
+            "delta_ppl_pct": -0.23,
+            "source": "results/qwen4_35b_a3b_frank_receipt.json",
         },
         "compact": {
-            "tier_label": "Frank compact/ (Mode-C n16=44 + top-2 NVFP4 + SVD)",
-            "no_emb_gb": 14.32,
-            "effective_bpw": 3.23,
-            "kl_mnat": 58.0,
-            "delta_ppl_pct": 1.35,
-            "source": "m1_mixed_rate_projection",
+            "tier_label": "Frank compact/ (Mode-C + top-K NVFP4 + Law-5 spine)",
+            "no_emb_gb": 15.807,
+            "effective_bpw": 3.9812,
+            "kl_mnat": None,
+            "delta_ppl_pct": None,
+            "source": "results/qwen4_35b_a3b_frank_receipt.json",
         },
         "q2": {
-            "tier_label": "Frank q2/ (Mode-C n16=28..36 + top-1 NVFP4 + SVD, 12GB in-VRAM)",
-            "no_emb_gb": 10.55,
-            "effective_bpw": 2.38,
-            "kl_mnat": 92.0,
-            "delta_ppl_pct": 2.65,
-            "source": "m1_q2_in_vram_projection",
+            "tier_label": "Frank q2-xs/ (Mode-C sub-2.5 bpw + Law-5 spine)",
+            "no_emb_gb": 10.771,
+            "effective_bpw": 3.1069,
+            "kl_mnat": None,
+            "delta_ppl_pct": None,
+            "source": "results/qwen4_35b_a3b_frank_receipt.json",
+        },
+        "q2-xs": {
+            "tier_label": "Frank q2-xs/ (Mode-C sub-2.5 bpw + Law-5 spine)",
+            "no_emb_gb": 10.771,
+            "effective_bpw": 3.1069,
+            "kl_mnat": None,
+            "delta_ppl_pct": None,
+            "source": "results/qwen4_35b_a3b_frank_receipt.json",
         },
     },
     "glimmer-1.5-30b": {
         "nl": {
             "tier_label": "Frank nl/ (NVFP4 + SVD-64/32 + FP8 attn)",
-            "no_emb_gb": 16.226,
-            "effective_bpw": 5.159,
+            "no_emb_gb": 17.171,
+            "effective_bpw": 6.3319,
             "kl_mnat": 8.21,
-            "delta_ppl_pct": 0.319,
-            "source": "calibrated_baseline",
+            "delta_ppl_pct": 0.32,
+            "source": "results/muse_glimmer_30b_frank_receipt.json",
         },
         "compact": {
-            "tier_label": "Frank compact/ (Mode-C n16=48 mixed-rate + SVD-64/32 + svh)",
-            "no_emb_gb": 12.18,
-            "effective_bpw": 3.43,
-            "kl_mnat": 24.5,
-            "delta_ppl_pct": 0.95,
-            "source": "m1_mixed_rate_projection",
+            "tier_label": "Frank compact/ (Mode-C + SVD-64/32 + FP8 attn)",
+            "no_emb_gb": 13.333,
+            "effective_bpw": 5.3007,
+            "kl_mnat": None,
+            "delta_ppl_pct": None,
+            "source": "results/muse_glimmer_30b_frank_receipt.json",
         },
         "q2": {
-            "tier_label": "Frank q2/ (Mode-C n16=28..36 + SVD-64/32 + svh, 12GB in-VRAM)",
-            "no_emb_gb": 8.46,
-            "effective_bpw": 2.38,
-            "kl_mnat": 54.0,
-            "delta_ppl_pct": 2.15,
-            "source": "m1_q2_in_vram_projection",
+            "tier_label": "Frank q2/ (Mode-C q2 + SVD-64/32 + FP8 attn)",
+            "no_emb_gb": 10.399,
+            "effective_bpw": 3.2793,
+            "kl_mnat": None,
+            "delta_ppl_pct": None,
+            "source": "results/muse_glimmer_30b_frank_receipt.json",
+        },
+        "q2-xs": {
+            "tier_label": "Frank q2-xs/ (Mode-C q2-xs + SVD-32 + FP8 attn)",
+            "no_emb_gb": 6.91,
+            "effective_bpw": 2.2179,
+            "kl_mnat": None,
+            "delta_ppl_pct": None,
+            "source": "results/muse_glimmer_30b_frank_receipt.json",
         },
     },
     "inkling-2-mini": {
         "nl": {
             "tier_label": "Frank nl/ (NVFP4 + 3x-loop Law-5 + FP8 attn)",
-            "no_emb_gb": 14.85,
-            "effective_bpw": 4.49,
-            "kl_mnat": 14.0,
-            "delta_ppl_pct": 0.40,
-            "source": "m1_mixed_rate_projection",
+            "no_emb_gb": 15.295,
+            "effective_bpw": 5.1109,
+            "kl_mnat": None,
+            "delta_ppl_pct": None,
+            "source": "results/inkling2_mini_frank_receipt.json",
         },
         "compact": {
-            "tier_label": "Frank compact/ (Mode-C n16=44 + loop-core NVFP4)",
-            "no_emb_gb": 10.95,
-            "effective_bpw": 3.31,
-            "kl_mnat": 29.0,
-            "delta_ppl_pct": 1.10,
-            "source": "m1_mixed_rate_projection",
+            "tier_label": "Frank compact/ (Mode-C + 3x-loop Law-5 + FP8 attn)",
+            "no_emb_gb": 10.928,
+            "effective_bpw": 3.7869,
+            "kl_mnat": None,
+            "delta_ppl_pct": None,
+            "source": "results/inkling2_mini_frank_receipt.json",
         },
         "q2": {
-            "tier_label": "Frank q2/ (Mode-C n16=28..36 + loop-core NVFP4, 8-12GB in-VRAM)",
-            "no_emb_gb": 7.68,
-            "effective_bpw": 2.32,
-            "kl_mnat": 48.0,
-            "delta_ppl_pct": 1.85,
-            "source": "m1_q2_in_vram_projection",
+            "tier_label": "Frank q2/ (Mode-C q2 + 3x-loop Law-5)",
+            "no_emb_gb": 8.093,
+            "effective_bpw": 2.5876,
+            "kl_mnat": None,
+            "delta_ppl_pct": None,
+            "source": "results/inkling2_mini_frank_receipt.json",
+        },
+        "q2-xs": {
+            "tier_label": "Frank q2-xs/ (Mode-C q2-xs + 3x-loop Law-5)",
+            "no_emb_gb": 6.99,
+            "effective_bpw": 2.2532,
+            "kl_mnat": None,
+            "delta_ppl_pct": None,
+            "source": "results/inkling2_mini_frank_receipt.json",
         },
     },
     "mistral-5-nano": {
         "nl": {
             "tier_label": "Frank nl/ (NVFP4 + Law-5 GDP/DSA/FP32 spine)",
-            "no_emb_gb": 51.80,
-            "effective_bpw": 4.33,
-            "kl_mnat": 16.5,
-            "delta_ppl_pct": 0.45,
-            "source": "m1_mixed_rate_projection",
+            "no_emb_gb": 58.124,
+            "effective_bpw": 5.0325,
+            "kl_mnat": None,
+            "delta_ppl_pct": None,
+            "source": "results/mistral_5_nano_frank_receipt.json",
         },
         "compact": {
-            "tier_label": "Frank compact/ (Mode-C n16=44 + top-2 NVFP4 + SVD)",
-            "no_emb_gb": 36.85,
-            "effective_bpw": 3.08,
-            "kl_mnat": 42.0,
-            "delta_ppl_pct": 1.45,
-            "source": "m1_mixed_rate_projection",
+            "tier_label": "Frank compact/ (Mode-C + top-K NVFP4 + Law-5 spine)",
+            "no_emb_gb": 36.507,
+            "effective_bpw": 3.0257,
+            "kl_mnat": None,
+            "delta_ppl_pct": None,
+            "source": "results/mistral_5_nano_frank_receipt.json",
         },
         "q2": {
-            "tier_label": "Frank q2/ (Mode-C n16=28..36 + top-1 NVFP4 + SVD, 32GB in-VRAM)",
-            "no_emb_gb": 25.69,
-            "effective_bpw": 2.15,
-            "kl_mnat": 78.0,
-            "delta_ppl_pct": 2.40,
-            "source": "m1_q2_in_vram_projection",
+            "tier_label": "Frank q2-xs/ (Mode-C sub-2.5 bpw + Law-5 spine)",
+            "no_emb_gb": 27.112,
+            "effective_bpw": 2.2753,
+            "kl_mnat": None,
+            "delta_ppl_pct": None,
+            "source": "results/mistral_5_nano_frank_receipt.json",
+        },
+        "q2-xs": {
+            "tier_label": "Frank q2-xs/ (Mode-C sub-2.5 bpw + Law-5 spine)",
+            "no_emb_gb": 27.112,
+            "effective_bpw": 2.2753,
+            "kl_mnat": None,
+            "delta_ppl_pct": None,
+            "source": "results/mistral_5_nano_frank_receipt.json",
         },
     },
 }
+
+
+def load_frank_receipt_profiles(
+    results_dir: Optional[str | Path] = None,
+) -> Dict[str, Dict[str, Dict[str, Any]]]:
+    """Load exact shipped tier metrics from `results/*_frank_receipt.json` when present."""
+    res_dir = (
+        Path(results_dir)
+        if results_dir is not None
+        else (Path(__file__).resolve().parents[1] / "results")
+    )
+    out: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    for slug in TARGET_MODEL_SLUGS:
+        fname = _RECEIPT_FILENAMES.get(slug)
+        if not fname:
+            continue
+        rpath = res_dir / fname
+        if not rpath.is_file():
+            continue
+        data = json.loads(rpath.read_text(encoding="utf-8"))
+        tiers_out: Dict[str, Dict[str, Any]] = {}
+        for t in data.get("tiers", []):
+            tname = str(t.get("tier", ""))
+            if not tname:
+                continue
+            ba = t.get("byte_accounting", {})
+            ke = t.get("kindex_estimate", {})
+            bpw = ba.get("effective_bpw", ke.get("effective_bpw"))
+            no_emb = ke.get("no_emb_gb")
+            if bpw is None or no_emb is None:
+                continue
+            tiers_out[tname] = {
+                "tier_label": f"Frank {tname}/ ({t.get('preset', tname)})",
+                "no_emb_gb": float(no_emb),
+                "effective_bpw": float(bpw),
+                "kl_mnat": ke.get("kl_mnat"),
+                "delta_ppl_pct": ke.get("delta_ppl_pct"),
+                "source": f"results/{fname}",
+            }
+        if tiers_out:
+            out[slug] = tiers_out
+    return out
 
 
 def estimate_kaibrix_score(

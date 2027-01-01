@@ -1057,7 +1057,11 @@ def _cmd_quantize(ns: argparse.Namespace) -> int:
 
 
 def _cmd_ladder(ns: argparse.Namespace) -> int:
-    tiers = [float(x.strip()) for x in ns.vram_tiers.split(",") if x.strip()]
+    tiers = (
+        None
+        if ns.vram_tiers is None
+        else [float(x.strip()) for x in str(ns.vram_tiers).split(",") if x.strip()]
+    )
     ctx_raw = None if ns.ctx is None else str(ns.ctx).strip().lower()
     target_ctx = None if (ctx_raw is None or ctx_raw in ("auto", "default", "max")) else int(ns.ctx)
     off_vis = None if ns.offload_vision == "auto" else (ns.offload_vision == "always")
@@ -1533,7 +1537,11 @@ def build_frank_parser() -> argparse.ArgumentParser:
         help="Compute downward-only VRAM-tier quantization ladder & 5-bracket serve matrix (48/32/24/16/12/8 GB)",
     )
     p_l.add_argument("model", help="HF repo ID, local model/config.json/params.json path, or built-in key")
-    p_l.add_argument("--vram-tiers", default=",".join(str(int(x)) for x in DEFAULT_VRAM_TIERS_GB), help="Comma-separated GPU VRAM tiers in GB")
+    p_l.add_argument(
+        "--vram-tiers",
+        default=None,
+        help="Comma-separated GPU VRAM tiers in GB (default: auto per-model brackets, e.g. 64,48,32,24,16,12 for Mistral 5 Nano)",
+    )
     p_l.add_argument("--ctx", default="auto", help="Target context length (integer or 'auto')")
     p_l.add_argument("--min-ctx-ratio", type=float, default=0.75, help="Minimum fraction of target_ctx preferred")
     p_l.add_argument("--batch", type=int, default=1, help="Concurrent batch size")

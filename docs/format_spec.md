@@ -79,14 +79,14 @@ Every published single-repo multi-tier catalog includes a canonical `export_rece
       "preset": "near-lossless",
       "laws_verified": true,
       "byte_accounting": {
-        "total_counted_bytes": 23568000000,
-        "effective_bpw": 5.159,
-        "compression_ratio_vs_bf16": 2.98
+        "total_counted_bytes": 23567700992,
+        "effective_bpw": 6.3319,
+        "compression_ratio_vs_bf16": 2.5269
       },
       "kindex_estimate": {
         "model_slug": "glimmer-1.5-30b",
-        "score": 99.1,
-        "est_lo": 95.7,
+        "score": 99.18,
+        "est_lo": 95.72,
         "est_hi": 100.0
       }
     }
@@ -94,8 +94,8 @@ Every published single-repo multi-tier catalog includes a canonical `export_rece
   "files": [
     {
       "path": "nl/model.frk1",
-      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-      "bytes": 23568000000
+      "sha256": "08d8ab23dae51d8cf63a5f143ad47bf6f1ef2bd14aaeae1915a611a7b93b7a08",
+      "bytes": 23567700992
     }
   ],
   "created_utc": "2026-12-31T23:59:59Z"

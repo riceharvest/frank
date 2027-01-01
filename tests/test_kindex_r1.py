@@ -98,17 +98,50 @@ def test_estimate_kindex_cli_script_runs_and_emits_json_and_markdown(tmp_path: P
 
     rep = json.loads(json_out.read_text(encoding="utf-8"))
     assert set(rep["models"].keys()) == set(TARGET_MODEL_SLUGS)
+    expected_tiers = {
+        "inkling-2-mini": ["nl", "compact", "q2", "q2-xs"],
+        "glimmer-1.5-30b": ["nl", "compact", "q2", "q2-xs"],
+        "qwen4-35b-a3b": ["nl", "compact", "q2-xs"],
+        "mistral-5-nano": ["nl", "compact", "q2-xs"],
+    }
+    receipt_files = {
+        "inkling-2-mini": "inkling2_mini_frank_receipt.json",
+        "glimmer-1.5-30b": "muse_glimmer_30b_frank_receipt.json",
+        "qwen4-35b-a3b": "qwen4_35b_a3b_frank_receipt.json",
+        "mistral-5-nano": "mistral_5_nano_frank_receipt.json",
+    }
+    results_dir = Path(__file__).resolve().parents[1] / "results"
     for slug, m in rep["models"].items():
-        for tier in ("nl", "compact", "q2"):
+        tiers_present = list(m["frank"].keys())
+        assert tiers_present == expected_tiers[slug]
+        prev_score = 101.0
+        prev_gb = float("inf")
+        for tier in tiers_present:
             f = m["frank"][tier]
             assert 0.0 <= f["est_lo"] <= f["score"] <= f["est_hi"] <= 100.0
             assert f["no_emb_gb"] > 0.0 and f["effective_bpw"] > 0.0
-        # Strictly monotone downward ladder: nl >= compact >= q2
-        assert m["frank"]["nl"]["score"] >= m["frank"]["compact"]["score"] >= m["frank"]["q2"]["score"]
-        assert m["frank"]["nl"]["no_emb_gb"] > m["frank"]["compact"]["no_emb_gb"] > m["frank"]["q2"]["no_emb_gb"]
+            assert f["score"] <= prev_score + 1e-9
+            assert f["no_emb_gb"] < prev_gb
+            prev_score = f["score"]
+            prev_gb = f["no_emb_gb"]
+
+        rpath = results_dir / receipt_files[slug]
+        if rpath.is_file():
+            rec = json.loads(rpath.read_text(encoding="utf-8"))
+            rec_by_tier = {t["tier"]: t for t in rec["tiers"]}
+            assert set(tiers_present) == set(rec_by_tier.keys())
+            for tier in tiers_present:
+                ke = rec_by_tier[tier]["kindex_estimate"]
+                f = m["frank"][tier]
+                assert math.isclose(f["effective_bpw"], ke["effective_bpw"], abs_tol=1e-4)
+                assert math.isclose(f["no_emb_gb"], ke["no_emb_gb"], abs_tol=1e-3)
+                assert math.isclose(f["score"], ke["score"], abs_tol=0.02)
+                assert f["kl_mnat"] == ke["kl_mnat"]
+                assert f["delta_ppl_pct"] == ke["delta_ppl_pct"]
 
     md_txt = md_out.read_text(encoding="utf-8")
     assert "`q2/`" in md_txt
+    assert "`q2-xs/`" in md_txt
     assert "Qwen4-35B-A3B" in md_txt
     assert "Muse-Glimmer-1.5-30B" in md_txt
     assert "Inkling-2-Mini" in md_txt

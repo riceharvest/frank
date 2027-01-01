@@ -306,16 +306,26 @@ def test_ladder_serve_matrix_and_bench_kindex_compare(tmp_path: Path, capsys: py
     assert "q2+svd64" in muse_ladder
     assert "q2-xs+svd32" in muse_ladder
 
-    # `frank ladder mistral-5-nano --serve-matrix`
+    # `frank ladder mistral-5-nano` without `--vram-tiers` includes 64GB nl/, 48GB compact/, 32GB q2-xs/, plus <=24GB fallback
     assert frank_cli_main(["ladder", "mistral-5-nano", "--serve-matrix"]) == 0
     ladder_out = capsys.readouterr().out
+    assert "64GB+" in ladder_out and "48GB" in ladder_out and "32GB" in ladder_out
     assert "q2-xs" in ladder_out
     assert "--expert-vram-slots" in ladder_out
     assert "--moe-cpu-cold auto" in ladder_out
     assert "--moe-host-gb" in ladder_out
     assert "--moe-cache-slots" not in ladder_out
 
-    # 2. `scripts/bench_kindex_compare.py` JSON + Markdown output (including q2/)
+    # Explicit `--vram-tiers` still overrides cleanly
+    assert frank_cli_main(["ladder", "mistral-5-nano", "--vram-tiers", "64,48,32", "--json"]) == 0
+    m5_rows = json.loads(capsys.readouterr().out)
+    assert [(int(r["vram_gb"]), r["artifact_name"]) for r in m5_rows] == [
+        (64, "nl"),
+        (48, "compact"),
+        (32, "q2-xs"),
+    ]
+
+    # 2. `scripts/bench_kindex_compare.py` JSON + Markdown output synced to receipts
     from scripts.bench_kindex_compare import main as bench_cmp_main
 
     j_out = tmp_path / "kindex_cmp.json"
@@ -329,18 +339,89 @@ def test_ladder_serve_matrix_and_bench_kindex_compare(tmp_path: Path, capsys: py
         "inkling-2-mini",
         "mistral-5-nano",
     }
-    for m_entry in cmp_data["models"].values():
-        assert [t["tier"] for t in m_entry["frank_tiers"]] == ["nl", "compact", "q2"]
+    expected_tiers = {
+        "glimmer-1.5-30b": ["nl", "compact", "q2", "q2-xs"],
+        "qwen4-35b-a3b": ["nl", "compact", "q2-xs"],
+        "inkling-2-mini": ["nl", "compact", "q2", "q2-xs"],
+        "mistral-5-nano": ["nl", "compact", "q2-xs"],
+    }
+    for slug, m_entry in cmp_data["models"].items():
+        assert [t["tier"] for t in m_entry["frank_tiers"]] == expected_tiers[slug]
     md_text = m_out.read_text(encoding="utf-8")
-    assert "EXL3" in md_text and "FITQ2" in md_text and "STQ-Basalt" in md_text and "`q2/`" in md_text
+    assert "EXL3" in md_text and "FITQ2" in md_text and "STQ-Basalt" in md_text and "`q2/`" in md_text and "`q2-xs/`" in md_text
 
 
-def test_readme_size_and_zero_legacy_model_mentions():
+def test_zero_drift_across_receipts_kindex_ladder_and_docs():
+    from frank.kindex import load_frank_receipt_profiles
+    from frank.vram_ladder import build_vram_ladder
+
     root = Path(__file__).resolve().parent.parent
-    readme_bytes = (root / "README.md").read_bytes()
-    assert 15000 <= len(readme_bytes) <= 25600, f"README.md size={len(readme_bytes)} outside 15000..25600"
+    results_dir = root / "results"
+    receipt_profiles = load_frank_receipt_profiles(results_dir)
+    est_4m = json.loads((results_dir / "kindex_estimates_4models.json").read_text(encoding="utf-8"))["models"]
+    cmp_json = json.loads((results_dir / "kindex_cross_format_comparison.json").read_text(encoding="utf-8"))["models"]
+    rtx_live = json.loads((results_dir / "rtx3060_vllm_frk1_live.json").read_text(encoding="utf-8"))
 
+    readme_bytes = (root / "README.md").read_bytes()
+    assert 15000 <= len(readme_bytes) <= 25000, f"README.md size={len(readme_bytes)} outside 15000..25000"
     readme_txt = readme_bytes.decode("utf-8")
+    bench_txt = (root / "docs" / "benchmarks.md").read_text(encoding="utf-8")
+    spec_txt = (root / "docs" / "format_spec.md").read_text(encoding="utf-8")
+
+    receipt_files = {
+        "glimmer-1.5-30b": "muse_glimmer_30b_frank_receipt.json",
+        "qwen4-35b-a3b": "qwen4_35b_a3b_frank_receipt.json",
+        "inkling-2-mini": "inkling2_mini_frank_receipt.json",
+        "mistral-5-nano": "mistral_5_nano_frank_receipt.json",
+    }
+    ladder_keys = {
+        "glimmer-1.5-30b": "muse-glimmer-30b",
+        "qwen4-35b-a3b": "qwen4-35b-a3b",
+        "inkling-2-mini": "inkling-2-mini",
+        "mistral-5-nano": "mistral-5-nano",
+    }
+
+    for slug, rname in receipt_files.items():
+        rdata = json.loads((results_dir / rname).read_text(encoding="utf-8"))
+        cmp_by_tier = {t["tier"]: t for t in cmp_json[slug]["frank_tiers"]}
+        ladder = build_vram_ladder(ladder_keys[slug], shippable_only=False)
+        ladder_by_art = {r.artifact_name: r for r in ladder if r.feasible}
+
+        for tier_rec in rdata["tiers"]:
+            tname = tier_rec["tier"]
+            bpw = float(tier_rec["byte_accounting"]["effective_bpw"])
+            no_emb = float(tier_rec["kindex_estimate"]["no_emb_gb"])
+            score = float(tier_rec["kindex_estimate"]["score"])
+
+            assert receipt_profiles[slug][tname]["effective_bpw"] == pytest.approx(bpw, abs=1e-4)
+            assert est_4m[slug]["frank"][tname]["effective_bpw"] == pytest.approx(bpw, abs=1e-4)
+            assert est_4m[slug]["frank"][tname]["no_emb_gb"] == pytest.approx(no_emb, abs=1e-3)
+            assert cmp_by_tier[tname]["effective_bpw"] == pytest.approx(bpw, abs=1e-4)
+            assert cmp_by_tier[tname]["no_emb_gb"] == pytest.approx(no_emb, abs=1e-3)
+            score_est4m = float(est_4m[slug]["frank"][tname]["score"])
+            assert score_est4m == pytest.approx(score, abs=0.02)
+            assert cmp_by_tier[tname]["kaibrix_est"] == pytest.approx(score_est4m, abs=1e-2)
+
+            if tname in ladder_by_art:
+                assert ladder_by_art[tname].effective_gpu_bpw == pytest.approx(bpw, abs=0.02)
+
+            # Verify docs/benchmarks.md and README.md contain the exact ground-truth bpw & score
+            assert f"{bpw:.4f}" in bench_txt
+            assert f"{bpw:.2f}" in readme_txt
+            assert f"{score_est4m:.2f}" in bench_txt
+            assert f"{score_est4m:.2f}" in readme_txt
+
+    # Verify mistral-5-nano 64/48/32 GB pure-VRAM defaults in build_vram_ladder
+    m5_ladder = {int(r.vram_gb): r for r in build_vram_ladder("mistral-5-nano", shippable_only=False)}
+    assert m5_ladder[64].artifact_name == "nl" and m5_ladder[64].cold_moe_cpu_offload_frac == 0.0
+    assert m5_ladder[48].artifact_name == "compact" and m5_ladder[48].cold_moe_cpu_offload_frac == 0.0
+    assert m5_ladder[32].artifact_name == "q2-xs" and m5_ladder[32].cold_moe_cpu_offload_frac == 0.0
+
+    # Verify RTX 3060 live receipt metrics are reflected accurately in README.md and docs/benchmarks.md
+    vllm_tok = f"{rtx_live['vllm_live_cuda_graph']['tok_per_s']:.1f}"
+    assert vllm_tok in readme_txt and vllm_tok in bench_txt
+    assert f"{rtx_live['quantize_and_verify']['effective_bpw']:.3f}" in readme_txt
+
     for nav_tok in ("Install", "Supported Models", "Quick Start", "How Frank Works", "Benchmarks", "Verification"):
         assert nav_tok in readme_txt
     for model_tok in ("Muse-Glimmer-1.5-30B", "Qwen4-35B-A3B", "Inkling-2-Mini", "Mistral 5 Nano"):
@@ -351,18 +432,19 @@ def test_readme_size_and_zero_legacy_model_mentions():
     assert "q2/" in readme_txt and "q2-xs/" in readme_txt
     for legacy_offload_tok in ("offload=8L", "offload=20L", "offload=32L", "moe_cache=40%", "moe_cache=60%", "moe_cache=20%"):
         assert legacy_offload_tok not in readme_txt, f"Unexpected primary offload token {legacy_offload_tok!r} in README.md"
+    assert "q2-xs" in spec_txt
 
     needle = "qwen" + "3"
     targets = [
         root / "README.md",
         root / "docs" / "benchmarks.md",
         root / "docs" / "format_spec.md",
-        root / "frank" / "cli.py",
-        root / "frank" / "bench_real_model.py",
         root / "scripts" / "bench_kindex_compare.py",
+        root / "scripts" / "estimate_kindex.py",
         root / "tests" / "test_cli_verify.py",
+        *sorted((root / "frank").glob("*.py")),
     ]
     for p in targets:
-        assert p.is_file(), f"Missing deliverable {p}"
+        assert p.is_file(), f"Missing target {p}"
         txt = p.read_text(encoding="utf-8").lower()
         assert needle not in txt, f"Found forbidden legacy model mention in {p}"

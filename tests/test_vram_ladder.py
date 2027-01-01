@@ -1142,3 +1142,50 @@ def test_inkling2_compact_savings_override_and_mistral5_serve_matrix():
     assert offloaded_checked >= 3
 
 
+def test_offline_flagship_aliases_and_zero_drift_against_receipts(monkeypatch):
+    """Verify all flagship slugs/aliases load offline without HF Hub calls and match
+    `results/*_frank_receipt.json` (`effective_bpw`, artifact tiers, and weight GiB) with zero drift.
+    """
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    alias_pairs = [
+        ("muse-glimmer-1.5-30b", "muse_glimmer"),
+        ("MUSE-GLIMMER-1.5-30B", "muse_glimmer"),
+        ("glimmer-1.5-30b", "muse_glimmer"),
+        ("meta-models/muse-glimmer-1.5-30b", "muse_glimmer"),
+        ("thinkingmachines/inkling-2-mini", "inkling2_loop"),
+        ("qwen/qwen4-35b-a3b", "qwen4_moe"),
+        ("mistralai/nemochonk-nano-95b-a7b-preview", "nemochonk"),
+    ]
+    for slug, expected_type in alias_pairs:
+        prof = load_model_profile(slug)
+        assert prof.model_type == expected_type
+
+    res_dir = Path(__file__).resolve().parent.parent / "results"
+    receipt_map = {
+        "inkling-2-mini": res_dir / "inkling2_mini_frank_receipt.json",
+        "muse-glimmer-1.5-30b": res_dir / "muse_glimmer_30b_frank_receipt.json",
+        "qwen4-35b-a3b": res_dir / "qwen4_35b_a3b_frank_receipt.json",
+        "mistral-5-nano": res_dir / "mistral_5_nano_frank_receipt.json",
+    }
+    for slug, rpath in receipt_map.items():
+        receipt = json.loads(rpath.read_text(encoding="utf-8"))
+        by_receipt_tier = {t["tier"]: t for t in receipt["tiers"]}
+        ladder = build_vram_ladder(slug, vram_tiers_gb=None)
+        arts = deduplicate_ladder_artifacts(ladder)
+        assert [a.artifact_name for a in arts] == [t["tier"] for t in receipt["tiers"]]
+        for row in ladder:
+            if row.feasible:
+                expected_bpw = float(by_receipt_tier[row.artifact_name]["byte_accounting"]["effective_bpw"])
+                assert row.effective_gpu_bpw == pytest.approx(expected_bpw, abs=1e-4)
+
+    # Mistral 5 Nano default ladder (vram_tiers_gb=None) includes 64GB -> nl, 48GB -> compact, 32GB -> q2-xs
+    m5_ladder = build_vram_ladder("mistral-5-nano", vram_tiers_gb=None)
+    assert [r.tier_label for r in m5_ladder] == ["64GB", "48GB", "32GB", "24GB", "16GB", "12GB"]
+    m5_by = {r.tier_label: r for r in m5_ladder}
+    assert m5_by["64GB"].artifact_name == "nl"
+    assert m5_by["48GB"].artifact_name == "compact"
+    assert (m5_by["48GB"].weights_gpu_gib + m5_by["48GB"].vision_gpu_gib) == pytest.approx(35.281, abs=0.01)
+    assert m5_by["32GB"].artifact_name == "q2-xs"
+    assert (m5_by["32GB"].weights_gpu_gib + m5_by["32GB"].vision_gpu_gib) == pytest.approx(26.531, abs=0.01)
+
+
