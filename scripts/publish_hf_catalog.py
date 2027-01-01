@@ -236,7 +236,7 @@ def collect_tier_snapshot(
         em = tm.get("extra_meta") or {}
         mode = FrankMode(int(tm["mode"]))
         blobs = tm.get("blobs") or []
-        tot_b = sum(int(b.get("bytes", 0)) for b in blobs) if blobs else (
+        tot_b = sum(int(b.get("nbytes", b.get("bytes", 0))) for b in blobs) if blobs else (
             int(tm.get("payload_bytes", 0)) + int(tm.get("scale_bytes", 0)) + int(tm.get("meta_bytes", 0))
         )
         lshape = [int(d) for d in tm["logical_shape"]]
@@ -272,7 +272,7 @@ def collect_tier_snapshot(
             continue
         if any(k in nm for k in ("embed_tokens", "tok_embeddings", ".embed.", "visual.", "vision_encoder.", "vision_tower.")):
             blobs = tm.get("blobs") or []
-            embed_vision_bytes += sum(int(b.get("bytes", 0)) for b in blobs)
+            embed_vision_bytes += sum(int(b.get("nbytes", b.get("bytes", 0))) for b in blobs)
 
     total_counted = int(byte_report.total_counted_bytes)
     core_no_emb_gb = max(0.1, float(total_counted - ple_bytes - embed_vision_bytes) / float(1000 ** 3))
@@ -554,8 +554,9 @@ def _format_tier_picker_table(
         "| GPU VRAM | Recommended Tier | GPU Residency & Offloads | Context (Default / Max ManifoldKV) | Disk Size | Expected Regime |",
         "| :---: | :--- | :--- | :--- | :---: | :--- |",
     ]
+    max_vram = max((float(r.vram_gb) for r in recipes), default=32.0)
     for r in recipes:
-        bracket = "32 GB+" if r.vram_gb >= 32.0 else f"{int(r.vram_gb)} GB"
+        bracket = f"{int(r.vram_gb)} GB+" if (r.vram_gb >= max_vram and max_vram >= 32.0) else f"{int(r.vram_gb)} GB"
         if not r.feasible:
             lines.append(f"| **{bracket}** | *(exceeds VRAM)* | — | — | — | — |")
             continue
