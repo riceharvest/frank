@@ -562,6 +562,7 @@ def _format_tier_picker_table(
         art = r.artifact_name
         td = tiers_data.get(art, {})
         disk_s = f"`{td['disk_gb']:.2f} GB`" if td else "—"
+        bpw_val = float(td["byte_accounting"]["effective_bpw"]) if td and td.get("byte_accounting") else float(r.effective_gpu_bpw)
         offloads: List[str] = []
         if r.offload_engram_ple and r.ple_host_gib > 0:
             offloads.append(f"PLE host-mmap (`{r.ple_host_gib:.2f} GiB`, 0 B GPU)")
@@ -581,7 +582,7 @@ def _format_tier_picker_table(
         max_k = f"{r.max_ctx_manifold // 1024}K"
         ctx_s = f"`{def_k}` (`{r.kv_cache_dtype}`) / `{max_k}` (`{r.max_ctx_manifold_kv_dtype}`)"
         lines.append(
-            f"| **{bracket}** | **`{art}/`** (`{r.effective_gpu_bpw:.2f} bpw`) | {off_s} | {ctx_s} | {disk_s} | `{r.serve_speed_tier}` |"
+            f"| **{bracket}** | **`{art}/`** (`{bpw_val:.2f} bpw`) | {off_s} | {ctx_s} | {disk_s} | `{r.serve_speed_tier}` |"
         )
     return "\n".join(lines)
 
