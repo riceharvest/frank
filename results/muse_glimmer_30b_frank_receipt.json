@@ -22,16 +22,16 @@
       "kindex_estimate": {
         "model_slug": "glimmer-1.5-30b",
         "effective_bpw": 6.3319,
-        "no_emb_gb": 23.568,
-        "score": 99.38,
-        "est_lo": 95.79,
+        "no_emb_gb": 17.171,
+        "score": 99.18,
+        "est_lo": 95.72,
         "est_hi": 100.0,
-        "size_curve_score": 99.68,
+        "size_curve_score": 99.31,
         "distortion_curve_score": 99.01,
-        "nearest_pareto_label": "unsloth/Muse-Glimmer-1.5-30B-GGUF \u00b7 UD-Q6_K_XL",
-        "nearest_pareto_gb": 24.8,
-        "nearest_pareto_score": 99.7,
-        "delta_vs_pareto_at_size": -0.3,
+        "nearest_pareto_label": "spiritbuun/Muse-Glimmer-1.5-30B-EXL3-KFC-5.10bpw",
+        "nearest_pareto_gb": 17.09,
+        "nearest_pareto_score": 99.3,
+        "delta_vs_pareto_at_size": -0.14,
         "kl_mnat": 8.21,
         "delta_ppl_pct": 0.32
       }
@@ -55,15 +55,15 @@
       "kindex_estimate": {
         "model_slug": "glimmer-1.5-30b",
         "effective_bpw": 5.3007,
-        "no_emb_gb": 19.73,
-        "score": 99.59,
-        "est_lo": 96.24,
-        "est_hi": 100.0,
-        "size_curve_score": 99.59,
+        "no_emb_gb": 13.333,
+        "score": 94.14,
+        "est_lo": 90.79,
+        "est_hi": 97.49,
+        "size_curve_score": 94.14,
         "distortion_curve_score": null,
-        "nearest_pareto_label": "Honkware/Muse-Glimmer-1.5-30B-exl3-6.0bpw",
-        "nearest_pareto_gb": 19.9,
-        "nearest_pareto_score": 99.6,
+        "nearest_pareto_label": "felix86lee/Muse-Glimmer-1.5-30B-FITQ2-3.8bpw",
+        "nearest_pareto_gb": 13.32,
+        "nearest_pareto_score": 94.1,
         "delta_vs_pareto_at_size": 0.0,
         "kl_mnat": null,
         "delta_ppl_pct": null
@@ -314,14 +314,9 @@
     },
     {
       "path": "assets/muse_glimmer_30b_pareto.png",
-      "sha256": "8ec76a224446997a8f3815ac9ccc1dc96cf999bfb7fe8de8b6651cc4005d653b",
-      "bytes": 403705
-    },
-    {
-      "path": "config.json",
-      "sha256": "f9a6e7ee6e200c5c983de7ba7ae14a7a52d79302ff2c9f48dd8d44ee20fd6dd8",
-      "bytes": 6790
+      "sha256": "844b3b52fa0a953b6baa70892ea681cf51e7a6d9936411e3ab417237549dbeec",
+      "bytes": 405753
     }
   ],
-  "created_utc": "2027-01-01T09:02:43Z"
+  "created_utc": "2027-01-01T09:32:38Z"
 }

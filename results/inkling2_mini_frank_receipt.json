@@ -22,15 +22,15 @@
       "kindex_estimate": {
         "model_slug": "inkling-2-mini",
         "effective_bpw": 5.1109,
-        "no_emb_gb": 16.859,
-        "score": 98.33,
-        "est_lo": 95.36,
+        "no_emb_gb": 15.295,
+        "score": 98.21,
+        "est_lo": 95.25,
         "est_hi": 100.0,
-        "size_curve_score": 98.33,
+        "size_curve_score": 98.21,
         "distortion_curve_score": null,
-        "nearest_pareto_label": "unsloth/Inkling-2-Mini-GGUF \u00b7 UD-Q4_K_M",
-        "nearest_pareto_gb": 16.11,
-        "nearest_pareto_score": 98.3,
+        "nearest_pareto_label": "unsloth/Inkling-2-Mini-GGUF \u00b7 UD-IQ4_XS",
+        "nearest_pareto_gb": 15.23,
+        "nearest_pareto_score": 98.2,
         "delta_vs_pareto_at_size": 0.0,
         "kl_mnat": null,
         "delta_ppl_pct": null
@@ -55,15 +55,15 @@
       "kindex_estimate": {
         "model_slug": "inkling-2-mini",
         "effective_bpw": 3.7869,
-        "no_emb_gb": 12.491,
-        "score": 97.5,
-        "est_lo": 94.54,
-        "est_hi": 100.0,
-        "size_curve_score": 97.5,
+        "no_emb_gb": 10.928,
+        "score": 96.64,
+        "est_lo": 93.68,
+        "est_hi": 99.6,
+        "size_curve_score": 96.64,
         "distortion_curve_score": null,
-        "nearest_pareto_label": "kaitchup/Inkling-2-Mini-chimachima-kaiPTQ \u00b7 Q3_K_M",
-        "nearest_pareto_gb": 11.67,
-        "nearest_pareto_score": 97.1,
+        "nearest_pareto_label": "turboderp/Inkling-2-Mini-exl3 \u00b7 3.10bpw",
+        "nearest_pareto_gb": 10.46,
+        "nearest_pareto_score": 96.1,
         "delta_vs_pareto_at_size": 0.0,
         "kl_mnat": null,
         "delta_ppl_pct": null
@@ -319,14 +319,9 @@
     },
     {
       "path": "assets/inkling2_mini_pareto.png",
-      "sha256": "ba5710f5f1b2c81aa0a413c57eb08669a30cbead35f8481928b7e5e50e504d09",
-      "bytes": 396400
-    },
-    {
-      "path": "config.json",
-      "sha256": "3dde6000c9a5b8a61ad22d44d65be20aa40112da49268a69185ca22c2942e0c7",
-      "bytes": 3120
+      "sha256": "4afa33a0201374f73e1eb20f6a6a429ddd846bfedb632e148e0ad62505e3bd94",
+      "bytes": 394251
     }
   ],
-  "created_utc": "2027-01-01T07:36:46Z"
+  "created_utc": "2027-01-01T09:32:28Z"
 }

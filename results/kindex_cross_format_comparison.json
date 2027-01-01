@@ -490,9 +490,9 @@
         },
         "12GB": {
           "artifact": "q2",
-          "total_gpu_gib": 9.943,
-          "achieved_ctx": 32768,
-          "kv_cache_dtype": "bf16",
+          "total_gpu_gib": 10.799,
+          "achieved_ctx": 16384,
+          "kv_cache_dtype": "fp8",
           "serve_speed_tier": "q2_mode_c"
         }
       },
@@ -897,11 +897,11 @@
           "serve_speed_tier": "compact_mode_c"
         },
         "12GB": {
-          "artifact": "compact",
-          "total_gpu_gib": 10.615,
+          "artifact": "q2",
+          "total_gpu_gib": 8.679,
           "achieved_ctx": 32768,
-          "kv_cache_dtype": "fp8",
-          "serve_speed_tier": "compact_mode_c"
+          "kv_cache_dtype": "bf16",
+          "serve_speed_tier": "q2_mode_c"
         }
       },
       "frank_tiers": [

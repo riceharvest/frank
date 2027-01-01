@@ -22,16 +22,16 @@
       "kindex_estimate": {
         "model_slug": "qwen4-35b-a3b",
         "effective_bpw": 4.7568,
-        "no_emb_gb": 33.787,
-        "score": 95.88,
-        "est_lo": 92.61,
-        "est_hi": 99.15,
-        "size_curve_score": 96.8,
+        "no_emb_gb": 21.316,
+        "score": 94.94,
+        "est_lo": 92.27,
+        "est_hi": 97.61,
+        "size_curve_score": 95.09,
         "distortion_curve_score": 94.76,
-        "nearest_pareto_label": "unsloth/Qwen4-35B-A3B-GGUF \u00b7 UD-Q6_K_XL",
-        "nearest_pareto_gb": 29.89,
-        "nearest_pareto_score": 96.6,
-        "delta_vs_pareto_at_size": -0.92,
+        "nearest_pareto_label": "Honkware/Qwen4-35B-A3B-exl3-HQ-5.00bpw",
+        "nearest_pareto_gb": 21.42,
+        "nearest_pareto_score": 95.1,
+        "delta_vs_pareto_at_size": -0.15,
         "kl_mnat": 35.58,
         "delta_ppl_pct": -0.23
       }
@@ -55,15 +55,15 @@
       "kindex_estimate": {
         "model_slug": "qwen4-35b-a3b",
         "effective_bpw": 3.9812,
-        "no_emb_gb": 28.278,
-        "score": 96.53,
-        "est_lo": 93.97,
-        "est_hi": 99.09,
-        "size_curve_score": 96.53,
+        "no_emb_gb": 15.807,
+        "score": 89.8,
+        "est_lo": 87.25,
+        "est_hi": 92.36,
+        "size_curve_score": 89.8,
         "distortion_curve_score": null,
-        "nearest_pareto_label": "unsloth/Qwen4-35B-A3B-GGUF \u00b7 UD-Q6_K_XL",
-        "nearest_pareto_gb": 29.89,
-        "nearest_pareto_score": 96.6,
+        "nearest_pareto_label": "spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.50bpw",
+        "nearest_pareto_gb": 15.95,
+        "nearest_pareto_score": 89.9,
         "delta_vs_pareto_at_size": 0.0,
         "kl_mnat": null,
         "delta_ppl_pct": null
@@ -301,14 +301,9 @@
     },
     {
       "path": "assets/qwen4_35b_a3b_pareto.png",
-      "sha256": "cf22b967e828cdddf41d19edee8deaeb3bdf2ffbd195c8683715dcd49005e775",
-      "bytes": 384842
-    },
-    {
-      "path": "config.json",
-      "sha256": "27e9c91af2abc4311680b7bf381e9bf06dfc05d798c33ab09c669312094b729f",
-      "bytes": 4296
+      "sha256": "2aaa0d8f763f6fa00a94c39a2f17c47964d40288f2383cb718a9a76bc9341057",
+      "bytes": 391424
     }
   ],
-  "created_utc": "2027-01-01T09:25:22Z"
+  "created_utc": "2027-01-01T09:32:47Z"
 }

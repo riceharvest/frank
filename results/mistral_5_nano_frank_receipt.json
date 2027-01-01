@@ -22,7 +22,7 @@
       "kindex_estimate": {
         "model_slug": "mistral-5-nano",
         "effective_bpw": 5.0325,
-        "no_emb_gb": 63.008,
+        "no_emb_gb": 58.124,
         "score": 99.2,
         "est_lo": 96.2,
         "est_hi": 100.0,
@@ -41,29 +41,29 @@
       "preset": "compact",
       "laws_verified": true,
       "byte_accounting": {
-        "total_counted_bytes": 47375880192,
-        "weight_payload_bytes": 46776046526,
-        "scale_bytes": 593422764,
+        "total_counted_bytes": 37882335232,
+        "weight_payload_bytes": 37326279614,
+        "scale_bytes": 549644716,
         "meta_blob_bytes": 2097152,
         "padding_bytes": 119446,
         "logical_params": 100162354911,
-        "effective_bpw": 3.7839,
-        "payload_plus_scales_bpw": 3.7834,
+        "effective_bpw": 3.0257,
+        "payload_plus_scales_bpw": 3.0252,
         "bf16_baseline_bytes": 200324709822,
-        "compression_ratio_vs_bf16": 4.2284
+        "compression_ratio_vs_bf16": 5.2881
       },
       "kindex_estimate": {
         "model_slug": "mistral-5-nano",
-        "effective_bpw": 3.7839,
-        "no_emb_gb": 47.376,
-        "score": 97.73,
-        "est_lo": 94.72,
-        "est_hi": 100.0,
-        "size_curve_score": 97.73,
+        "effective_bpw": 3.0257,
+        "no_emb_gb": 36.507,
+        "score": 92.69,
+        "est_lo": 89.69,
+        "est_hi": 95.7,
+        "size_curve_score": 92.69,
         "distortion_curve_score": null,
-        "nearest_pareto_label": "Xylolabs/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF \u00b7 Q3_K_XL",
-        "nearest_pareto_gb": 49.12,
-        "nearest_pareto_score": 98.0,
+        "nearest_pareto_label": "turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 \u00b7 sc_3.12bpw",
+        "nearest_pareto_gb": 37.3,
+        "nearest_pareto_score": 94.5,
         "delta_vs_pareto_at_size": 0.0,
         "kl_mnat": null,
         "delta_ppl_pct": null
@@ -88,15 +88,15 @@
       "kindex_estimate": {
         "model_slug": "mistral-5-nano",
         "effective_bpw": 2.2753,
-        "no_emb_gb": 28.488,
-        "score": 83.26,
-        "est_lo": 80.19,
-        "est_hi": 86.32,
-        "size_curve_score": 83.26,
+        "no_emb_gb": 27.112,
+        "score": 83.22,
+        "est_lo": 80.22,
+        "est_hi": 86.23,
+        "size_curve_score": 83.22,
         "distortion_curve_score": null,
-        "nearest_pareto_label": "kaitchup/NemoChonk-Nano-95B-A7B-Preview-chimachima-kaiPTQ",
-        "nearest_pareto_gb": 29.48,
-        "nearest_pareto_score": 83.3,
+        "nearest_pareto_label": "agentionai/NemoChonk-Nano-95B-A7B-Preview-Gyro-GGUF \u00b7 M-Fast",
+        "nearest_pareto_gb": 26.75,
+        "nearest_pareto_score": 83.2,
         "delta_vs_pareto_at_size": 0.0,
         "kl_mnat": null,
         "delta_ppl_pct": null
@@ -136,13 +136,13 @@
     },
     {
       "path": "compact/frank_manifest.json",
-      "sha256": "e346bce71d539517cdb9b4399acb69841a9a2c5f0d03d33e8d26a23b9730e35b",
-      "bytes": 5351
+      "sha256": "d1f3dfe9bfdbaa2d18d4d3eaf03185cdbae8e369c1d7f47428e89945738777bd",
+      "bytes": 5344
     },
     {
       "path": "compact/model.frk1",
-      "sha256": "d3cc7f8b1e7e7a7f1f1134f1a2b29af9bc7caabd3478bd87eed2efbac708466c",
-      "bytes": 47375880192
+      "sha256": "b8ed63c9a4f506b1828cfb2cf3b3404733be9e066b0c8d8597b4d29b732b8f4d",
+      "bytes": 37882335232
     },
     {
       "path": "compact/params.json",
@@ -181,14 +181,14 @@
     },
     {
       "path": "assets/mistral_5_nano_pareto.png",
-      "sha256": "9bdec29efa4d4d106bdc72051b548183f77033889af93a55bb7511575b253a31",
-      "bytes": 363609
+      "sha256": "1fd385e870971881eb521108753c1021a03abe123646b1ec75426eb2f72ccf40",
+      "bytes": 368230
     },
     {
       "path": "config.json",
-      "sha256": "3632a0cad6df88b070ae40bcb53824775e2f0f756f0f2ae4efd4d55bbe2d7403",
+      "sha256": "8aee07e533b2090313dc1ccb6845ec1afbe5cc1d171b907dc24c6a96e0513217",
       "bytes": 8694
     }
   ],
-  "created_utc": "2027-01-01T06:17:40Z"
+  "created_utc": "2027-01-01T10:09:00Z"
 }
