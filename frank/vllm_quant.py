@@ -2048,7 +2048,11 @@ class FrankZipfTiedEmbedding(nn.Module):
         self.out_dtype = out_dtype
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return _embed_lookup_zipf_buffers(self._lm_head_ref[0], input_ids, dtype=self.out_dtype)
+        from .hf_loader import _apply_embedding_post_ops
+
+        return _apply_embedding_post_ops(
+            self, _embed_lookup_zipf_buffers(self._lm_head_ref[0], input_ids, dtype=self.out_dtype)
+        )
 
 
 # =============================================================================
@@ -4561,6 +4565,9 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                                 else torch.device("cuda" if torch.cuda.is_available() else "cpu")
                             )
                             q_emb = FrankQuantizedEmbedding(obj, dtype=target_dtype).to(dev_e)
+                            from .hf_loader import _preserve_embedding_post_ops
+
+                            q_emb = _preserve_embedding_post_ops(mod, q_emb, dev_e)
                             parent_path, _, leaf_attr = mod_name.rpartition(".")
                             parent_mod = model.get_submodule(parent_path) if parent_path else model
                             setattr(parent_mod, leaf_attr, q_emb)
@@ -4641,6 +4648,10 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                     if leaf not in ("embed_tokens", "wte", "tok_embeddings", "word_embeddings", "embed"):
                         continue
                     tied_emb = FrankZipfTiedEmbedding(attached_lm_head_mod, out_dtype=target_dtype)
+                    from .hf_loader import _preserve_embedding_post_ops
+
+                    dev_te = next((t.device for t in attached_lm_head_mod.buffers() if not t.is_meta), torch.device("cpu"))
+                    tied_emb = _preserve_embedding_post_ops(mod, tied_emb, dev_te)
                     parent_path, _, leaf_attr = mod_name.rpartition(".")
                     parent_mod = model.get_submodule(parent_path) if parent_path else model
                     setattr(parent_mod, leaf_attr, tied_emb)

@@ -775,6 +775,64 @@ class ZipfMCKPLMHead(nn.Module):
         )
 
 
+def _apply_embedding_post_ops(mod: nn.Module, rows: torch.Tensor) -> torch.Tensor:
+    """Apply preserved HF embedding subclass transforms (`embed_scale`, `embed_norm`)."""
+    embed_scale = getattr(mod, "embed_scale", None)
+    if embed_scale is not None:
+        if isinstance(embed_scale, torch.Tensor):
+            rows = rows * embed_scale.to(device=rows.device, dtype=rows.dtype)
+        else:
+            rows = rows * float(embed_scale)
+    embed_norm = getattr(mod, "embed_norm", None)
+    if isinstance(embed_norm, nn.Module):
+        rows = embed_norm(rows)
+    return rows
+
+
+def _preserve_embedding_post_ops(
+    existing_mod: Optional[nn.Module],
+    new_emb: nn.Module,
+    target_device: torch.device,
+) -> nn.Module:
+    """Copy `padding_idx`, `embed_scale`, and `embed_norm` (e.g. `MuseGlimmerTextNormedEmbedding`) onto `new_emb`."""
+    if existing_mod is None:
+        return new_emb
+    if hasattr(existing_mod, "padding_idx"):
+        new_emb.padding_idx = getattr(existing_mod, "padding_idx")
+    embed_scale = getattr(existing_mod, "embed_scale", None)
+    if embed_scale is not None:
+        if isinstance(embed_scale, torch.Tensor):
+            if embed_scale.is_meta:
+                scalar_val = getattr(existing_mod, "scalar_embed_scale", None)
+                if scalar_val is None and "ScaledWordEmbedding" in type(existing_mod).__name__:
+                    scalar_val = float(getattr(new_emb, "embedding_dim", 1)) ** 0.5
+                if scalar_val is not None:
+                    new_emb.register_buffer(
+                        "embed_scale",
+                        torch.tensor(float(scalar_val), device=target_device, dtype=embed_scale.dtype),
+                        persistent=False,
+                    )
+            else:
+                new_emb.register_buffer(
+                    "embed_scale",
+                    embed_scale.detach().to(device=target_device).clone(),
+                    persistent=False,
+                )
+        else:
+            new_emb.embed_scale = float(embed_scale)
+    embed_norm = getattr(existing_mod, "embed_norm", None)
+    if isinstance(embed_norm, nn.Module):
+        has_meta = any(
+            t.is_meta
+            for t in list(embed_norm.parameters()) + list(embed_norm.buffers())
+            if t is not None
+        )
+        if not has_meta:
+            embed_norm = embed_norm.to(target_device)
+        new_emb.add_module("embed_norm", embed_norm)
+    return new_emb
+
+
 class FrankZipfEmbedding(nn.Module):
     """Tied `nn.Embedding` sharing weights directly with `ZipfMCKPLMHead` (zero extra VRAM)."""
 
@@ -786,7 +844,8 @@ class FrankZipfEmbedding(nn.Module):
         self.out_dtype = dtype
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self._lm_head_ref[0].embed_lookup(input_ids, dtype=self.out_dtype)
+        rows = self._lm_head_ref[0].embed_lookup(input_ids, dtype=self.out_dtype)
+        return _apply_embedding_post_ops(self, rows)
 
     def extra_repr(self) -> str:
         return f"num_embeddings={self.num_embeddings}, embedding_dim={self.embedding_dim}, tied_to=ZipfMCKPLMHead"
@@ -819,13 +878,14 @@ class FrankLinearEmbedding(nn.Module):
             rows = fast_fp8_row_embed_lookup(
                 flat_ids, lm.w_packed, lm.w_scales, self.embedding_dim, self.out_dtype
             )
-            return rows.reshape(*orig_shape, self.embedding_dim)
+            return _apply_embedding_post_ops(self, rows.reshape(*orig_shape, self.embedding_dim))
         flat_ids = input_ids.reshape(-1).to(device=lm.w_packed.device, dtype=torch.long)
         if lm.mode == FrankMode.FP8_BLK128:
             rows = _dequantize_signed_e4m3_rows(lm.w_packed[flat_ids], lm.w_scales[flat_ids])
         else:
             rows = lm.dequantize_weight(dtype=torch.float32)[flat_ids]
-        return rows.reshape(*orig_shape, self.embedding_dim).to(device=input_ids.device, dtype=self.out_dtype)
+        rows = rows.reshape(*orig_shape, self.embedding_dim).to(device=input_ids.device, dtype=self.out_dtype)
+        return _apply_embedding_post_ops(self, rows)
 
     def extra_repr(self) -> str:
         return f"num_embeddings={self.num_embeddings}, embedding_dim={self.embedding_dim}, tied_to=FrankLinear"
@@ -1003,7 +1063,8 @@ class FrankQuantizedEmbedding(nn.Module):
             rows = self.dequantize_weight(dtype=self.out_dtype)[safe_idx]
 
         rows = torch.where(valid.unsqueeze(-1), rows, torch.zeros_like(rows))
-        return rows.reshape(*orig_shape, self.embedding_dim).to(device=out_dev, dtype=self.out_dtype)
+        rows = rows.reshape(*orig_shape, self.embedding_dim).to(device=out_dev, dtype=self.out_dtype)
+        return _apply_embedding_post_ops(self, rows)
 
     def extra_repr(self) -> str:
         return (
@@ -2202,7 +2263,9 @@ def load_frank_model(
                 "word_embeddings",
                 "embed",
             ):
-                q_emb = FrankQuantizedEmbedding(obj, dtype=dtype).to(target_device)
+                q_emb = _preserve_embedding_post_ops(
+                    existing_mod, FrankQuantizedEmbedding(obj, dtype=dtype).to(target_device), target_device
+                )
                 _set_module_by_name(model, mod_name, q_emb)
                 continue
             bias_t = pending_biases.pop(mod_name, None)
@@ -2238,7 +2301,9 @@ def load_frank_model(
                     "word_embeddings",
                     "embed",
                 ):
-                    q_emb = FrankQuantizedEmbedding(obj, dtype=dtype).to(target_device)
+                    q_emb = _preserve_embedding_post_ops(
+                        existing_mod, FrankQuantizedEmbedding(obj, dtype=dtype).to(target_device), target_device
+                    )
                     _set_module_by_name(model, mod_name, q_emb)
                     continue
                 bias_t = pending_biases.pop(mod_name, None)
@@ -2315,10 +2380,19 @@ def load_frank_model(
     lm_head_name = arch_meta.get("lm_head_name")
     if tied_src and embed_name and lm_head_name:
         lm_mod = _get_module_by_name(model, lm_head_name)
+        existing_emb = None
+        try:
+            existing_emb = _get_module_by_name(model, embed_name)
+        except AttributeError:
+            pass
         if isinstance(lm_mod, ZipfMCKPLMHead):
-            _set_module_by_name(model, embed_name, FrankZipfEmbedding(lm_mod, dtype=dtype))
+            _set_module_by_name(
+                model, embed_name, _preserve_embedding_post_ops(existing_emb, FrankZipfEmbedding(lm_mod, dtype=dtype), target_device)
+            )
         elif isinstance(lm_mod, FrankLinear):
-            _set_module_by_name(model, embed_name, FrankLinearEmbedding(lm_mod, dtype=dtype))
+            _set_module_by_name(
+                model, embed_name, _preserve_embedding_post_ops(existing_emb, FrankLinearEmbedding(lm_mod, dtype=dtype), target_device)
+            )
         elif hasattr(lm_mod, "weight") and lm_mod.weight is not None and not lm_mod.weight.is_meta:
             emb_mod = _get_module_by_name(model, embed_name)
             emb_mod.weight = nn.Parameter(lm_mod.weight.detach().to(device=target_device, dtype=dtype), requires_grad=False)

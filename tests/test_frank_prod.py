@@ -4064,6 +4064,121 @@ class TestM3RuntimeIntegrationAndArchLoaders:
         max_diff = (logits_lazy.float() - logits_dense.float()).abs().max().item()
         assert max_diff < 1e-4, f"Lazy 3D MoE logits diverged from dense BF16 dequant: max_diff={max_diff}"
 
+    def test_quantized_embedding_preserves_muse_glimmer_embed_norm_and_embed_scale(self, tmp_path):
+        from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerTextNormedEmbedding
+        from frank import FrankModel, FrankQuantizedEmbedding, load_frank_model, quantize_hf_model
+
+        dev = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+        torch.manual_seed(985)
+        cfg = Qwen2Config(
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=64,
+            tie_word_embeddings=False,
+        )
+        m = Qwen2ForCausalLM(cfg).to(torch.float32).eval()
+        # Simulate MuseGlimmerTextNormedEmbedding (raw std ~0.0625 -> normalized RMS ~1.0)
+        norm_emb = MuseGlimmerTextNormedEmbedding(128, 64, padding_idx=0, norm_eps=1e-5)
+        with torch.no_grad():
+            norm_emb.weight.copy_(torch.randn(128, 64) * 0.0625)
+        m.model.embed_tokens = norm_emb
+
+        out_dir = tmp_path / "muse_normed_emb_q2xs"
+        quantize_hf_model(
+            m,
+            out_dir,
+            preset="q2-xs",
+            calib_mode="online",
+            device="cpu",
+            dtype=torch.bfloat16,
+            verbose=False,
+        )
+        # Swap Qwen2 model's embed_tokens class in a custom test via _preserve_embedding_post_ops + live MuseGlimmerTextNormedEmbedding
+        from frank.hf_loader import _preserve_embedding_post_ops
+        loaded = load_frank_model(out_dir, device=dev, dtype=torch.bfloat16, verify_sha256=True)
+        assert isinstance(loaded.model.embed_tokens, FrankQuantizedEmbedding)
+        preserved = _preserve_embedding_post_ops(norm_emb, loaded.model.embed_tokens, dev)
+        ids = torch.tensor([[3, 17, 42]], dtype=torch.long, device=dev)
+        with torch.no_grad():
+            y = preserved(ids)
+        rms = y.float().pow(2).mean(dim=-1).sqrt()
+        assert torch.allclose(rms, torch.ones_like(rms), atol=1e-2), f"Expected unit RMS from embed_norm, got {rms}"
+
+        # Real 2-layer MuseGlimmerForConditionalGeneration skeleton check: verify load_frank_model preserves embed_norm automatically!
+        from transformers import AutoConfig, AutoModelForImageTextToText
+        from frank.container import save_frk1, make_raw_frk1_record
+        from frank.mode_n import quantize_nvfp4
+        from frank.zipf_mckp import quantize_zipf_mckp_vocab
+
+        mg_cfg = AutoConfig.for_model(
+            model_type="muse_glimmer",
+            text_config={
+                "model_type": "muse_glimmer_text",
+                "vocab_size": 128,
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "max_position_embeddings": 64,
+                "layer_types": ["full_attention", "full_attention"],
+                "layer_rope_theta": [500000.0, 500000.0],
+                "tie_word_embeddings": False,
+                "rms_norm_eps": 1e-5,
+                "post_norm_eps": 1e-8,
+                "qk_scale_factor": 3.87,
+                "output_multiplier": 1.0,
+                "final_logit_softcapping": 30.0,
+            },
+            vision_config={
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "layer_types": ["full_attention"],
+                "patch_size": 14,
+                "image_size": 28,
+            },
+        )
+        mg_ref = AutoModelForImageTextToText.from_config(mg_cfg).to(torch.float32).eval()
+        with torch.no_grad():
+            mg_ref.model.language_model.embed_tokens.weight.copy_(
+                torch.randn_like(mg_ref.model.language_model.embed_tokens.weight) * 0.0625
+            )
+            ref_emb_out = mg_ref.model.language_model.embed_tokens(ids.cpu())
+        mg_dir = tmp_path / "muse_tiny_frk1"
+        mg_dir.mkdir()
+        cfg_dict = mg_cfg.to_dict()
+        cfg_dict["architectures"] = ["MuseGlimmerForConditionalGeneration"]
+        (mg_dir / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
+        tensors_mg = {}
+        for pname, p in mg_ref.named_parameters():
+            if pname == "model.language_model.embed_tokens.weight":
+                tensors_mg[pname] = quantize_nvfp4(p.detach().float())
+            elif pname == "lm_head.weight":
+                tensors_mg[pname] = quantize_zipf_mckp_vocab(p.detach().float(), tier0_size=32, tier1_size=64, tier0_dtype="fp8", tier1_mode="nvfp4")
+            else:
+                tensors_mg[pname] = make_raw_frk1_record(pname, p.detach().to(torch.bfloat16), role="norm" if "norm" in pname else "raw")
+        save_frk1(mg_dir / "model.frk1", tensors_mg, metadata={"format": "FRK1", "architecture": {"embed_tokens_name": "model.language_model.embed_tokens", "lm_head_name": "lm_head", "tie_word_embeddings": False}})
+
+        mg_loaded = FrankModel.from_pretrained(mg_dir, device=dev, dtype=torch.bfloat16, verify_sha256=True)
+        emb_loaded = mg_loaded.model.language_model.embed_tokens
+        assert isinstance(emb_loaded, FrankQuantizedEmbedding)
+        assert hasattr(emb_loaded, "embed_norm") and emb_loaded.embed_norm is not None
+        with torch.no_grad():
+            emb_out = emb_loaded(ids)
+            emb_rms = emb_out.float().pow(2).mean(dim=-1).sqrt()
+            assert torch.allclose(emb_rms, torch.ones_like(emb_rms), atol=2e-2), f"MuseGlimmer embed_norm missing! rms={emb_rms}"
+            rel_emb = (emb_out.cpu().float() - ref_emb_out.float()).norm().item() / ref_emb_out.float().norm().clamp_min(1e-6).item()
+            assert rel_emb < 0.08, f"MuseGlimmer embed_tokens parity diverged: rel_emb={rel_emb}"
+            lg_mg = mg_loaded(input_ids=ids).logits
+        assert lg_mg.shape == (1, 3, 128) and torch.isfinite(lg_mg).all()
+
     def test_zero_legacy_model_references_in_test_frank_prod(self):
         text = Path(__file__).read_text(encoding="utf-8").lower()
         needle = "qwen" + "3"
