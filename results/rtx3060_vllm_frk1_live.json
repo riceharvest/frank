@@ -1,0 +1,191 @@
+{
+  "timestamp": "2027-01-01T08:37:14Z",
+  "gpu": {
+    "name": "NVIDIA GeForce RTX 3060",
+    "total_vram_mib": 12288,
+    "free_vram_at_start_mib": 5520
+  },
+  "packaging_and_entry_points": {
+    "venv_python": "/mnt/ssd/lfm3-vllm/.venv/bin/python",
+    "frank_cli": "/mnt/ssd/lfm3-vllm/.venv/bin/frank",
+    "editable_location": "/mnt/hdd/pet/frank",
+    "vllm_version": "0.1.dev1+g5bfbdca9f",
+    "console_scripts": [
+      ["frank", "frank.cli:main"],
+      ["frank-serve", "frank.cli:serve_main"]
+    ],
+    "vllm_general_plugins": [
+      ["frank", "frank.vllm_quant:register"]
+    ],
+    "works_without_pythonpath": true
+  },
+  "quantize_and_verify": {
+    "source_model": "Qwen/Qwen2.5-1.5B",
+    "source_snapshot": "/home/dario/.cache/huggingface/hub/models--Qwen--Qwen2.5-1.5B/snapshots/8faed761d45a263340a0528343f099c05c9a4323",
+    "preset": "compact",
+    "calib_mode": "online",
+    "calib_samples": 8,
+    "calib_seq_len": 128,
+    "device": "cuda",
+    "counted_bytes": 798392992,
+    "counted_mib": 761.41,
+    "bf16_bytes": 3087428608,
+    "bf16_mib": 2944.4,
+    "compression_ratio": 3.87,
+    "effective_bpw": 4.138,
+    "payload_plus_scales_bpw": 4.129,
+    "wall_time_s": 95.98,
+    "k_proj_bias_extracted_layers": 28,
+    "frank_verify": {
+      "passed": true,
+      "frk1_sha256_ok": true,
+      "all_6_laws_ok": true,
+      "r141_ok": true,
+      "layer_0_k_proj_parity_law6_diff": 0.0,
+      "layer_0_k_proj_parity_rel_l2": 4.3e-07
+    }
+  },
+  "transformers_frank_model": {
+    "load_seconds": 35.134,
+    "single_forward_logits_shape": [1, 6, 151936],
+    "single_forward_finite": true,
+    "single_forward_next_token": " the",
+    "greedy_16tok_seconds": 10.196,
+    "greedy_tok_per_s": 3.14,
+    "peak_vram_mib": 2738.23,
+    "generations": [
+      {
+        "prompt": "def fibonacci(n):\n",
+        "generated": "    if n == 1:\n        return 1\n    if n =="
+      },
+      {
+        "prompt": "The capital of the Netherlands is",
+        "generated": " the capital of the Netherlands, which is a country in the Kingdom of the Netherlands"
+      }
+    ]
+  },
+  "vllm_live_cuda_graph": {
+    "status": "passed",
+    "quantization": "frank",
+    "load_format": "auto (dispatched via DefaultModelLoader -> FrankModelLoader)",
+    "dtype": "bfloat16",
+    "gpu_memory_utilization": 0.38,
+    "max_model_len": 256,
+    "enforce_eager": false,
+    "env_note": "VLLM_USE_FLASHINFER_SAMPLER=0 required on this host because /usr/local/cuda-12.8 lacks curand.h and host gcc > 14 blocks flashinfer JIT sampling compilation",
+    "cuda_graph_captured": true,
+    "cuda_graph_piecewise_count": 51,
+    "cuda_graph_full_count": 35,
+    "cuda_graph_capture_seconds": 100,
+    "cuda_graph_memory_gib": 0.44,
+    "model_load_memory_gib": 1.19,
+    "model_load_seconds": 4.71,
+    "selected_backends": {
+      "attention": "28 x FLASH_ATTN",
+      "linear": "112 x FrankLinearMethod",
+      "lm_head": "1 x FrankZipfLMHeadMethod"
+    },
+    "engine_init_total_seconds": 285.091,
+    "gen_seconds": 0.471,
+    "total_output_tokens": 48,
+    "tok_per_s": 102.0,
+    "baseline_gpu_used_mib": 6368.0,
+    "peak_gpu_used_mib": 10306.0,
+    "gpu_delta_mib": 3938.0,
+    "outputs": [
+      {
+        "prompt": "def fibonacci(n):\n",
+        "text": "    if n == 1:\n        return 1\n    if n == 2:\n        return 1\n",
+        "num_tokens": 24
+      },
+      {
+        "prompt": "The capital of the Netherlands is",
+        "text": " the capital of the Netherlands, which is a country in the Kingdom of the Netherlands. The capital is the same as the",
+        "num_tokens": 24
+      }
+    ]
+  },
+  "vllm_live_offload_smoke": {
+    "status": "passed",
+    "enforce_eager": true,
+    "cpu_offload_gb": 0.3,
+    "extra_env": {
+      "FRANK_CPU_OFFLOAD_LAYERS": "4",
+      "FRANK_MOE_CACHE_FRAC": "0.5"
+    },
+    "model_load_memory_gib": 1.1,
+    "model_load_seconds": 3.86,
+    "engine_init_total_seconds": 133.253,
+    "gen_seconds": 2.237,
+    "total_output_tokens": 48,
+    "tok_per_s": 21.45,
+    "baseline_gpu_used_mib": 6368.0,
+    "peak_gpu_used_mib": 10267.0,
+    "gpu_delta_mib": 3899.0
+  },
+  "vllm_arch_dispatch_and_diagnostics": {
+    "model_registry": {
+      "Inkling2LoopForConditionalGeneration": true,
+      "NemoChonkForConditionalGeneration": false,
+      "MistralForCausalLM": true
+    },
+    "prefix_mapping": {
+      "Inkling2LoopForConditionalGeneration": {
+        "model.llm.layers.0.self_attn.wq_du.weight": [
+          "model.llm.layers.0.self_attn.wq_du.weight",
+          "model.layers.0.self_attn.wq_du.weight",
+          "llm.layers.0.self_attn.wq_du.weight",
+          "language_model.model.layers.0.self_attn.wq_du.weight",
+          "layers.0.self_attn.wq_du.weight"
+        ],
+        "unembed.weight": [
+          "unembed.weight",
+          "model.unembed.weight",
+          "model.llm.unembed.weight",
+          "model.language_model.unembed.weight"
+        ]
+      },
+      "NemoChonkForConditionalGeneration": {
+        "layers.0.attention.wq.weight": [
+          "layers.0.attention.wq.weight",
+          "model.layers.0.attention.wq.weight",
+          "model.llm.layers.0.attention.wq.weight",
+          "model.language_model.layers.0.attention.wq.weight"
+        ],
+        "layers.0.feed_forward.experts.w1.weight": [
+          "layers.0.feed_forward.experts.w1.weight",
+          "model.layers.0.feed_forward.experts.w1.weight",
+          "model.llm.layers.0.feed_forward.experts.w1.weight",
+          "model.language_model.layers.0.feed_forward.experts.w1.weight"
+        ],
+        "tok_embeddings.weight": [
+          "tok_embeddings.weight",
+          "model.tok_embeddings.weight",
+          "model.llm.tok_embeddings.weight",
+          "model.language_model.tok_embeddings.weight"
+        ],
+        "output.weight": [
+          "output.weight",
+          "model.output.weight",
+          "model.llm.output.weight",
+          "model.language_model.output.weight"
+        ]
+      }
+    },
+    "validate_vllm_arch_support": {
+      "Inkling2LoopForConditionalGeneration": {
+        "supported": true
+      },
+      "NemoChonkForConditionalGeneration": {
+        "supported": false,
+        "NotImplementedError": "Architecture [NemoChonkForConditionalGeneration] (model_type='nemochonk') is not supported by your installed stock vLLM (0.1.dev1+g5bfbdca9f). Use `xe-serve` (`frank serve <model_dir_or_repo> --backend xe-serve`) or the `transformers` PyTorch fallback (`from frank import FrankModel; model = FrankModel.from_pretrained('<model_dir_or_repo>')`)."
+      },
+      "MistralForCausalLM": {
+        "supported": true
+      },
+      "Qwen2ForCausalLM": {
+        "supported": true
+      }
+    }
+  }
+}

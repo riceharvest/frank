@@ -4096,6 +4096,69 @@ class FrankCPUOffloadEmbedding(nn.Module):
         )
 
 
+def _candidate_prefixes(mod_name: str, strip_routed_experts: bool = False) -> List[str]:
+    """Generate candidate checkpoint prefix aliases across HF, VLM, Inkling2, and Mistral5."""
+    base = mod_name
+    if strip_routed_experts and base.endswith(".routed_experts"):
+        base = base[: -len(".routed_experts")]
+    cands: List[str] = [base]
+
+    def _add(val: str) -> None:
+        if val and val not in cands:
+            cands.append(val)
+
+    # Standard CausalLM <-> VLM <-> Inkling2 (`model.llm.*`) <-> Mistral (`layers.*`) mappings
+    if base.startswith("language_model.model."):
+        tail = base[len("language_model.model.") :]
+        _add("model.language_model." + tail)
+        _add("model.llm." + tail)
+        _add("model." + tail)
+        _add(tail)
+    elif base.startswith("model.language_model."):
+        tail = base[len("model.language_model.") :]
+        _add("language_model.model." + tail)
+        _add("model.llm." + tail)
+        _add("model." + tail)
+        _add(tail)
+    elif base.startswith("model.llm."):
+        tail = base[len("model.llm.") :]
+        _add("model." + tail)
+        _add("llm." + tail)
+        _add("language_model.model." + tail)
+        _add(tail)
+    elif base.startswith("llm."):
+        tail = base[len("llm.") :]
+        _add("model.llm." + tail)
+        _add("model." + tail)
+        _add(tail)
+    elif base.startswith("model."):
+        tail = base[len("model.") :]
+        _add("model.language_model." + tail)
+        _add("model.llm." + tail)
+        _add("llm." + tail)
+        _add(tail)
+    else:
+        _add("model." + base)
+        _add("model.llm." + base)
+        _add("model.language_model." + base)
+
+    alias_map = {
+        "model.embed_tokens": ("model.llm.embed", "tok_embeddings", "embed_tokens", "embed"),
+        "embed_tokens": ("model.embed_tokens", "model.llm.embed", "tok_embeddings", "embed"),
+        "tok_embeddings": ("model.embed_tokens", "embed_tokens", "model.llm.embed", "embed"),
+        "model.llm.embed": ("model.embed_tokens", "tok_embeddings", "embed_tokens", "embed"),
+        "lm_head": ("model.llm.unembed", "unembed", "output"),
+        "model.llm.unembed": ("lm_head", "unembed", "output"),
+        "unembed": ("model.llm.unembed", "lm_head", "output"),
+        "output": ("lm_head", "model.llm.unembed", "unembed"),
+    }
+    for key, extras in alias_map.items():
+        if base == key:
+            for ex in extras:
+                _add(ex)
+    return cands
+
+
 class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
     """vLLM `BaseModelLoader` for `--load-format frank` loading pre-quantized `model.frk1` with ZERO double-quant."""
 
@@ -4320,67 +4383,6 @@ class FrankModelLoader(_VLLM_BASE_MODEL_LOADER):
                     extra_meta=dict(tm.get("extra_meta", {})),
                 )
                 return from_frk1_record(rec)
-
-            def _candidate_prefixes(mod_name: str, strip_routed_experts: bool = False) -> List[str]:
-                base = mod_name
-                if strip_routed_experts and base.endswith(".routed_experts"):
-                    base = base[: -len(".routed_experts")]
-                cands: List[str] = [base]
-
-                def _add(val: str) -> None:
-                    if val and val not in cands:
-                        cands.append(val)
-
-                # Standard CausalLM <-> VLM <-> Inkling2 (`model.llm.*`) <-> Mistral (`layers.*`) mappings
-                if base.startswith("language_model.model."):
-                    tail = base[len("language_model.model.") :]
-                    _add("model.language_model." + tail)
-                    _add("model.llm." + tail)
-                    _add("model." + tail)
-                    _add(tail)
-                elif base.startswith("model.language_model."):
-                    tail = base[len("model.language_model.") :]
-                    _add("language_model.model." + tail)
-                    _add("model.llm." + tail)
-                    _add("model." + tail)
-                    _add(tail)
-                elif base.startswith("model.llm."):
-                    tail = base[len("model.llm.") :]
-                    _add("model." + tail)
-                    _add("llm." + tail)
-                    _add("language_model.model." + tail)
-                    _add(tail)
-                elif base.startswith("llm."):
-                    tail = base[len("llm.") :]
-                    _add("model.llm." + tail)
-                    _add("model." + tail)
-                    _add(tail)
-                elif base.startswith("model."):
-                    tail = base[len("model.") :]
-                    _add("model.language_model." + tail)
-                    _add("model.llm." + tail)
-                    _add("llm." + tail)
-                    _add(tail)
-                else:
-                    _add("model." + base)
-                    _add("model.llm." + base)
-                    _add("model.language_model." + base)
-
-                alias_map = {
-                    "model.embed_tokens": ("model.llm.embed", "tok_embeddings", "embed_tokens", "embed"),
-                    "embed_tokens": ("model.embed_tokens", "model.llm.embed", "tok_embeddings", "embed"),
-                    "tok_embeddings": ("model.embed_tokens", "embed_tokens", "model.llm.embed", "embed"),
-                    "model.llm.embed": ("model.embed_tokens", "tok_embeddings", "embed_tokens", "embed"),
-                    "lm_head": ("model.llm.unembed", "unembed", "output"),
-                    "model.llm.unembed": ("lm_head", "unembed", "output"),
-                    "unembed": ("model.llm.unembed", "lm_head", "output"),
-                    "output": ("lm_head", "model.llm.unembed", "unembed"),
-                }
-                for key, extras in alias_map.items():
-                    if base == key:
-                        for ex in extras:
-                            _add(ex)
-                return cands
 
             host_mmap_ple = os.environ.get("FRANK_HOST_MMAP_PLE", "1").strip().lower() not in (
                 "0",
@@ -4973,6 +4975,48 @@ def register(force: bool = False) -> FrankVLLMRegistrationResult:
                 loader_note = " + '--load-format frank' model loader"
             except Exception:  # pragma: no cover
                 pass
+        # Also let stock vLLM `load_format="auto"` dispatch to FrankModelLoader whenever
+        # `--quantization frank` is active or a `.frk1` checkpoint directory is served.
+        try:
+            from pathlib import Path
+            from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+
+            def _is_frank_model_cfg(model_config: Any) -> bool:
+                quant_name = str(getattr(model_config, "quantization", "") or "").lower()
+                if quant_name == "frank":
+                    return True
+                model_str = str(getattr(model_config, "model", "") or "")
+                if not model_str:
+                    return False
+                mp = Path(model_str)
+                return bool(
+                    (mp.is_dir() and ((mp / "model.frk1").is_file() or (mp / "nl" / "model.frk1").is_file()))
+                    or (mp.is_file() and mp.suffix == ".frk1")
+                )
+
+            if not getattr(DefaultModelLoader.load_weights, "_frank_wrapped", False):
+                _orig_dl_load_weights = DefaultModelLoader.load_weights
+
+                def _frank_aware_load_weights(self_loader: Any, model: nn.Module, model_config: Any) -> Any:
+                    if _is_frank_model_cfg(model_config):
+                        return FrankModelLoader(self_loader.load_config).load_weights(model, model_config)
+                    return _orig_dl_load_weights(self_loader, model, model_config)
+
+                _frank_aware_load_weights._frank_wrapped = True  # type: ignore[attr-defined]
+                DefaultModelLoader.load_weights = _frank_aware_load_weights  # type: ignore[method-assign]
+
+            if not getattr(DefaultModelLoader.download_model, "_frank_wrapped", False):
+                _orig_dl_download_model = DefaultModelLoader.download_model
+
+                def _frank_aware_download_model(self_loader: Any, model_config: Any) -> Any:
+                    if _is_frank_model_cfg(model_config):
+                        return FrankModelLoader(self_loader.load_config).download_model(model_config)
+                    return _orig_dl_download_model(self_loader, model_config)
+
+                _frank_aware_download_model._frank_wrapped = True  # type: ignore[attr-defined]
+                DefaultModelLoader.download_model = _frank_aware_download_model  # type: ignore[method-assign]
+        except Exception:  # pragma: no cover
+            pass
         res = FrankVLLMRegistrationResult(
             vllm_available=True,
             registered=True,

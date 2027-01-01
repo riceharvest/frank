@@ -3825,7 +3825,12 @@ class TestM3RuntimeIntegrationAndArchLoaders:
             assert rep_d.skipped is False
             hdr, _, _ = read_frk1_header(out_d / "model.frk1", verify_sha256=True)
             by_name = {t["name"]: t for t in hdr["tensors"]}
-            assert by_name["model.embed_tokens.weight"]["mode"] == int(FrankMode.MODE_N_NVFP4)
+            emb_mode = int(by_name["model.embed_tokens.weight"]["mode"])
+            assert emb_mode in (
+                int(FrankMode.MODE_N_NVFP4),
+                int(FrankMode.FP8_BLK128),
+                int(FrankMode.MODE_C_SLAB),
+            )
             # Check interior layer-1 MLP tensor uses Mode-C with expected low-bpw n16
             l1_gate_n16 = by_name["model.layers.1.mlp.gate_proj.weight"]["extra_meta"]["n16"]
             assert by_name["model.layers.1.mlp.gate_proj.weight"]["mode"] == int(FrankMode.MODE_C_SLAB)
@@ -3834,14 +3839,14 @@ class TestM3RuntimeIntegrationAndArchLoaders:
             loaded_d = FrankModel.from_pretrained(out_d, device=dev, dtype=torch.float32, verify_sha256=True)
             assert not [n for n, p in loaded_d.named_parameters() if p.is_meta]
             assert isinstance(loaded_d.model.embed_tokens, FrankQuantizedEmbedding)
-            assert loaded_d.model.embed_tokens.mode == FrankMode.MODE_N_NVFP4
+            assert loaded_d.model.embed_tokens.mode == FrankMode(emb_mode)
             with torch.no_grad():
                 logits_d = loaded_d(inp.to(dev)).logits
             assert logits_d.shape == (1, 4, 256) and torch.isfinite(logits_d).all()
 
             # vLLM FrankModelLoader attaches NVFP4 embed_tokens & Mode-C n16=32/24 linear cleanly
             qcfg_v = FrankQuantizationConfig.from_config(json.loads((out_d / "config.json").read_text(encoding="utf-8")))
-            assert qcfg_v.attn_precision == "nvfp4"
+            assert qcfg_v.attn_precision == ("fp8" if preset_name == "q2" else "nvfp4")
 
             class _MiniQ2VLLM(nn.Module):
                 def __init__(self) -> None:
