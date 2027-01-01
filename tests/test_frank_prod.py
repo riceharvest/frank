@@ -3974,6 +3974,91 @@ class TestM3RuntimeIntegrationAndArchLoaders:
                 rel_m = (ym.cpu().float() - ref_m).norm().item() / ref_m.norm().clamp_min(1e-6).item()
                 assert rel_m < 0.005, f"mode_c_moe n16={n16} dev={rdev} rel_err={rel_m}"
 
+    def test_3d_moe_q2xs_stays_quantized_in_vram_and_matches_dense_dequant(self, tmp_path):
+        from transformers import MixtralConfig, MixtralForCausalLM
+        from frank import FrankQuantizedMoE3D, load_frank_model, quantize_hf_model
+
+        dev = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+        torch.manual_seed(971)
+        cfg = MixtralConfig(
+            vocab_size=128,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=6,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            num_local_experts=16,
+            num_experts_per_tok=2,
+            max_position_embeddings=64,
+            tie_word_embeddings=False,
+        )
+        m = MixtralForCausalLM(cfg).to(torch.float32).eval()
+        out_dir = tmp_path / "mixtral_q2xs_3d_vram"
+        rep = quantize_hf_model(
+            m,
+            out_dir,
+            preset="q2-xs",
+            calib_mode="online",
+            device="cpu",
+            dtype=torch.bfloat16,
+            verbose=False,
+        )
+        assert rep.skipped is False
+
+        loaded = load_frank_model(out_dir, device=dev, dtype=torch.bfloat16, verify_sha256=True)
+        assert not [n for n, p in loaded.named_parameters() if p.is_meta]
+        assert not [n for n, b in loaded.named_buffers() if b.is_meta]
+        sd = loaded.state_dict()
+        assert sd and not any(t.is_meta for t in sd.values())
+
+        total_q_bytes = 0
+        total_bf16_bytes = 0
+        q3d_count = 0
+        mode_c_count = 0
+        for layer in loaded.model.layers:
+            exp = layer.mlp.experts
+            for attr in ("gate_up_proj", "down_proj"):
+                w_obj = getattr(exp, attr)
+                assert isinstance(w_obj, FrankQuantizedMoE3D), f"Expected FrankQuantizedMoE3D for {attr}, got {type(w_obj)}"
+                q3d_count += 1
+                q_bytes = w_obj.counted_bytes()
+                bf16_bytes = w_obj.numel() * 2
+                assert q_bytes < bf16_bytes * 0.60, (
+                    f"{attr} ({w_obj.storage_kind}) not compressed in VRAM: q_bytes={q_bytes} vs bf16_bytes={bf16_bytes}"
+                )
+                if w_obj.storage_kind == "mode_c":
+                    mode_c_count += 1
+                    assert q_bytes < bf16_bytes * 0.25, (
+                        f"Mode-C {attr} not compressed enough: q_bytes={q_bytes} vs bf16_bytes={bf16_bytes}"
+                    )
+                total_q_bytes += q_bytes
+                total_bf16_bytes += bf16_bytes
+        assert q3d_count == 12
+        assert mode_c_count >= 4
+        assert total_q_bytes < total_bf16_bytes * 0.35, (
+            f"Total 3D MoE VRAM too high: {total_q_bytes} vs bf16 {total_bf16_bytes}"
+        )
+
+        inp = torch.tensor([[3, 19, 44, 71]], dtype=torch.long, device=dev)
+        with torch.no_grad():
+            logits_lazy = loaded(inp).logits
+
+        # Materialize dense BF16 weights on a separate instance and verify exact parity vs lazy on-demand dequant
+        dense_ref = load_frank_model(out_dir, device=dev, dtype=torch.bfloat16, verify_sha256=False)
+        for layer in dense_ref.model.layers:
+            exp = layer.mlp.experts
+            qmap = exp._modules.pop("_frank_q3d_map", None)
+            assert qmap is not None
+            for attr in ("gate_up_proj", "down_proj"):
+                w_dense = qmap[attr].dequantize_weight(dtype=torch.bfloat16)
+                exp.register_parameter(attr, torch.nn.Parameter(w_dense, requires_grad=False))
+        with torch.no_grad():
+            logits_dense = dense_ref(inp).logits
+
+        assert torch.isfinite(logits_lazy).all()
+        max_diff = (logits_lazy.float() - logits_dense.float()).abs().max().item()
+        assert max_diff < 1e-4, f"Lazy 3D MoE logits diverged from dense BF16 dequant: max_diff={max_diff}"
+
     def test_zero_legacy_model_references_in_test_frank_prod(self):
         text = Path(__file__).read_text(encoding="utf-8").lower()
         needle = "qwen" + "3"

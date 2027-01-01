@@ -1012,6 +1012,377 @@ class FrankQuantizedEmbedding(nn.Module):
         )
 
 
+_Q3D_HOST_CLASS_CACHE: Dict[type, type] = {}
+
+
+def _get_q3d_host_class(orig_cls: type) -> type:
+    """Return a cached subclass of `orig_cls` delegating quantized 3D MoE attrs to `_frank_q3d_map`."""
+    if getattr(orig_cls, "_frank_q3d_host", False):
+        return orig_cls
+    cached = _Q3D_HOST_CLASS_CACHE.get(orig_cls)
+    if cached is not None:
+        return cached
+
+    def __getattr__(self: nn.Module, name: str) -> Any:
+        q3d_map = self._modules.get("_frank_q3d_map")
+        if q3d_map is not None and name in q3d_map:
+            return q3d_map[name]
+        return super(cls_ref, self).__getattr__(name)  # type: ignore[name-defined]
+
+    cls_name = f"FrankQ3DHost_{orig_cls.__name__}"
+    new_cls = type(
+        cls_name,
+        (orig_cls,),
+        {
+            "__getattr__": __getattr__,
+            "_frank_q3d_host": True,
+        },
+    )
+    cls_ref = new_cls
+    _Q3D_HOST_CLASS_CACHE[orig_cls] = new_cls
+    return new_cls
+
+
+_FP32_ROUTER_CLASS_CACHE: Dict[type, type] = {}
+
+
+def _get_fp32_router_class(orig_cls: type) -> type:
+    """Wrap an FP32 router module so BF16/FP16 hidden states auto-upcast to `weight.dtype`."""
+    if getattr(orig_cls, "_frank_fp32_router", False):
+        return orig_cls
+    cached = _FP32_ROUTER_CLASS_CACHE.get(orig_cls)
+    if cached is not None:
+        return cached
+
+    def forward(self: nn.Module, *args: Any, **kwargs: Any) -> Any:
+        w = self._parameters.get("weight")
+        w_dt = w.dtype if w is not None else torch.float32
+        if args and isinstance(args[0], torch.Tensor) and args[0].is_floating_point() and args[0].dtype != w_dt:
+            args = (args[0].to(w_dt), *args[1:])
+        elif "hidden_states" in kwargs and isinstance(kwargs["hidden_states"], torch.Tensor):
+            hs = kwargs["hidden_states"]
+            if hs.is_floating_point() and hs.dtype != w_dt:
+                kwargs = dict(kwargs)
+                kwargs["hidden_states"] = hs.to(w_dt)
+        elif "input" in kwargs and isinstance(kwargs["input"], torch.Tensor):
+            inp = kwargs["input"]
+            if inp.is_floating_point() and inp.dtype != w_dt:
+                kwargs = dict(kwargs)
+                kwargs["input"] = inp.to(w_dt)
+        return super(cls_ref, self).forward(*args, **kwargs)  # type: ignore[name-defined]
+
+    new_cls = type(
+        f"FrankFP32Router_{orig_cls.__name__}",
+        (orig_cls,),
+        {
+            "forward": forward,
+            "_frank_fp32_router": True,
+        },
+    )
+    cls_ref = new_cls
+    _FP32_ROUTER_CLASS_CACHE[orig_cls] = new_cls
+    return new_cls
+
+
+class FrankQuantizedMoE3D(nn.Module):
+    """VRAM-resident quantized 3D stacked MoE expert weight proxy (`[E, N, K]`).
+
+    Stores packed quantized buffers (`MODE_C_SLAB`, `MODE_N_NVFP4`, `MODE_N_INT4_G128`,
+    `MODE_M_MXFP4_H32`, `MODE_M_MXFP6_H32`, `FP8_BLK128`, `fp8_row`) directly on `device`
+    without expanding all `E` experts into dense BF16, and dequantizes ONLY the active
+    expert slice(s) on demand when indexed (`w[expert_idx]`) inside MoE `forward`.
+    """
+
+    def __init__(
+        self,
+        obj: Any,
+        shape_3d: Tuple[int, int, int],
+        *,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        super().__init__()
+        e_cnt, n_out, k_in = int(shape_3d[0]), int(shape_3d[1]), int(shape_3d[2])
+        self.num_experts = e_cnt
+        self.out_features = n_out
+        self.in_features = k_in
+        self._shape = (e_cnt, n_out, k_in)
+        self.out_dtype = dtype
+
+        if isinstance(obj, NVFP4Tensor):
+            self.storage_kind = "nvfp4"
+            self.group_size = int(obj.group_size)
+            self.superblock_size = int(obj.superblock_size)
+            self.s_global = float(obj.s_global)
+            self.register_buffer("w_packed", obj.w_packed.view(e_cnt, n_out, -1).contiguous())
+            self.register_buffer("w_scales", obj.w_scales.view(e_cnt, n_out, -1).contiguous())
+        elif isinstance(obj, INT4Uint4b8Tensor):
+            self.storage_kind = "int4"
+            self.group_size = int(obj.group_size)
+            self.register_buffer("w_packed", obj.w_packed.view(e_cnt, n_out, -1).contiguous())
+            self.register_buffer("w_scales", obj.w_scales.view(e_cnt, n_out, -1).contiguous())
+        elif isinstance(obj, MXTensor):
+            self.storage_kind = "mx"
+            self.rot_seed = obj.rot_seed
+            self.bits = int(obj.bits)
+            self.group_size = int(obj.group_size)
+            self.mx_mode = obj.mode
+            self.register_buffer("w_packed", obj.w_packed.view(e_cnt, n_out, -1).contiguous())
+            self.register_buffer("w_scales", obj.w_scales.view(e_cnt, n_out, -1).contiguous())
+        elif isinstance(obj, ModeCSlabTensor):
+            self.storage_kind = "mode_c"
+            self.n16 = int(obj.n16)
+            self.magic = int(obj.magic)
+            self.unpadded_expert_bytes = int(obj.unpadded_expert_bytes)
+            self.slab_stride_bytes = int(obj.slab_stride_bytes)
+            self.mc_mode = obj.mode
+            self.register_buffer("slab_payload", obj.slab_payload.contiguous())
+            self.register_buffer("row_scales", obj.row_scales.contiguous())
+        elif isinstance(obj, FRK1TensorRecord):
+            storage = obj.extra_meta.get("storage", "raw")
+            bmap = {b.name: b.tensor for b in obj.blobs}
+            if storage == "fp8_row":
+                self.storage_kind = "fp8_row"
+                self.register_buffer("w_fp8", bmap["w_fp8"].view(e_cnt, n_out, k_in).contiguous())
+                self.register_buffer("w_scales", bmap["w_scales"].view(e_cnt, n_out).contiguous())
+            elif storage == "fp8_block":
+                self.storage_kind = "fp8_block"
+                blk = obj.extra_meta.get("block_size", [128, 128])
+                self.block_size = (int(blk[0]), int(blk[1]))
+                wf8 = bmap["w_fp8"].contiguous()
+                ws = bmap["weight_scale_inv"].contiguous()
+                self._fp8_per_expert = bool(
+                    wf8.ndim == 3 and wf8.shape[0] == e_cnt and ws.ndim == 3 and ws.shape[0] == e_cnt
+                )
+                self.register_buffer("w_fp8", wf8)
+                self.register_buffer("weight_scale_inv", ws)
+            else:
+                raise TypeError(f"Unsupported FRK1TensorRecord 3D MoE storage: {storage!r}")
+        else:
+            raise TypeError(f"Unsupported 3D MoE FRK1 object type: {type(obj).__name__}")
+
+    @property
+    def shape(self) -> torch.Size:
+        return torch.Size(self._shape)
+
+    @property
+    def ndim(self) -> int:
+        return 3
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self.out_dtype
+
+    @property
+    def is_meta(self) -> bool:
+        return any(b.is_meta for b in self.buffers())
+
+    @property
+    def device(self) -> torch.device:
+        buf = next(self.buffers(), None)
+        return buf.device if buf is not None else torch.device("cpu")
+
+    def size(self, dim: Optional[int] = None) -> Union[torch.Size, int]:
+        sz = torch.Size(self._shape)
+        return sz if dim is None else sz[dim]
+
+    def numel(self) -> int:
+        return self.num_experts * self.out_features * self.in_features
+
+    def counted_bytes(self) -> int:
+        return sum(int(b.numel()) * int(b.element_size()) for b in self.buffers())
+
+    def dequantize_expert(
+        self, expert_idx: int, *, dtype: Optional[torch.dtype] = None
+    ) -> torch.Tensor:
+        out_dt = self.out_dtype if dtype is None else dtype
+        e = int(expert_idx)
+        if e < 0:
+            e += self.num_experts
+        if e < 0 or e >= self.num_experts:
+            raise IndexError(f"Expert index {expert_idx} out of range for num_experts={self.num_experts}")
+
+        if self.storage_kind == "nvfp4":
+            sub = NVFP4Tensor(
+                w_packed=self.w_packed[e].contiguous(),
+                w_scales=self.w_scales[e].contiguous(),
+                s_global=self.s_global,
+                shape=(self.out_features, self.in_features),
+                group_size=self.group_size,
+                superblock_size=self.superblock_size,
+            )
+            return dequantize_nvfp4(sub, dtype=out_dt, validate=False)
+        if self.storage_kind == "int4":
+            sub = INT4Uint4b8Tensor(
+                w_packed=self.w_packed[e].contiguous(),
+                w_scales=self.w_scales[e].contiguous(),
+                shape=(self.out_features, self.in_features),
+                group_size=self.group_size,
+            )
+            return dequantize_int4_uint4b8(sub, dtype=out_dt)
+        if self.storage_kind == "mx":
+            sub = MXTensor(
+                w_packed=self.w_packed[e].contiguous(),
+                w_scales=self.w_scales[e].contiguous(),
+                shape=(self.out_features, self.in_features),
+                rot_seed=self.rot_seed,
+                bits=self.bits,
+                group_size=self.group_size,
+                mode=self.mx_mode,
+            )
+            return dequantize_mx(sub, dtype=out_dt, undo_rotation=True, validate=False)
+        if self.storage_kind == "mode_c":
+            sub = ModeCSlabTensor(
+                slab_payload=self.slab_payload[e : e + 1],
+                row_scales=self.row_scales[e : e + 1],
+                shape=(1, self.out_features, self.in_features),
+                n16=self.n16,
+                magic=self.magic,
+                unpadded_expert_bytes=self.unpadded_expert_bytes,
+                slab_stride_bytes=self.slab_stride_bytes,
+                mode=self.mc_mode,
+            )
+            return dequantize_mode_c(sub, dtype=out_dt).squeeze(0)
+        if self.storage_kind == "fp8_row":
+            return _dequantize_signed_e4m3_rows(self.w_fp8[e], self.w_scales[e]).to(dtype=out_dt)
+        if self.storage_kind == "fp8_block":
+            from .hf_quantize import dequantize_native_fp8_block
+
+            if self._fp8_per_expert:
+                return dequantize_native_fp8_block(
+                    self.w_fp8[e].view(torch.float8_e4m3fn),
+                    self.weight_scale_inv[e],
+                    block_size=self.block_size,
+                    dtype=out_dt,
+                )
+            deq = dequantize_native_fp8_block(
+                self.w_fp8.view(torch.float8_e4m3fn),
+                self.weight_scale_inv,
+                block_size=self.block_size,
+                dtype=out_dt,
+            )
+            return deq.reshape(self.num_experts, self.out_features, self.in_features)[e]
+        raise RuntimeError(f"Unknown 3D MoE storage_kind={self.storage_kind!r}")
+
+    def dequantize_experts(
+        self, indices: Union[torch.Tensor, Sequence[int]], *, dtype: Optional[torch.dtype] = None
+    ) -> torch.Tensor:
+        out_dt = self.out_dtype if dtype is None else dtype
+        if isinstance(indices, torch.Tensor):
+            idx_t = indices.to(device=self.device, dtype=torch.long).reshape(-1)
+        else:
+            idx_t = torch.tensor(list(indices), device=self.device, dtype=torch.long)
+        m = int(idx_t.numel())
+        if m == 0:
+            return torch.empty((0, self.out_features, self.in_features), device=self.device, dtype=out_dt)
+        if self.storage_kind == "mode_c":
+            sub = ModeCSlabTensor(
+                slab_payload=self.slab_payload.index_select(0, idx_t),
+                row_scales=self.row_scales.index_select(0, idx_t),
+                shape=(m, self.out_features, self.in_features),
+                n16=self.n16,
+                magic=self.magic,
+                unpadded_expert_bytes=self.unpadded_expert_bytes,
+                slab_stride_bytes=self.slab_stride_bytes,
+                mode=self.mc_mode,
+            )
+            return dequantize_mode_c(sub, dtype=out_dt)
+        if self.storage_kind == "nvfp4":
+            sub = NVFP4Tensor(
+                w_packed=self.w_packed.index_select(0, idx_t).reshape(m * self.out_features, -1),
+                w_scales=self.w_scales.index_select(0, idx_t).reshape(m * self.out_features, -1),
+                s_global=self.s_global,
+                shape=(m * self.out_features, self.in_features),
+                group_size=self.group_size,
+                superblock_size=self.superblock_size,
+            )
+            return dequantize_nvfp4(sub, dtype=out_dt, validate=False).reshape(m, self.out_features, self.in_features)
+        if self.storage_kind == "int4":
+            sub = INT4Uint4b8Tensor(
+                w_packed=self.w_packed.index_select(0, idx_t).reshape(m * self.out_features, -1),
+                w_scales=self.w_scales.index_select(0, idx_t).reshape(m * self.out_features, -1),
+                shape=(m * self.out_features, self.in_features),
+                group_size=self.group_size,
+            )
+            return dequantize_int4_uint4b8(sub, dtype=out_dt).reshape(m, self.out_features, self.in_features)
+        if self.storage_kind == "mx":
+            sub = MXTensor(
+                w_packed=self.w_packed.index_select(0, idx_t).reshape(m * self.out_features, -1),
+                w_scales=self.w_scales.index_select(0, idx_t).reshape(m * self.out_features, -1),
+                shape=(m * self.out_features, self.in_features),
+                rot_seed=self.rot_seed,
+                bits=self.bits,
+                group_size=self.group_size,
+                mode=self.mx_mode,
+            )
+            return dequantize_mx(sub, dtype=out_dt, undo_rotation=True, validate=False).reshape(
+                m, self.out_features, self.in_features
+            )
+        if self.storage_kind == "fp8_row":
+            wf8 = self.w_fp8.index_select(0, idx_t).reshape(m * self.out_features, self.in_features)
+            wsc = self.w_scales.index_select(0, idx_t).reshape(m * self.out_features)
+            return _dequantize_signed_e4m3_rows(wf8, wsc).to(dtype=out_dt).reshape(
+                m, self.out_features, self.in_features
+            )
+        return torch.stack([self.dequantize_expert(int(e), dtype=out_dt) for e in idx_t.tolist()], dim=0)
+
+    def dequantize_weight(
+        self, *, dtype: Optional[torch.dtype] = None, chunk_experts: int = 32
+    ) -> torch.Tensor:
+        out_dt = self.out_dtype if dtype is None else dtype
+        out = torch.empty(self._shape, device=self.device, dtype=out_dt)
+        step = max(1, int(chunk_experts))
+        for e0 in range(0, self.num_experts, step):
+            e1 = min(self.num_experts, e0 + step)
+            out[e0:e1].copy_(self.dequantize_experts(range(e0, e1), dtype=out_dt))
+        return out
+
+    def __getitem__(self, idx: Any) -> torch.Tensor:
+        if isinstance(idx, tuple):
+            if not idx:
+                return self.dequantize_weight()
+            head = self[idx[0]]
+            return head[idx[1:]] if len(idx) > 1 else head
+        if isinstance(idx, (int, np.integer)) or (isinstance(idx, torch.Tensor) and idx.ndim == 0):
+            return self.dequantize_expert(int(idx))
+        if isinstance(idx, slice):
+            return self.dequantize_experts(range(*idx.indices(self.num_experts)))
+        if isinstance(idx, (list, torch.Tensor)):
+            return self.dequantize_experts(idx)
+        return self.dequantize_weight()[idx]
+
+    def extra_repr(self) -> str:
+        return (
+            f"shape={self._shape}, storage_kind={self.storage_kind!r}, "
+            f"bytes={self.counted_bytes()}, out_dtype={self.out_dtype}"
+        )
+
+
+def _attach_q3d_to_module(
+    root: nn.Module,
+    mod: nn.Module,
+    attr_name: str,
+    q3d: FrankQuantizedMoE3D,
+) -> None:
+    """Attach `q3d` onto `mod.<attr_name>` without retaining meta `nn.Parameter`s."""
+    old_param = mod._parameters.pop(attr_name, None)
+    if old_param is not None:
+        for m in root.modules():
+            for pname, pval in list(m._parameters.items()):
+                if pval is old_param:
+                    m._parameters.pop(pname, None)
+    if attr_name in mod.__dict__:
+        del mod.__dict__[attr_name]
+    q3d_map = mod._modules.get("_frank_q3d_map")
+    if not isinstance(q3d_map, nn.ModuleDict):
+        q3d_map = nn.ModuleDict()
+        mod.add_module("_frank_q3d_map", q3d_map)
+    q3d_map[attr_name] = q3d
+    mod.__class__ = _get_q3d_host_class(type(mod))
+    cfg = getattr(mod, "config", None)
+    if cfg is not None and hasattr(cfg, "_experts_implementation"):
+        cfg._experts_implementation = "eager"
+
+
 class FrankHostMmapEmbedding(nn.Module):
     """4-bit row-quantized Engram / PLE lookup table backed by host-OS `mmap` (0 B GPU VRAM).
 
@@ -1795,12 +2166,8 @@ def load_frank_model(
                 mod = _get_module_by_name(model, mod_name)
             except AttributeError:
                 continue
-            w_3d = _dequantize_3d_moe_object(obj, shape_3d, dtype=dtype, device=target_device)
-            new_p = nn.Parameter(w_3d, requires_grad=False)
-            if attr_name in mod._parameters:
-                _assign_param_with_aliases(model, mod, attr_name, new_p)
-            else:
-                setattr(mod, attr_name, new_p)
+            q_3d = FrankQuantizedMoE3D(obj, shape_3d, dtype=dtype).to(target_device)
+            _attach_q3d_to_module(model, mod, attr_name, q_3d)
             continue
 
         # Low-rank residual compensator (`{mod_name}.frank_comp`) -> attach onto FrankLinear
@@ -1912,6 +2279,13 @@ def load_frank_model(
                     _assign_param_with_aliases(model, mod, "bias", nn.Parameter(t_dev, requires_grad=False))
             elif attr_name == "weight":
                 _assign_param_with_aliases(model, mod, "weight", nn.Parameter(t_dev, requires_grad=False))
+                leaf_mod = mod_name.rsplit(".", 1)[-1]
+                if t_dev.dtype == torch.float32 and dtype != torch.float32 and (
+                    "router" in str(role)
+                    or type(mod).__name__.endswith(("Router", "Gate"))
+                    or leaf_mod in ("gate", "router")
+                ):
+                    mod.__class__ = _get_fp32_router_class(type(mod))
             else:
                 if attr_name in mod._parameters:
                     _assign_param_with_aliases(model, mod, attr_name, nn.Parameter(t_dev, requires_grad=False))
