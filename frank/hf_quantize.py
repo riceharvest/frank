@@ -10042,6 +10042,14 @@ def quantize_hf_model_multi_tier(
                 src_dir = Path(model_or_path)
                 if src_dir.is_dir():
                     for fname in (
+                        "params.json",
+                        "tekken.json",
+                        "mtp.safetensors",
+                        "tokenizer.json",
+                        "tokenizer_config.json",
+                        "tiktoken.model",
+                        "encoding_qwen4.py",
+                        "tokenization_qwen4.py",
                         "preprocessor_config.json",
                         "processor_config.json",
                         "image_processor_config.json",
