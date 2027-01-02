@@ -1,21 +1,43 @@
-# Frank (`FRK1`) Detailed Benchmarks, Telemetry & KIndex Cross-Format Comparison
+# Frank (`FRK1`) Detailed Benchmarks, Live 16-Tier Quality Receipts & H2H Comparisons
 
-All numbers below derive directly from the verified ground-truth receipts in [`results/`](../results/) and [`benchmarks/`](../benchmarks/):
-- Finalized 4-model FRK1 receipts: [`muse_glimmer_30b_frank_receipt.json`](../results/muse_glimmer_30b_frank_receipt.json), [`qwen4_35b_a3b_frank_receipt.json`](../results/qwen4_35b_a3b_frank_receipt.json), [`inkling2_mini_frank_receipt.json`](../results/inkling2_mini_frank_receipt.json), [`mistral_5_nano_frank_receipt.json`](../results/mistral_5_nano_frank_receipt.json)
-- KIndex calibration & cross-format tables: [`kindex_estimates_4models.json`](../results/kindex_estimates_4models.json), [`kindex_cross_format_comparison.json`](../results/kindex_cross_format_comparison.json)
-- Live GPU receipts: [`colab_l4_muse_glimmer_30b_v2_marlin_svd.json`](../results/colab_l4_muse_glimmer_30b_v2_marlin_svd.json), [`colab_l4_qwen4_35b_a3b_e2e.json`](../results/colab_l4_qwen4_35b_a3b_e2e.json), [`b70_quantsep_2m_muse_h2h.json`](../results/b70_quantsep_2m_muse_h2h.json), [`b70_xe_serve_qwen4_quantsep_2m.json`](../results/b70_xe_serve_qwen4_quantsep_2m.json), [`b70_xe_serve_qwen4_h2h_microbenches.json`](../results/b70_xe_serve_qwen4_h2h_microbenches.json), [`rtx3060_vllm_frk1_live.json`](../results/rtx3060_vllm_frk1_live.json)
+All numbers below derive directly from verified ground-truth receipts in [`results/`](../results/):
+- Finalized 4-model Mode-C v2 FRK1 receipts: [`muse_glimmer_30b_frank_receipt.json`](../results/muse_glimmer_30b_frank_receipt.json), [`qwen4_35b_a3b_frank_receipt.json`](../results/qwen4_35b_a3b_frank_receipt.json), [`inkling2_mini_frank_receipt.json`](../results/inkling2_mini_frank_receipt.json), [`mistral_5_nano_frank_receipt.json`](../results/mistral_5_nano_frank_receipt.json)
+- Live 16-tier Intel Arc Pro B70 quality & coherence matrix: [`b70_all_16_tiers_quality.json`](../results/b70_all_16_tiers_quality.json)
+- Live B70 H2H comparisons: [`b70_quantsep_2m_muse_h2h.json`](../results/b70_quantsep_2m_muse_h2h.json), [`b70_xe_serve_qwen4_quantsep_2m.json`](../results/b70_xe_serve_qwen4_quantsep_2m.json), [`b70_xe_serve_qwen4_h2h_microbenches.json`](../results/b70_xe_serve_qwen4_h2h_microbenches.json), [`b70_h2h_inkling_and_mistral_nl.json`](../results/b70_h2h_inkling_and_mistral_nl.json)
+- Live NVIDIA CUDA receipts: [`colab_l4_muse_glimmer_30b_v2_marlin_svd.json`](../results/colab_l4_muse_glimmer_30b_v2_marlin_svd.json), [`colab_l4_qwen4_35b_a3b_e2e.json`](../results/colab_l4_qwen4_35b_a3b_e2e.json), [`rtx3060_vllm_frk1_live.json`](../results/rtx3060_vllm_frk1_live.json)
 
 ---
 
-## 1. Dense 30B: `meta-models/Muse-Glimmer-1.5-30B`
+## 1. All 16 Shipped Tiers — Live Intel Arc Pro B70 Quality Matrix
 
-Shipped tiers (`results/muse_glimmer_30b_frank_receipt.json`):
-- `nl/` (`near-lossless`): `23.57 GB` (`21.95 GiB`) disk, `no_emb = 17.171 GB`, **`6.3319 bpw`** (`2.5269×` vs BF16), Est. KaiBrix **`99.18`** `[95.72, 100.00]`.
-- `compact/` (`compact`): `15.09 GB` (`14.05 GiB`) disk, `no_emb = 13.283 GB`, **`4.0541 bpw`** (`3.9466×`), Est. KaiBrix **`94.00`** `[90.65, 97.35]`.
-- `q2/` (`q2`): `12.21 GB` (`11.37 GiB`) disk, `no_emb = 10.399 GB`, **`3.2793 bpw`** (`4.8792×`), Est. KaiBrix **`84.74`** `[81.39, 88.09]`.
-- `q2-xs/` (`q2-xs`): `8.26 GB` (`7.69 GiB`) disk, `no_emb = 6.910 GB`, **`2.2179 bpw`** (`7.2141×`), Est. KaiBrix **`49.69`** `[46.34, 53.04]`.
+Measured live on Intel Arc Pro B70 (`xe-serve --eval-prefill-logits` across 4 held-out `QuantSep-2m` domains: `code_ast`, `comp_math`, `agent_30t`, `rare_long_ctx`, plus live greedy Python decode smoke gate). Receipt: [`b70_all_16_tiers_quality.json`](../results/b70_all_16_tiers_quality.json).
 
-### 1.1 Single NVIDIA L4 (24 GB) — Quality, Ablations & Live Stock `vLLM 0.36.0` Marlin PTX
+| Model | Tier | Target GPU | Disk (`GiB`) | LM GPU VRAM | `bpw` | Comp. vs BF16 | B70 PPL (↓) | ΔPPL vs `nl/` | KL vs `nl/` (↓) | JSD (↓) | Top-1 / Top-5 (↑) | Conf. Flips ≥1n (↓) | CVaR 5% / 1% (↓) | Live B70 Gate |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | ---: | :--- | :--- |
+| **Inkling-2-Mini** (`1,020` tok) | `nl/` | `24–32 GB` | `15.70` | `15.70 GiB` | `5.11` | `3.13×` | `5.0553` | `ref` | `0.0` | `0.0` | `100.0% / 100.0%` | `0.00%` | `9.23 / 12.02` | PASS (`72.9 tok/s`) |
+| **Inkling-2-Mini** | `compact/` | `16 GB` | `11.63` | `11.63 GiB` | `3.79` | `4.23×` | `5.3398` | `+5.63%` | `59.4 mnat` | `14.8` | `90.8% / 100.0%` | `1.13%` | `8.92 / 11.11` | PASS (`173.7 tok/s`) |
+| **Inkling-2-Mini** | `q2/` | `12 GB` | `7.89` | `7.89 GiB` | `2.57` | `6.23×` | `5.9578` | `+17.85%` | `199.5 mnat` | `48.8` | `85.0% / 98.0%` | `4.23%` | `8.90 / 10.83` | PASS (`47.4 tok/s`) |
+| **Inkling-2-Mini** | `q2-xs/` | `8 GB` | `5.85` | `5.85 GiB` | `1.93` | `8.40×` | `9.9013` | `+95.86%` | — | — | — | — | `9.68 / 11.76` | PASS (`44.8 tok/s`) |
+| **Muse-30B** (`2,044` tok) | `nl/` | `24–32 GB` | `21.95` | `20.90 GiB` | `6.33` | `2.53×` | `4.0344` | `ref` | `0.0` | `0.0` | `100.0% / 100.0%` | `0.00%` | `8.60 / 11.12` | PASS (`27.6 tok/s` `tg256`) |
+| **Muse-30B** | `compact/` | `16 GB` | `14.93` | `13.88 GiB` | `4.60` | `3.72×` | `4.3532` | `+7.90%` | `82.6 mnat` | `18.6` | `89.6% / 98.9%` | `1.71%` | `8.71 / 10.97` | PASS (`5.4 tok/s`) |
+| **Muse-30B** | `q2/` | `12 GB` | `10.32` | `9.27 GiB` | `3.18` | `5.37×` | `6.5666` | `+62.77%` | `468.6 mnat` | `93.8` | `77.2% / 91.6%` | `11.70%` | `9.31 / 11.36` | PASS (`25.0 tok/s`) |
+| **Muse-30B** | `q2-xs/` | `10–12 GB` | `9.85` | `8.80 GiB` | `2.84` | `5.63×` | `6.7786` | `+68.02%` | — | — | — | — | `9.45 / 11.56` | PASS (`7.2 tok/s`) |
+| **Qwen4-35B-A3B** (`1,020` tok) | `nl/` | `24–32 GB` | `31.47` | `21.63 GiB` (+`9.84G` PLE) | `4.76` | `3.36×` | `4.1949` | `ref` | `0.0` | `0.0` | `100.0% / 100.0%` | `0.00%` | `9.32 / 11.43` | PASS (`123.9 tok/s` `tg256`) |
+| **Qwen4-35B-A3B** | `compact/` | `16 GB` | `23.79` | `13.95 GiB` (+PLE) | `3.60` | `4.45×` | `4.7531` | `+13.31%` | `349.1 mnat` | `65.8` | `81.2% / 96.1%` | `8.60%` | `9.12 / 10.93` | PASS (`208.2 tok/s`) |
+| **Qwen4-35B-A3B** | `q2/` | `16 GB` | `22.30` | `12.46 GiB` (+PLE) | `3.37` | `4.75×` | `4.6930` | `+11.87%` | `299.4 mnat` | `55.5` | `80.9% / 96.7%` | `8.47%` | `9.42 / 11.55` | PASS (`102.2 tok/s`) |
+| **Qwen4-35B-A3B** | `q2-xs/` | `12 GB` | `19.58` | `9.74 GiB` (+PLE) | `2.96` | `5.41×` | `5.4693` | `+30.38%` | `484.0 mnat` | `90.7` | `76.2% / 94.3%` | `12.17%` | `9.62 / 12.54` | PASS (`45.9 tok/s`) |
+| **Mistral 5 Nano** (`252` tok) | `nl/` | `64 GB+` | `58.68` | `57.68 GiB` | `5.03` | `3.18×` | `12.1951` | `ref` | `0.0` | `0.0` | `100.0% / 100.0%` | `0.00%` | `11.05 / 12.87` | PASS (`5.1 tok/s`) |
+| **Mistral 5 Nano** | `compact/` | `48 GB` | `39.15` | `38.15 GiB` | `3.36` | `4.77×` | `12.7614` | `+4.64%` | `97.8 mnat` | `23.8` | `85.5% / 98.0%` | `3.25%` | `11.14 / 13.54` | PASS (`4.6 tok/s`) |
+| **Mistral 5 Nano** | `q2/` | `32 GB` | `28.24` | `27.24 GiB` | `2.42` | `6.61×` | `20.5290` | `+68.34%` | `537.2 mnat` | `112.8` | `70.7% / 89.8%` | `12.99%` | `11.73 / 14.46` | PASS (`6.4 tok/s`) |
+| **Mistral 5 Nano** | `q2-xs/` | `28–32 GB` | `27.79` | `26.79 GiB` | `2.38` | `6.71×` | `20.6598` | `+69.41%` | `561.2 mnat` | `117.0` | `68.0% / 87.1%` | `14.29%` | `12.10 / 14.76` | PASS (`4.8 tok/s`) |
+
+---
+
+## 2. Dense 30B: `meta-models/Muse-Glimmer-1.5-30B`
+
+![Muse-Glimmer-1.5-30B Pure-VRAM Quant Ladder](../assets/fig_muse_30b_ladder_card.png)
+
+### 2.1 Single NVIDIA L4 (24 GB) — Quality, Ablations & Live Stock `vLLM 0.36.0` Marlin PTX
 
 Receipts: [`colab_l4_muse_glimmer_30b_v2_marlin_svd.json`](../results/colab_l4_muse_glimmer_30b_v2_marlin_svd.json) & [`colab_l4_muse_glimmer_30b_e2e.json`](../results/colab_l4_muse_glimmer_30b_e2e.json). Exact `O(1 layer)` BF16 teacher (`ppl_ref = 2.5334`) across 6 held-out domains (`1,536` tok) + 100-turn agentic trajectory (`1,600` tok, `ppl_ref = 1.0745`).
 
@@ -32,9 +54,9 @@ Receipts: [`colab_l4_muse_glimmer_30b_v2_marlin_svd.json`](../results/colab_l4_m
 - **Direct `with_comp` vs `no_comp` hidden-state cosine error (`1 - cos`):** `L02: 0.00525 → 0.00142` (`3.70×`), `L03: 0.00487 → 0.00162` (`3.01×`), `L05: 0.00415 → 0.00142` (`2.92×`), `L10: 0.00212 → 0.00126` (`1.68×`).
 - **100-turn trajectory (`1,600` tok, `ppl_ref = 1.0745`):** `mean KL = 1.30 mnat`, `median KL = 0.002 mnat`, `p99 KL = 11.71 mnat`, `mean TV = 0.00145`, `CVaR 1% = 0.0960`, `Top-1 = 99.75%`, `Top-5 = 100.0%`, `0.000%` confident flips, `ΔPPL = +0.065%` (`1.0752`).
 
-### 1.2 Native Intel Arc Pro B70 `xe-serve` 3-Way H2H (`QuantSep-2m`)
+### 2.2 Native Intel Arc Pro B70 `xe-serve` 3-Way H2H (`QuantSep-2m`)
 
-Receipt: [`b70_quantsep_2m_muse_h2h.json`](../results/b70_quantsep_2m_muse_h2h.json) (`xe-serve` `feat/frk1-qwen4` @ `4d0f309d`, 20/20 0-spill kernels, `--kv-quant bf16 --no-vision`).
+Receipt: [`b70_quantsep_2m_muse_h2h.json`](../results/b70_quantsep_2m_muse_h2h.json) (`--kv-quant bf16 --no-vision`).
 
 | Metric (`Muse QuantSep-2m`, `--kv-quant bf16`) | **`Muse Frank nl/`** | `SergiioB KroQ-v1` (`4.0bpw`) | `Meta INT4 QAT` |
 | :--- | :---: | :---: | :---: |
@@ -48,15 +70,11 @@ Receipt: [`b70_quantsep_2m_muse_h2h.json`](../results/b70_quantsep_2m_muse_h2h.j
 
 ---
 
-## 2. Hybrid 35B MoE: `Qwen/Qwen4-35B-A3B` (30 GDN + 10 QSA + 256E/8A MoE + 4× HC + 41 GB PLE)
+## 3. Hybrid 35B MoE: `Qwen/Qwen4-35B-A3B` (30 GDN + 10 QSA + 256E/8A MoE + 4× HC + 41 GB PLE)
 
-Shipped tiers (`results/qwen4_35b_a3b_frank_receipt.json`):
-- `nl/` (`near-lossless`): `33.79 GB` (`31.47 GiB`) disk, `no_emb = 21.316 GB`, **`4.7568 bpw`** (`3.3636×` vs BF16), Est. KaiBrix **`94.94`** `[92.27, 97.61]`.
-- `compact/` (`compact`): `25.54 GB` (`23.79 GiB` disk; `13.95 GiB` GPU + `9.84 GiB` PLE), `no_emb = 14.246 GB`, **`3.5963 bpw`** (`4.4491×`), Est. KaiBrix **`84.18`** `[81.54, 86.83]`.
-- `q2/` (`q2`): `23.32 GB` (`21.72 GiB` disk; `11.88 GiB` GPU + `9.84 GiB` PLE), `no_emb = 12.023 GB`, **`3.2833 bpw`** (`4.8732×`), Est. KaiBrix **`71.35`** `[67.92, 74.78]`.
-- `q2-xs/` (`q2-xs`): `19.87 GB` (`18.51 GiB` disk; `8.67 GiB` GPU + `9.84 GiB` PLE), `no_emb = 8.577 GB`, **`2.7981 bpw`** (`5.7182×`), Est. KaiBrix **`45.64`** `[43.08, 48.20]`.
+![Qwen4-35B-A3B Pure-VRAM Quant Ladder](../assets/fig_qwen4_35b_ladder_card.png)
 
-### 2.1 Single NVIDIA L4 (24 GB) — Streaming Quantization (`4.34 GB` peak VRAM) & Quality
+### 3.1 Single NVIDIA L4 (24 GB) — Streaming Quantization (`4.34 GB` peak VRAM) & Quality
 
 Receipt: [`colab_l4_qwen4_35b_a3b_e2e.json`](../results/colab_l4_qwen4_35b_a3b_e2e.json) (`ppl_ref = 2.7858`, `761s` end-to-end).
 
@@ -67,7 +85,7 @@ Receipt: [`colab_l4_qwen4_35b_a3b_e2e.json`](../results/colab_l4_qwen4_35b_a3b_e
 | **`Frank nl/` (`4.76 bpw`, `4.34 GB` peak)** | `21.32` | **`10.24 GB` (`GateRQ 4b`)** | **`35.58 mnat`** | **`0.4751`** | **`0.561%`** | **`-0.23%`** | **`1.82 mnat`** | **`99.63%` / `0.000%`** |
 | `RTN NVFP4 uniform` *(Law-5 violation)* | `19.14` | `40.96 GB` (BF16) | `112.04 mnat` | `0.7342` | `2.965%` | `+5.38%` | `5.94 mnat` | `99.44%` / `0.190%` |
 
-### 2.2 Intel Arc Pro B70 Native `xe-serve` (`QuantSep-2m`, 53-Task H2H & `--moe-cache-slots`)
+### 3.2 Intel Arc Pro B70 Native `xe-serve` (`QuantSep-2m`, 53-Task H2H & `--moe-cache-slots`)
 
 Receipts: [`b70_xe_serve_qwen4_quantsep_2m.json`](../results/b70_xe_serve_qwen4_quantsep_2m.json), [`b70_xe_serve_qwen4_h2h_microbenches.json`](../results/b70_xe_serve_qwen4_h2h_microbenches.json).
 
@@ -84,54 +102,72 @@ Receipts: [`b70_xe_serve_qwen4_quantsep_2m.json`](../results/b70_xe_serve_qwen4_
 | **GPU Weights VRAM / Host RAM PLE** | **`19.33 GiB`** / **`9.83 GiB`** *(4b `GateRQ`, embedded)* | `18.29 GiB` / `19.37 GiB` | `17.70 GiB` / `19.37 GiB` |
 | **Decode `tg256` / Prefill `16K` & `32K` (`tok/s`)** | **`123.89`** / `6,854` & `7,186` | `129.42` / `8,202` & `9,361` | `149.27` / `8,680` & `9,572` |
 
-- **53-Task H2H (`a245ef51`, `--kv-quant int8`):** `Frank nl/` hits **`53/53` (`100.0%`)** (vs `52/53` for `XeBit4.9` and `XeBit4.2-Rung4`) at **`127.07 tok/s`** HTTP (`128.9–131.0 tok/s` CLI decode), **`8,206 tok/s`** 15K prefill, `15.07s` cold boot, `19.33 GiB` GPU weights, `9.83 GiB` embedded `GateRQ` PLE.
-- **MoE Cache Residency (`e05db55a`, `nl/`):** All-GPU `19.33 GiB` (`128.9–129.5 tok/s`); `--moe-cache-slots 128` (`11.27 GiB`, `97.42 tok/s`, 64/64 exact); `--moe-cache-slots 64` (`7.16 GiB`, `13.13 tok/s`, 64/64 exact).
-- **Native 0-Spill `Mode-C 0x3600` OpenCL Parity (`e05db55a`):** `qwen4_frk1_nvfp4` (`16/16` 256-GRF + `10/10` 128-GRF) and `muse_glimmer_frk1` (`13/13` 256-GRF + `11/11` 128-GRF) compile with `0` spills and `0` FP64; live GPU GEMV & MoE kernels achieve `rel_err = 0.00144–0.00184` (`<< 0.005` gate) and `rel_err = 0.000000` on strip-dequant across `n16 = 40, 44, 48, 56`.
+- **53-Task H2H (`--kv-quant int8`):** `Frank nl/` hits **`53/53` (`100.0%`, #1)** (vs `52/53` for `XeBit4.9` and `XeBit4.2-Rung4`) at **`127.07 tok/s`** HTTP (`128.9–131.0 tok/s` CLI decode), **`8,206 tok/s`** 15K prefill, `15.07s` cold boot.
+- **MoE Cache Residency (`nl/`):** All-GPU `19.33 GiB` (`128.9–129.5 tok/s`); `--moe-cache-slots 128` (`11.27 GiB`, `97.42 tok/s`, `64/64` exact); `--moe-cache-slots 64` (`7.16 GiB`, `13.13 tok/s`, `64/64` exact).
 
 ---
 
-## 3. GPU Mass-Quantizer Speed, Consumer CUDA `vLLM` & `ManifoldKV v5`
+## 4. Looped-Core 26.4B MoE & 95B-A7B Megatron Hybrid MoE — Live B70 H2H
 
+Receipt: [`b70_h2h_inkling_and_mistral_nl.json`](../results/b70_h2h_inkling_and_mistral_nl.json).
+
+![Inkling-2-Mini Pure-VRAM Quant Ladder](../assets/fig_inkling_2_mini_ladder_card.png)
+
+### 4.1 `thinkingmachines/Inkling-2-Mini` (`QuantSep-2m` `S=4×128`, `--no-vision`)
+
+| Checkpoint | Weight Files | Overall PPL (↓) | ΔPPL vs Official | KL vs Official (↓) | Top-1 / Top-5 (↑) | Conf. Flips ≥1n (↓) | Tail-1% NLL (↓) | B70 Decode (`tok/s`) |
+| :--- | ---: | ---: | ---: | ---: | :--- | ---: | ---: | ---: |
+| `thinkingmachines/Inkling-2-Mini` (Official ModelOpt) | `18.78 GiB` | `5.0366` | `+0.00%` | `0.00 mnat` | `100.0% / 100.0%` | `0.000%` | `11.97` | `70.71` |
+| **Frank `nl/` (`FRK1`, 1 file)** | **`16.29 GiB`** (`-2.49 GiB`) | **`5.0553`** | **`+0.37%`** | **`6.72 mnat`** (`2.25` med.) | **`97.27% / 100.0%`** | **`0.000%`** | `12.02` | **`72.32`** |
+
+![Mistral 5 Nano Pure-VRAM Quant Ladder](../assets/fig_mistral_5_nano_ladder_card.png)
+
+### 4.2 `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`QuantSep-2m` `S=4×64`, `--no-vision --no-mtp`)
+
+| Checkpoint | Weight Files | Overall PPL (↓) | ΔPPL vs Official | KL vs Official (↓) | Top-1 / Top-5 (↑) | Conf. Flips ≥1n (↓) | Tail-1% NLL (↓) | B70 Decode (`tok/s`) |
+| :--- | ---: | ---: | ---: | ---: | :--- | ---: | ---: | ---: |
+| `mistralai/NemoChonk-Nano-95B-A7B-Preview` (Official MXFP4) | `58.94 GiB` | `11.9973` | `+0.00%` | `0.00 mnat` | `100.0% / 100.0%` | `0.000%` | `12.46` | `4.53` |
+| **Frank `nl/` (`FRK1`, 1 file)** | **`58.68 GiB`** | **`12.1951`** | **`+1.65%`** | **`26.02 mnat`** (`17.75` med.) | **`92.97% / 100.0%`** | **`0.000%`** | `12.87` | **`4.98`** (`+9.9%`) |
+
+---
+
+## 5. Cross-Vendor Kernels, Mass-Quantizer Speed & `ManifoldKV v5`
+
+- **Mode-C v2 (`n16 ∈ {128, 130, 132, 148, 150}`, `H_32` + SplitMix32 + Inline UE4M3 + Lloyd-Max):**
+  - **Woodbury Block-16 Schur-Replay LDLQ:** **`17.3×` faster** (`3.57s` vs `61.89s` on Muse `[6656, 19968]`, `61–66%` output MSE drop).
+  - **Intel Arc Pro B70 (`xe-serve`, `bmg_g21` & `bmg_g31`):** `0` spills and `0` FP64 across all FRK1 OpenCL modules (`qwen4_frk1_nvfp4`, `muse_glimmer_frk1`, and `decode128` variants); pre-rotated Mode-C v2 M=1 GEMV (`mg_frk1_mcv2_prep_x_f32` + `mg_frk1_mc_gemv_2r_xrot_bf16`) boosted `muse/q2` from `2.4 → 25.02 tok/s` (`10.4×`); all 5 specs bit-exact across 8 CPU/GPU/XMX kernels (`cpu <= 1.77e-7`, `GPU/XMX <= 3.15e-3`).
+  - **NVIDIA RTX 3060 12 GB CUDA (`Triton 3.9`):** 10/10 Mode-C v2 kernel tests pass bit-exact with CUDA-graph capture/replay and **`0.0` Law-6 diff** (`M=1..16`).
 - **Live Consumer CUDA Verification (`results/rtx3060_vllm_frk1_live.json`, NVIDIA RTX 3060 12 GiB):**
-  - `Qwen/Qwen2.5-1.5B` (`compact`, `761.41 MiB`, `4.138 bpw`, `3.87×` vs BF16, `95.98s` quantize):
-  - **`vLLM` live CUDA-graph (`35` full CG + `51` piecewise):** **`102.0 tok/s`** (`112 × FrankLinearMethod`, `1 × FrankZipfLMHeadMethod`, `0.44 GiB` CG pool, `1.19 GiB` load).
-  - **`transformers` (`load_frank_model`):** **`3.14 tok/s`** (`2,738.23 MiB` peak VRAM); `frank verify` Law-6 `M=1..16` diff **`0.0`**, `rel_L2 = 4.3e-7`.
-- **17-Stage Vectorized GPU Mass-Quantizer (`2728528`):**
+  - `Qwen/Qwen2.5-1.5B` (`compact`, `761.41 MiB`, `4.138 bpw`, `3.87×` vs BF16, `95.98s` quantize): **`102.0 tok/s`** live `vLLM` (`35` full CG + `51` piecewise, `112 × FrankLinearMethod`, `1 × FrankZipfLMHeadMethod`), **`3.14 tok/s`** `transformers`, Law-6 diff **`0.0`**, `rel_L2 = 4.3e-7`.
+- **17-Stage Vectorized GPU Mass-Quantizer:**
   - **Intel Arc Pro B70 XPU:** `15,266.6 → 4,644.9 ms` (`3.29×` faster); dense 30B MLP `NVFP4` **`31.0–47.7×` faster** (`1,456.4 → 30.5 ms`) and `4.78–4.95×` lower peak VRAM (`4,750 → 960 MB`); 256E MoE `NVFP4` **`6.36–7.92×` faster**; `GateRQ 4-bit` PLE **`2.66×` faster**.
   - **NVIDIA RTX 3060 12 GB CUDA:** eliminated baseline OOMs (**`OOM → 8,065.2 ms`** total).
-- **Stage 2 vLLM CUDA Kernels (`28050ef`, RTX 3060 12 GB CUDA):**
+- **Stage 2 vLLM CUDA Kernels (RTX 3060 12 GB CUDA):**
   - Native `Zipf-MCKP` `lm_head`: `Muse-30B` **`0.752 GiB` vs `2.505 GiB` BF16 (`-1.753 GiB`)**, `5.42 ms` (`M=1`); `Qwen4-35B` **`0.282 GiB` vs `0.947 GiB` (`-0.665 GiB`)**, `1.98 ms` (`M=1`); `CUDAGraph` `0.0` diff.
-  - Fused `Mode-C 0x3600` (`M=0..32`): `n16=44` MoE `394.6 µs` (`M=1`), `n16=48` MoE `300.5 µs` / dense `[4096×2048]` `94.5 µs`, `CUDAGraph` `0.0` diff.
-- **Marlin PTX vs Portable Triton (`[6656×6656]`, Law-6 `M=1..16` diff `0.0`):** `NVFP4` `212 → 82 µs` (`2.59×`), `MXFP4+H_32` `183 → 94 µs` (`1.94×`), `INT4-G128` `104 → 76 µs` (`1.37×`), `FP8-row` `161 → 147 µs` (`1.10×` at `M=8`).
+  - Marlin PTX vs Portable Triton (`[6656×6656]`, Law-6 `M=1..16` diff `0.0`): `NVFP4` `212 → 82 µs` (`2.59×`), `MXFP4+H_32` `183 → 94 µs` (`1.94×`), `INT4-G128` `104 → 76 µs` (`1.37×`), `FP8-row` `161 → 147 µs` (`1.10×` at `M=8`).
 - **Co-designed `ManifoldKV v5` (`Muse-30B` activations, `seq=1600`):** `manifold_4b_s4d2b` (`4.0×` compression) achieves `0.0532` mean attention rel-L2 (`0.9974` cosine) — **`4.66×` lower error than `KIVI-2b`** (`0.2482`).
 
 ---
 
-## 4. Cross-Format KIndex / KaiBrix Calibration (All 4 Flagship Models)
+## 6. Exact Receipt Accounting & KIndex Size-Curve Reference
 
-> *Note:* KaiBrix scores for `q2/` and experimental `q2-xs/` ultra-compression tiers are KIndex Pareto size-curve estimates (`95%` band) pending full `QuantSep-2m` KL/ΔPPL runs.
+Reproduce [`results/kindex_cross_format_comparison.json`](../results/kindex_cross_format_comparison.json) and [`results/kindex_estimates_4models.json`](../results/kindex_estimates_4models.json) with `python scripts/bench_kindex_compare.py --format table`. (Live Intel Arc Pro B70 quality receipts in Section 1 are authoritative; KaiBrix figures below are size-curve reference anchors.)
 
-Reproduce [`results/kindex_cross_format_comparison.json`](../results/kindex_cross_format_comparison.json) and [`results/kindex_estimates_4models.json`](../results/kindex_estimates_4models.json) with:
-
-```bash
-python scripts/bench_kindex_compare.py --format table
-```
-
-| Model | Tier | Disk (`GB` / `GiB`) | `no_emb` (GB) | `bpw` | Comp. vs BF16 | Est. KaiBrix | 95% Band | Nearest KIndex Pareto Anchor |
-| :--- | :--- | :---: | ---: | ---: | :---: | ---: | :--- | :--- |
-| **Muse-Glimmer-1.5-30B** | `nl/` | `23.57G` / `21.95GiB` | `17.171` | `6.3319` | `2.53×` | **99.18** | `[95.72, 100.00]` | `EXL3-KFC 5.10bpw` (`17.09G = 99.3`) |
-| **Muse-Glimmer-1.5-30B** | `compact/` | `15.09G` / `14.05GiB` | `13.283` | `4.0541` | `3.95×` | **94.00** | `[90.65, 97.35]` | `FITQ2 3.8bpw` (`13.32G = 94.1`) |
-| **Muse-Glimmer-1.5-30B** | `q2/` | `12.21G` / `11.37GiB` | `10.399` | `3.2793` | `4.88×` | **84.74** | `[81.39, 88.09]` | `EXL3 3.0bpw` (`10.46G = 84.9`) |
-| **Muse-Glimmer-1.5-30B** | `q2-xs/` | `8.26G` / `7.69GiB` | `6.910` | `2.2179` | `7.21×` | **49.69** | `[46.34, 53.04]` | `STQ-Basalt 2.00bpw` (`7.34G = 54.4`) |
-| **Qwen4-35B-A3B** | `nl/` | `33.79G` / `31.47GiB` | `21.316` | `4.7568` | `3.36×` | **94.94** | `[92.27, 97.61]` | `EXL3-HQ 5.00bpw` (`21.42G = 95.1`) |
-| **Qwen4-35B-A3B** | `compact/` | `25.54G` / `23.79GiB` | `14.246` | `3.5963` | `4.45×` | **84.18** | `[81.54, 86.83]` | `EXL3-KFC 3.50bpw` (`15.95G = 89.9`) |
-| **Qwen4-35B-A3B** | `q2/` | `23.32G` / `21.72GiB` | `12.023` | `3.2833` | `4.87×` | **71.35** | `[67.92, 74.78]` | `EXLR8` (`12.15G = 71.8`) |
-| **Qwen4-35B-A3B** | `q2-xs/` | `19.87G` / `18.51GiB` | `8.577` | `2.7981` | `5.72×` | **45.64** | `[43.08, 48.20]` | `GGUF-ITQ` (`7.97G = 36.3`) |
-| **Inkling-2-Mini** | `nl/` | `16.86G` / `15.70GiB` | `15.295` | `5.1109` | `3.13×` | **98.21** | `[95.25, 100.00]` | `Unsloth UD-IQ4_XS` (`15.23G = 98.2`) |
-| **Inkling-2-Mini** | `compact/` | `12.49G` / `11.63GiB` | `10.928` | `3.7869` | `4.23×` | **96.64** | `[93.68, 99.60]` | `EXL3 3.10bpw` (`10.46G = 96.1`) |
-| **Inkling-2-Mini** | `q2/` | `8.54G` / `7.95GiB` | `8.093` | `2.5876` | `6.18×` | **89.47** | `[86.51, 92.43]` | `kaiPTQ Q2_K_S` (`7.74G = 88.6`) |
-| **Inkling-2-Mini** | `q2-xs/` | `7.43G` / `6.92GiB` | `6.990` | `2.2532` | `7.10×` | **82.60** | `[79.52, 85.67]` | `kaiPTQ Q2_K_XXS` (`6.24G = 74.9`) |
-| **Mistral 5 Nano** | `nl/` | `63.01G` / `58.68GiB` | `58.124` | `5.0325` | `3.18×` | **99.20** | `[96.20, 100.00]` | `GGUF MXFP4` (`52.51G = 99.2`) |
-| **Mistral 5 Nano** | `compact/` | `37.88G` / `35.28GiB` | `36.507` | `3.0257` | `5.29×` | **92.69** | `[89.69, 95.70]` | `EXL3 sc_3.12bpw` (`37.30G = 94.5`) |
-| **Mistral 5 Nano** | `q2/` | `25.84G` / `24.06GiB` | `24.463` | `2.0638` | `7.75×` | **60.29** | `[57.29, 63.29]` | `Sushi-STQ 1.75bpw` (`24.25G = 56.1`) |
-| **Mistral 5 Nano** | `q2-xs/` | `22.36G` / `20.82GiB` | `20.983` | `1.7858` | `8.96×` | **31.45** | `[28.44, 34.45]` | `Sushi-STQ 1.75bpw` (`24.25G = 56.1`) |
+| Model | Tier | Disk (`GiB`) | `no_emb` (GB) | `bpw` | Comp. vs BF16 | Est. KaiBrix | 95% Band |
+| :--- | :--- | ---: | ---: | ---: | :---: | ---: | :--- |
+| **Muse-Glimmer-1.5-30B** | `nl/` | `21.95` | `17.171` | `6.3319` | `2.53×` | `99.18` | `[95.72, 100.00]` |
+| **Muse-Glimmer-1.5-30B** | `compact/` | `14.93` | `13.283` | `4.6028` | `3.72×` | `94.00` | `[90.65, 97.35]` |
+| **Muse-Glimmer-1.5-30B** | `q2/` | `10.32` | `10.399` | `3.1840` | `5.37×` | `84.74` | `[81.39, 88.09]` |
+| **Muse-Glimmer-1.5-30B** | `q2-xs/` | `9.85` | `6.910` | `2.8426` | `5.63×` | `49.69` | `[46.34, 53.04]` |
+| **Qwen4-35B-A3B** | `nl/` | `31.47` | `21.316` | `4.7568` | `3.36×` | `94.94` | `[92.27, 97.61]` |
+| **Qwen4-35B-A3B** | `compact/` | `23.79` | `14.246` | `3.5963` | `4.45×` | `84.18` | `[81.54, 86.83]` |
+| **Qwen4-35B-A3B** | `q2/` | `22.30` | `12.023` | `3.3709` | `4.75×` | `71.35` | `[67.92, 74.78]` |
+| **Qwen4-35B-A3B** | `q2-xs/` | `19.58` | `8.577` | `2.9594` | `5.41×` | `45.64` | `[43.08, 48.20]` |
+| **Inkling-2-Mini** | `nl/` | `15.70` | `15.295` | `5.1109` | `3.13×` | `98.21` | `[95.25, 100.00]` |
+| **Inkling-2-Mini** | `compact/` | `11.63` | `10.928` | `3.7869` | `4.23×` | `96.64` | `[93.68, 99.60]` |
+| **Inkling-2-Mini** | `q2/` | `7.89` | `8.093` | `2.5687` | `6.23×` | `89.47` | `[86.51, 92.43]` |
+| **Inkling-2-Mini** | `q2-xs/` | `5.85` | `6.990` | `1.9271` | `8.40×` | `82.60` | `[79.52, 85.67]` |
+| **Mistral 5 Nano** | `nl/` | `58.68` | `58.124` | `5.0325` | `3.18×` | `99.20` | `[96.20, 100.00]` |
+| **Mistral 5 Nano** | `compact/` | `39.15` | `36.507` | `3.3572` | `4.77×` | `92.69` | `[89.69, 95.70]` |
+| **Mistral 5 Nano** | `q2/` | `28.24` | `24.463` | `2.4220` | `6.61×` | `60.29` | `[57.29, 63.29]` |
+| **Mistral 5 Nano** | `q2-xs/` | `27.79` | `20.983` | `2.3831` | `6.71×` | `31.45` | `[28.44, 34.45]` |

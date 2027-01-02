@@ -293,17 +293,17 @@ QUANTIZE_PRESETS: Dict[str, Dict[str, Any]] = {
         "clip_percentiles": _COMPACT_DEFAULTS.clip_percentiles,
     },
     "q2": {
-        "description": "Q2 pure-VRAM tier (~2.0-2.9 bpw, Mode-C 0x3600 n16=32 MoE / n16=34 dense): Block-512 Schur-Replay LDLQ + SVH RMSNorm folding + SVD compensators, keeping FP8 attn & NVFP4 edge MLPs on dense (NVFP4 attn on MoE) + no_mode_c_tail lm_head",
+        "description": "Q2 pure-VRAM tier (~2.1-2.9 bpw, Mode-C v2 H_32 + Inline UE4M3 + Lloyd-Max n16=130): Block-64 LDLQ + SVH RMSNorm folding + SVD-64/32 compensators on dense, keeping FP8 attn & NVFP4 edge MLPs on dense (NVFP4 attn on MoE) + no_mode_c_tail lm_head",
         "base_mode": FrankMode.MODE_N_NVFP4,
         "attn_precision": "nvfp4",
         "dense_attn_precision": "fp8",
         "cold_moe_mode": "mode_c",
         "cold_mode_c_n16": _Q2_DEFAULTS.moe_default_n16,
-        "dense_mode_c_n16": 34,
+        "dense_mode_c_n16": _Q2_DEFAULTS.dense_default_n16,
         "compact_nvfp4_layers": _Q2_DEFAULTS.compact_nvfp4_layers,
         "protect_edge_mlp_mxfp6": False,
         "elevate_down_proj_fisher": False,
-        "default_compensator_rank": 32,
+        "default_compensator_rank": 64,
         "lm_head_policy": _Q2_DEFAULTS.lm_head_policy,
         "default_calib_mode": _Q2_DEFAULTS.fallback_calib_mode,
         "allow_cold_mode_c": True,
@@ -314,17 +314,17 @@ QUANTIZE_PRESETS: Dict[str, Dict[str, Any]] = {
         "clip_percentiles": _Q2_DEFAULTS.clip_percentiles,
     },
     "ultra-compact": {
-        "description": "Alias of 'q2': pure-VRAM Mode-C 0x3600 n16=32 MoE / n16=34 dense with Block-512 Schur-Replay LDLQ, SVH RMSNorm folding, SVD compensators, and no_mode_c_tail lm_head",
+        "description": "Alias of 'q2': pure-VRAM Mode-C v2 H_32 + Inline UE4M3 + Lloyd-Max n16=130 with LDLQ, SVH RMSNorm folding, SVD-64/32 compensators, and no_mode_c_tail lm_head",
         "base_mode": FrankMode.MODE_N_NVFP4,
         "attn_precision": "nvfp4",
         "dense_attn_precision": "fp8",
         "cold_moe_mode": "mode_c",
         "cold_mode_c_n16": _Q2_DEFAULTS.moe_default_n16,
-        "dense_mode_c_n16": 34,
+        "dense_mode_c_n16": _Q2_DEFAULTS.dense_default_n16,
         "compact_nvfp4_layers": _Q2_DEFAULTS.compact_nvfp4_layers,
         "protect_edge_mlp_mxfp6": False,
         "elevate_down_proj_fisher": False,
-        "default_compensator_rank": 32,
+        "default_compensator_rank": 64,
         "lm_head_policy": _Q2_DEFAULTS.lm_head_policy,
         "default_calib_mode": _Q2_DEFAULTS.fallback_calib_mode,
         "allow_cold_mode_c": True,
@@ -335,17 +335,17 @@ QUANTIZE_PRESETS: Dict[str, Dict[str, Any]] = {
         "clip_percentiles": _Q2_DEFAULTS.clip_percentiles,
     },
     "q2-xs": {
-        "description": "Q2-XS ultra-low pure-VRAM tier (~1.50-1.65 bpw, Mode-C 0x3600 n16=24 MoE / n16=24 dense): NVFP4 attn/shared/edge + SVH RMSNorm folding + SVD-32/16 + zipf_compact lm_head + quantized embed/vision, fitting 25-35B into 8 GB and 95B into 24 GB IN VRAM",
+        "description": "Q2-XS ultra-low pure-VRAM tier (~1.75 bpw MoE / ~2.125 bpw dense, Mode-C v2 H_32 + Inline UE4M3 + Lloyd-Max): NVFP4 attn/shared/edge + SVH RMSNorm folding + SVD-16 + native 2-tier Zipf lm_head + quantized embed/vision, fitting 25-35B into 8-12 GB and 95B into 24 GB IN VRAM",
         "base_mode": FrankMode.MODE_N_NVFP4,
         "attn_precision": "nvfp4",
         "cold_moe_mode": "mode_c",
-        "cold_mode_c_n16": 24,
-        "dense_mode_c_n16": 24,
+        "cold_mode_c_n16": 128,
+        "dense_mode_c_n16": 130,
         "compact_nvfp4_layers": 0,
         "protect_edge_mlp_mxfp6": False,
         "elevate_down_proj_fisher": False,
-        "default_compensator_rank": 32,
-        "lm_head_policy": "zipf_compact",
+        "default_compensator_rank": 16,
+        "lm_head_policy": "no_mode_c_tail",
         "default_calib_mode": _Q2_DEFAULTS.fallback_calib_mode,
         "allow_cold_mode_c": True,
         "quantize_embed_tokens": True,
@@ -2843,7 +2843,7 @@ def quantize_hf_model(
                 and (mixed_rate_bpw is None)
                 and (cold_mode_c_n16 is None)
             )
-            default_q2_bpw = 1.50 if preset_name == "q2-xs" else 2.00
+            default_q2_bpw = 1.75 if preset_name == "q2-xs" else 2.125
             eff_nvfp4_layers_mra = (
                 compact_nvfp4_k
                 if preset_name is not None
@@ -3637,7 +3637,7 @@ def quantize_hf_model(
             )
             if is_untied_emb or is_vis_lin:
                 if is_untied_emb and (not arch.is_moe) and preset_name == "q2-xs" and int(max_batch_m) < 32:
-                    mc_emb = quantize_mode_c(w.to(device=dev, dtype=torch.float32), n16=28)
+                    mc_emb = quantize_mode_c(w.to(device=dev, dtype=torch.float32), n16=130)
                     rec_emb = to_frk1_record(pname, mc_emb)
                     rec_emb.extra_meta["role"] = "dense_mlp_mode_c"
                     frk1_tensors[pname] = rec_emb
@@ -4204,7 +4204,7 @@ def _preserve_source_fp32_in_reader(name: str) -> bool:
 class SafetensorsShardReader:
     """Header-only multi-shard safetensors index reader with cached handles & sliced O(1) loading."""
 
-    def __init__(self, model_dir: Union[str, Path], *, max_open_handles: int = 32) -> None:
+    def __init__(self, model_dir: Union[str, Path], *, max_open_handles: int = 4) -> None:
         from collections import OrderedDict
         import threading
         from safetensors import safe_open
@@ -5606,7 +5606,7 @@ def quantize_hf_model_streaming(
                 and (mixed_rate_bpw is None)
                 and (cold_mode_c_n16 is None)
             )
-            default_q2_bpw = 1.50 if preset_name == "q2-xs" else 2.00
+            default_q2_bpw = 1.75 if preset_name == "q2-xs" else 2.125
             eff_nvfp4_layers_mra = (
                 compact_nvfp4_k
                 if preset_name is not None
@@ -6788,7 +6788,7 @@ def quantize_hf_model_streaming(
             )
             if is_untied_emb or is_vis_lin:
                 if is_untied_emb and (not arch.is_moe) and preset_name == "q2-xs" and int(max_batch_m) < 32:
-                    mc_emb = quantize_mode_c(_to_dev_pinned(w, dev), n16=28)
+                    mc_emb = quantize_mode_c(_to_dev_pinned(w, dev), n16=130)
                     rec_emb = to_frk1_record(pname, mc_emb)
                     rec_emb.extra_meta["role"] = "dense_mlp_mode_c"
                     layer_specs.append(
@@ -8542,7 +8542,7 @@ def quantize_hf_model_multi_tier(
                     t_out / "model.frk1",
                     reserve_header_bytes=_reserve_hdr,
                     async_write=True,
-                    max_queue_items=2,
+                    max_queue_items=1,
                 ),
                 "layer_specs": [],
                 "valid_fusion_members": {},
@@ -9279,17 +9279,31 @@ def quantize_hf_model_multi_tier(
             comp_list: List[Tuple[str, FRK1TensorRecord]] = []
 
             if eff_mode == FrankMode.MODE_C_SLAB:
-                n16_d = 36 if is_attn_proj else st["dense_mc_n16"]
-                dkey = (pname, "dense_mode_c", n16_d)
+                n16_d = 132 if is_attn_proj else st["dense_mc_n16"]
+                use_ldlq_mc = bool(calib_mode_norm == "full" and has_x and not is_attn_proj)
+                dkey = (pname, "dense_mode_c", n16_d, use_ldlq_mc)
+                mc_deq_d: Optional[torch.Tensor] = None
                 if dkey in dedup_cache:
                     st["dedup_hits"] += 1
                     rec_mc = dedup_cache[dkey]
                 else:
                     st["dedup_misses"] += 1
-                    mc_dense = quantize_mode_c(_to_dev_pinned(w, dev), n16=n16_d)
+                    w_d_in = _to_dev_pinned(w, dev)
+                    if use_ldlq_mc:
+                        mc_res = schur_replay_mode_c_quantize(
+                            w_d_in.to(torch.float32),
+                            x_q=x_cal.to(device=dev, dtype=torch.float32),  # type: ignore[union-attr]
+                            n16=n16_d,
+                        )
+                        mc_dense = mc_res.slab
+                    else:
+                        mc_dense = quantize_mode_c(w_d_in, n16=n16_d)
                     rec_mc = to_frk1_record(pname, mc_dense)
                     rec_mc.extra_meta["role"] = "dense_mlp_mode_c"
                     dedup_cache[dkey] = rec_mc
+                    if st["comp_rank"] > 0 and calib_mode_norm == "full" and has_x and not is_attn_proj and _extract_expert_index(mod_name) is None:
+                        mc_deq_d = mc_dense.dequantize(dtype=torch.float32).to(dev)
+                    del w_d_in, mc_dense
                 if st["comp_rank"] > 0 and calib_mode_norm == "full" and has_x and not is_attn_proj and _extract_expert_index(mod_name) is None:
                     is_down = _is_down_projection(mod_name)
                     target_r = st["comp_rank"] if is_down else max(0, st["comp_rank"] // 2)
@@ -9304,15 +9318,18 @@ def quantize_hf_model_multi_tier(
                             from .compensator import fit_linear_svd_compensator
 
                             w_f32_d = w.to(device=dev, dtype=torch.float32)
-                            mc_deq_d = quantize_mode_c(w_f32_d, n16=n16_d).dequantize(dtype=torch.float32).to(dev)
+                            if mc_deq_d is None:
+                                mc_deq_d = from_frk1_record(rec_mc).dequantize(dtype=torch.float32).to(dev)
                             comp_obj, _ = fit_linear_svd_compensator(
                                 w_f32_d, mc_deq_d, x_cal=x_cal.to(dev), rank=target_r, dtype=dtype  # type: ignore[union-attr]
                             )
                             c_rec = comp_obj.to_frk1_record(f"{mod_name}.frank_comp") if comp_obj is not None else None
                             dedup_cache[ckey] = c_rec
-                            del w_f32_d, mc_deq_d
+                            del w_f32_d
                         if c_rec is not None:
                             comp_list.append((f"{mod_name}.frank_comp", c_rec))
+                if mc_deq_d is not None:
+                    del mc_deq_d
                 st["layer_specs"].append(
                     LayerQuantSpec(
                         name=pname,
@@ -9892,7 +9909,8 @@ def quantize_hf_model_multi_tier(
             u_params.clear()
             u_fp8_pt.clear()
             del u_params, u_fp8_pt
-            if big_b:
+            if big_b or ((_nl_bi + 1) % 16 == 0):
+                gc.collect()
                 _empty_accel_cache(dev)
 
         for canon_k, eid_map in mt_mistral_non_layer.items():
@@ -9976,7 +9994,7 @@ def quantize_hf_model_multi_tier(
                 "fusion_groups": {str(k): list(v) for k, v in st["valid_fusion_members"].items()},
                 "k_proj_biases": st["k_proj_biases_meta"],
                 "absorbed_manifold_rv": {"enabled": False, "kind": "none"},
-                "vram_recipe": st["recipe"].to_dict(),
+                "vram_recipe": st["recipe"].to_dict() if hasattr(st["recipe"], "to_dict") else dict(vars(st["recipe"])),
                 "offload_vision": bool(st["offload_vision"]),
                 "multi_tier_single_pass": {
                     "enabled": True,

@@ -642,12 +642,18 @@ class ZipfMCKPLMHead(nn.Module):
         if m2.any() and self.tier2_linear is not None:
             idx2 = pos[m2] - o2
             t2 = self.tier2_linear
-            n8 = t2.mode_c_n16 // 2
-            row_bits = (self.hidden_size // 8) * n8
-            if row_bits % 8 == 0:
-                from .mode_c import SLAB_ALIGNMENT_BYTES, pad_to_4kib
+            from .mode_c import MODE_C_V2_SPECS, is_mode_c_v2, pad_to_4kib
 
+            if is_mode_c_v2(t2.mode_c_n16):
+                spec2 = MODE_C_V2_SPECS[int(t2.mode_c_n16)]
+                row_bytes = (self.hidden_size // int(spec2["group_size"])) * int(spec2["block_bytes"])
+                row_bits_aligned = True
+            else:
+                n8 = t2.mode_c_n16 // 2
+                row_bits = (self.hidden_size // 8) * n8
+                row_bits_aligned = (row_bits % 8 == 0)
                 row_bytes = row_bits // 8
+            if row_bits_aligned:
                 raw_2d = t2.w_packed[0, : t2.out_features * row_bytes].reshape(t2.out_features, row_bytes)
                 sub_bytes = raw_2d[idx2].reshape(-1)
                 sub_unpadded = int(sub_bytes.numel())

@@ -533,25 +533,100 @@ class TestModeM:
 
 class TestModeC:
     def test_mode_c_all_fractional_bpw_rungs_and_4kib_alignment(self):
+        from frank.mode_c import is_mode_c_v2, mode_c_bpw
+
         w = _seeded_weight((64, 128), seed=404)
-        mses = []
+        mses_v1 = []
+        mses_v2 = []
         for n16 in VALID_N16_VALUES:
             slab = quantize_mode_c(w, n16=n16)
             assert slab.magic == MODE_C_MAGIC
             assert slab.slab_stride_bytes % SLAB_ALIGNMENT_BYTES == 0
             assert slab.slab_payload.shape[1] % SLAB_ALIGNMENT_BYTES == 0
-            assert math.isclose(slab.target_bpw, n16 / 16.0)
-            q_i8, scales = dequantize_mode_c_to_int8(slab)
-            assert q_i8.dtype == torch.int8
-            assert int(q_i8.min()) >= -127 and int(q_i8.max()) <= 127
+            assert math.isclose(slab.target_bpw, mode_c_bpw(n16))
             w_hat = dequantize_mode_c(slab)
-            mses.append((w - w_hat).pow(2).mean().item())
+            mse = (w - w_hat).pow(2).mean().item()
+            if is_mode_c_v2(n16):
+                mses_v2.append((mode_c_bpw(n16), mse))
+            else:
+                q_i8, scales = dequantize_mode_c_to_int8(slab)
+                assert q_i8.dtype == torch.int8
+                assert int(q_i8.min()) >= -127 and int(q_i8.max()) <= 127
+                mses_v1.append(mse)
 
-        # Overall precision strictly improves from 2.50 bpw to 3.50 bpw
-        assert mses[-1] < mses[0] * 0.5
-        # Monotonic improvement across steps
-        for a, b in zip(mses[:-1], mses[1:]):
+        # Overall precision strictly improves across v1 and v2 rungs
+        assert mses_v1[-1] < mses_v1[0] * 0.5
+        for a, b in zip(mses_v1[:-1], mses_v1[1:]):
             assert b <= a * 1.02
+        mses_v2.sort(key=lambda x: x[0])
+        assert mses_v2[-1][1] < mses_v2[0][1] * 0.25
+        for (_, a), (_, b) in zip(mses_v2[:-1], mses_v2[1:]):
+            assert b <= a * 1.02
+
+    def test_mode_c_v2_all_specs_triton_law6_cudagraph_ldlq_and_moe(self):
+        from frank.mode_c import MODE_C_V2_SPECS, quantize_mode_c_v2_2d_ldlq
+        from frank.kernels import fast_mode_c_gemv, fast_mode_c_moe, triton_available
+
+        dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+        torch.manual_seed(409)
+        N, K = 128, 256
+        w = torch.randn(N, K, device=dev, dtype=torch.float32) * 0.05
+        w[0] = 0.0
+        w[1, 13] = 20.0
+        x_cal = torch.randn(512, K, device=dev, dtype=torch.float32)
+        x16 = torch.randn(16, K, device=dev, dtype=torch.bfloat16)
+        bias = torch.randn(N, device=dev, dtype=torch.bfloat16) * 0.1
+        dest = torch.randperm(N, device=dev, dtype=torch.int64)
+
+        for n16 in sorted(MODE_C_V2_SPECS):
+            s = quantize_mode_c(w, n16=n16)
+            wh = dequantize_mode_c(s, dtype=torch.float32)
+            assert wh.shape == (N, K) and torch.isfinite(wh).all()
+            assert wh[0].abs().max().item() == 0.0
+
+            # LDLQ error feedback lowers output MSE
+            s_l, wh_l = quantize_mode_c_v2_2d_ldlq(w, n16=n16, woodbury_x=x_cal, damp_rel=0.01)
+            assert torch.allclose(wh_l, dequantize_mode_c(s_l, dtype=torch.float32), atol=1e-4)
+
+            if triton_available(dev):
+                y_ref = x16.float() @ wh.T
+                y_tri = fast_mode_c_gemv(x16, s.slab_payload, s.row_scales, n16, N, K)
+                rel = (y_tri.float() - y_ref).norm() / y_ref.norm().clamp(min=1e-6)
+                assert rel < 6e-3
+                y_m1 = fast_mode_c_gemv(x16[:1], s.slab_payload, s.row_scales, n16, N, K)
+                assert (y_m1.float() - y_tri[:1].float()).abs().max().item() == 0.0
+                out_sc = torch.empty(16, N, device=dev, dtype=torch.bfloat16)
+                fast_mode_c_gemv(x16, s.slab_payload, s.row_scales, n16, N, K, bias=bias, out=out_sc, dest_idx=dest)
+                y_ref_sc = torch.empty_like(y_ref)
+                y_ref_sc[:, dest] = y_ref
+                y_ref_sc += bias.float().unsqueeze(0)
+                assert (out_sc.float() - y_ref_sc).norm() / y_ref_sc.norm().clamp(min=1e-6) < 6e-3
+
+        if triton_available(dev):
+            E, H, I, M, TK = 4, 128, 128, 3, 2
+            w13 = torch.randn(E, 2 * I, H, device=dev, dtype=torch.float32) * 0.05
+            w2 = torch.randn(E, H, I, device=dev, dtype=torch.float32) * 0.05
+            xm = torch.randn(M, H, device=dev, dtype=torch.bfloat16)
+            tids = torch.tensor([[0, 2], [1, 3], [2, 0]], device=dev, dtype=torch.int32)
+            tw = torch.tensor([[0.6, 0.4], [0.7, 0.3], [0.5, 0.5]], device=dev, dtype=torch.float32)
+            for n16 in (128, 130, 148):
+                s13 = quantize_mode_c(w13, n16=n16)
+                s2 = quantize_mode_c(w2, n16=n16)
+                w13_d = dequantize_mode_c(s13, dtype=torch.float32)
+                w2_d = dequantize_mode_c(s2, dtype=torch.float32)
+                y_ref = torch.zeros(M, H, device=dev, dtype=torch.float32)
+                for mi in range(M):
+                    for tk in range(TK):
+                        e = int(tids[mi, tk].item())
+                        g = xm[mi].float() @ w13_d[e, :I].T
+                        u = xm[mi].float() @ w13_d[e, I:].T
+                        act = (torch.nn.functional.silu(g) * u).to(torch.bfloat16).float()
+                        y_ref[mi] += float(tw[mi, tk].item()) * (act @ w2_d[e].T)
+                y_moe = fast_mode_c_moe(
+                    xm, s13.slab_payload, s13.row_scales, s2.slab_payload, s2.row_scales,
+                    tw, tids, n16, n16, I, H,
+                )
+                assert (y_moe.float() - y_ref).norm() / y_ref.norm().clamp(min=1e-6) < 8e-3
 
     def test_mode_c_stacked_cold_moe_experts(self):
         w_cold = _seeded_weight((4, 32, 128), seed=405)
@@ -1846,8 +1921,8 @@ class TestMilestoneM1Upgrades:
             res_d.assignments["layers.2.mlp.down_proj"].n16
             >= res_d.assignments["layers.2.mlp.gate_proj"].n16
         )
-        assert res_d.assignments["layers.2.mlp.down_proj"].n16 in (44, 46, 48, 52, 56)
-        assert res_d.quantizable_bpw <= 3.05 + 1e-6
+        assert res_d.assignments["layers.2.mlp.down_proj"].n16 in (44, 46, 48, 52, 56, 148, 150)
+        assert res_d.quantizable_bpw <= 3.15 + 1e-6
 
         # 2. MoE compact/ with 3x looped core + Law-5 spine
         moe_stats = [
@@ -1963,11 +2038,13 @@ class TestMilestoneM1Upgrades:
             get_q2_recipe_defaults,
             schur_replay_mode_c_quantize,
         )
-        from frank.mode_c import _MIXED_RADIX_TABLE, _pack_bits_u32, _unpack_bits_u32
+        from frank.mode_c import _MIXED_RADIX_TABLE, _pack_bits_u32, _unpack_bits_u32, is_mode_c_v2
 
-        # 1. Exact bit-pack/unpack roundtrip for all nbits in {12, 14..28}, including non-multiple-of-8 word counts
+        # 1. Exact bit-pack/unpack roundtrip for all v1 nbits in {12, 14..28}, including non-multiple-of-8 word counts
         g = torch.Generator().manual_seed(1301)
         for n16 in VALID_N16_VALUES:
+            if is_mode_c_v2(n16):
+                continue
             n8 = n16 // 2
             radices = _MIXED_RADIX_TABLE[n8]
             prod_r = 1
@@ -2008,8 +2085,8 @@ class TestMilestoneM1Upgrades:
         q2_dense = get_q2_recipe_defaults(is_moe=False)
         q2_moe = get_q2_recipe_defaults(is_moe=True, is_looped=True)
         assert isinstance(q2_dense, Q2RecipeDefaults)
-        assert q2_dense.dense_n16_rungs == (28, 32, 34, 36)
-        assert q2_moe.moe_n16_rungs == (28, 32, 34, 36)
+        assert q2_dense.dense_n16_rungs == (128, 130, 132)
+        assert q2_moe.moe_n16_rungs == (128, 130, 132)
         assert q2_moe.lm_head_policy == "no_mode_c_tail"
 
         dense_stats = [
@@ -2026,8 +2103,8 @@ class TestMilestoneM1Upgrades:
         )
         assert res_q2_d.assignments["layers.0.self_attn.q_proj"].precision == "fp8"
         assert res_q2_d.assignments["lm_head"].precision == "zipf_no_mode_c_tail"
-        assert res_q2_d.assignments["layers.1.mlp.gate_proj"].n16 in (28, 32, 34, 36)
-        assert res_q2_d.assignments["layers.2.mlp.down_proj"].n16 in (28, 32, 34, 36)
+        assert res_q2_d.assignments["layers.1.mlp.gate_proj"].n16 in (128, 130, 132)
+        assert res_q2_d.assignments["layers.2.mlp.down_proj"].n16 in (128, 130, 132)
         assert res_q2_d.quantizable_bpw <= 2.05 + 1e-6
 
         moe_stats = [
@@ -2053,7 +2130,7 @@ class TestMilestoneM1Upgrades:
         assert res_q2_m.assignments["layers.0.mlp.experts.w1"].precision == "fp8"
         assert res_q2_m.assignments["layers.6.mlp.gate.weight"].precision == "fp32"
         assert 6 in res_q2_m.nvfp4_moe_layers
-        assert res_q2_m.assignments["layers.1.mlp.experts.w1"].n16 in (28, 32, 34, 36)
+        assert res_q2_m.assignments["layers.1.mlp.experts.w1"].n16 in (128, 130, 132)
 
     def test_t_much_less_than_k_does_not_overfit_unseen_tokens(self):
         from frank.calibrate import schur_replay_mode_c_quantize, schur_replay_mxfp_quantize

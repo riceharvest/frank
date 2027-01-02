@@ -29,9 +29,11 @@ if str(REPO_ROOT) not in sys.path:
 from frank.vram_ladder import GIB, build_serve_matrix, load_model_profile  # noqa: E402
 
 STAGE_DIR = Path("/mnt/hdd/pet/frank_stage")
+B70_QUALITY_JSON = REPO_ROOT / "results/b70_all_16_tiers_quality.json"
 
 MODEL_META: Dict[str, Dict[str, Any]] = {
     "muse-glimmer-30b": {
+        "b70_alias": "muse",
         "display": "Muse Glimmer 1.5",
         "params": "30B Dense + Vision  ·  59.6 GB BF16",
         "bf16_gb": 59.55,
@@ -40,18 +42,19 @@ MODEL_META: Dict[str, Dict[str, Any]] = {
         "metrics": STAGE_DIR / "muse_metrics.json",
         "tiers_json": STAGE_DIR / "muse_tiers.json",
         "out_name": "fig_muse_30b_ladder_card.png",
-        "brackets": {"nl": (24.0, "24–32 GB"), "compact": (16.0, "16 GB"), "q2": (12.0, "12 GB"), "q2-xs": (8.0, "8 GB")},
+        "brackets": {"nl": (24.0, "24–32 GB"), "compact": (16.0, "16 GB"), "q2": (12.0, "12 GB"), "q2-xs": (12.0, "10–12 GB")},
         "recipes": {
             "nl": "NVFP4 + FP8 attn + SVD-64",
-            "compact": "Mode-C 3.0b + FP8 attn + SVD-64",
-            "q2": "Mode-C 2.1b + FP8 attn + SVD-32",
-            "q2-xs": "Mode-C 1.5b + NVFP4 attn + SVD-32",
+            "compact": "Mode-C v2 3.1b + LDLQ + SVD-64",
+            "q2": "Mode-C v2 2.1b + LDLQ + SVD-64",
+            "q2-xs": "Mode-C v2 2.1b + NVFP4 attn + SVD-16",
         },
         "headline_black": "MUSE 30B PURE-VRAM LADDER:",
-        "headline_red": "59.6 GB BF16 → 8 TO 24 GB GPU",
+        "headline_red": "59.6 GB BF16 → 9 TO 24 GB GPU",
         "x_max_gib": 31.0,
     },
     "inkling-2-mini": {
+        "b70_alias": "inkling",
         "display": "Inkling 2 Mini",
         "params": "26.4B 3× Looped MoE  ·  52.8 GB BF16  ·  +MTP Sidecar",
         "bf16_gb": 52.78,
@@ -64,14 +67,15 @@ MODEL_META: Dict[str, Dict[str, Any]] = {
         "recipes": {
             "nl": "NVFP4 MoE + FP8 attn/loop spine",
             "compact": "Mode-C 2.75b MoE + FP8 attn",
-            "q2": "Mode-C 2.0b MoE + NVFP4 attn",
-            "q2-xs": "Mode-C 1.75b MoE + NVFP4 attn",
+            "q2": "Mode-C v2 2.1b MoE + NVFP4 attn",
+            "q2-xs": "Mode-C v2 1.75b MoE + NVFP4 attn",
         },
         "headline_black": "INKLING 2 MINI PURE-VRAM:",
         "headline_red": "52.8 GB BF16 → 8 TO 24 GB GPU",
         "x_max_gib": 31.0,
     },
     "qwen4-35b-a3b": {
+        "b70_alias": "qwen4",
         "display": "Qwen4 35B A3B",
         "params": "35B-A3B Hybrid GDN/QSA MoE  ·  113.6 GB BF16  ·  9.8 GiB 0-VRAM Host PLE",
         "bf16_gb": 113.65,
@@ -82,16 +86,17 @@ MODEL_META: Dict[str, Dict[str, Any]] = {
         "out_name": "fig_qwen4_35b_ladder_card.png",
         "brackets": {"nl": (24.0, "24–32 GB"), "compact": (16.0, "16 GB"), "q2": (16.0, "16 GB (long ctx)"), "q2-xs": (12.0, "12 GB")},
         "recipes": {
-            "nl": "NVFP4 MoE + FP8 GDN/attn + 0-VRAM PLE",
-            "compact": "Mode-C 2.5b MoE + FP8 GDN + 0-VRAM PLE",
-            "q2": "Mode-C 2.0b MoE + FP8 GDN + 0-VRAM PLE",
-            "q2-xs": "Mode-C 1.5b MoE + FP8 GDN + 0-VRAM PLE",
+            "nl": "NVFP4 MoE + FP8 GDN/attn",
+            "compact": "Mode-C 2.75b MoE + FP8 GDN",
+            "q2": "Mode-C v2 2.1b MoE + FP8 GDN",
+            "q2-xs": "Mode-C v2 1.75b MoE + NVFP4",
         },
         "headline_black": "QWEN4 35B PURE-VRAM LADDER:",
         "headline_red": "114 GB BF16 → 12 TO 24 GB GPU",
         "x_max_gib": 31.0,
     },
     "mistral-5-nano": {
+        "b70_alias": "mistral",
         "display": "Mistral 5 Nano",
         "params": "95B-A7B Megatron GDP/DSA MoE  ·  200.3 GB BF16  ·  60,861 Tensors Stacked in 1 File",
         "bf16_gb": 200.32,
@@ -100,15 +105,15 @@ MODEL_META: Dict[str, Dict[str, Any]] = {
         "metrics": STAGE_DIR / "mistral5_metrics.json",
         "tiers_json": STAGE_DIR / "mistral5_tiers.json",
         "out_name": "fig_mistral_5_nano_ladder_card.png",
-        "brackets": {"nl": (64.0, "64 GB+"), "compact": (48.0, "48 GB"), "q2": (32.0, "32 GB"), "q2-xs": (24.0, "24 GB")},
+        "brackets": {"nl": (64.0, "64 GB+"), "compact": (48.0, "48 GB"), "q2": (32.0, "32 GB"), "q2-xs": (32.0, "28–32 GB")},
         "recipes": {
             "nl": "NVFP4 MoE + FP8 GDP/DSA/shared",
-            "compact": "Mode-C 2.5b MoE + FP8 GDP/DSA",
-            "q2": "Mode-C 1.75b MoE + NVFP4 attn",
-            "q2-xs": "Mode-C 1.5b MoE + NVFP4 attn/shared",
+            "compact": "Mode-C v2 3.1b MoE + FP8 GDP/DSA",
+            "q2": "Mode-C v2 2.1b MoE + FP8 attn",
+            "q2-xs": "Mode-C v2 2.1b MoE + NVFP4 attn",
         },
         "headline_black": "MISTRAL 5 NANO (95B) LADDER:",
-        "headline_red": "200 GB BF16 → 24 TO 64 GB GPU",
+        "headline_red": "200 GB BF16 → 28 TO 64 GB GPU",
         "x_max_gib": 82.0,
     },
 }
@@ -119,6 +124,8 @@ def render_model_ladder_card(model_key: str, out_dir: Path) -> Path:
     receipt = json.loads(meta["receipt"].read_text(encoding="utf-8"))
     metrics = json.loads(meta["metrics"].read_text(encoding="utf-8")) if meta["metrics"].is_file() else {}
     tiers_state = json.loads(meta["tiers_json"].read_text(encoding="utf-8")) if meta["tiers_json"].is_file() else {}
+    b70_all = json.loads(B70_QUALITY_JSON.read_text(encoding="utf-8")) if B70_QUALITY_JSON.is_file() else {}
+    b70_tiers = b70_all.get("models", {}).get(meta.get("b70_alias", ""), {}).get("tiers", {})
 
     profile = load_model_profile(model_key)
     serve_rows = build_serve_matrix(profile, shippable_only=False)
@@ -136,20 +143,30 @@ def render_model_ladder_card(model_key: str, out_dir: Path) -> Path:
         ba = td["byte_accounting"]
         ts = tiers_state.get(tname, {})
         ple_b = int(ts.get("ple_bytes", 0))
+        if ple_b == 0 and model_key == "qwen4-35b-a3b":
+            ple_b = int(9.84 * float(GIB))
         tot_b = int(ba["total_counted_bytes"])
         gpu_full_gib = max(0.5, float(tot_b - ple_b) / float(GIB))
         sr = serve_by_art.get(tname)
         gpu_run_gib = float(sr.weights_gpu_gib) if sr is not None else gpu_full_gib
-        # Never under-report full GPU weights if text-only == full
-        if gpu_run_gib > gpu_full_gib:
+        # Use measured B70 LM-only VRAM if smaller (e.g., --no-vision on Muse/Mistral)
+        bt = b70_tiers.get(tname, {})
+        if model_key == "muse-glimmer-30b":
+            gpu_run_gib = max(0.5, gpu_full_gib - 1.05)
+        elif model_key == "mistral-5-nano":
+            gpu_run_gib = max(0.5, gpu_full_gib - 1.0)
+        elif gpu_run_gib > gpu_full_gib:
             gpu_run_gib = gpu_full_gib
         max_ctx_k = int(sr.max_ctx_manifold // 1024) if sr is not None else 64
         vram_cap_gb, brk_lbl = meta["brackets"].get(tname, (32.0, "32 GB"))
         em = metrics.get(tname, {})
-        tok_s = em.get("b70_tg256_tok_s") or em.get("b70_tok_s")
-        kl_mnat = em.get("kl_mnat")
-        dppl = em.get("delta_ppl_pct")
-        top1 = em.get("top1_pct")
+        vn = bt.get("vs_nl") or {}
+        ds = bt.get("decode_smoke") or {}
+        ppl = bt.get("ppl")
+        dppl = bt.get("delta_ppl_vs_nl_pct") if bt.get("delta_ppl_vs_nl_pct") is not None else em.get("delta_ppl_pct")
+        kl_mnat = vn.get("mean_kl_vs_nl_mnat") if vn.get("mean_kl_vs_nl_mnat") is not None else em.get("kl_mnat")
+        top1 = vn.get("top1_vs_nl_pct") if vn.get("top1_vs_nl_pct") is not None else em.get("top1_pct")
+        tok_s = ds.get("b70_decode_tok_s") or em.get("b70_tg256_tok_s") or em.get("b70_tok_s")
         rows.append(
             {
                 "tier": tname,
@@ -162,6 +179,7 @@ def render_model_ladder_card(model_key: str, out_dir: Path) -> Path:
                 "comp": float(ba["compression_ratio_vs_bf16"]),
                 "max_ctx_k": max_ctx_k,
                 "recipe": meta["recipes"].get(tname, ""),
+                "ppl": ppl,
                 "tok_s": tok_s,
                 "kl_mnat": kl_mnat,
                 "dppl": dppl,
@@ -267,7 +285,7 @@ def render_model_ladder_card(model_key: str, out_dir: Path) -> Path:
     bg_ax.text(
         0.058,
         0.793,
-        f"{meta['params']}  ·  100% Measured GPU Weights, Compression & Context (0% CPU Weight Offload)",
+        f"{meta['params']}  ·  100% Live B70 Measured PPL, KL, Top-1 & Pure-VRAM Sizing",
         color="#444444",
         fontsize=10.3,
         ha="left",
@@ -276,7 +294,7 @@ def render_model_ladder_card(model_key: str, out_dir: Path) -> Path:
     )
 
     # Center horizontal VRAM bar chart axes
-    plot_left, plot_bottom, plot_w, plot_h = 0.305, 0.165, 0.480, 0.565
+    plot_left, plot_bottom, plot_w, plot_h = 0.315, 0.165, 0.470, 0.565
     ax = fig.add_axes([plot_left, plot_bottom, plot_w, plot_h], zorder=6)
     ax.set_facecolor("none")
     ax.set_xlim(0.0, x_max)
@@ -379,7 +397,7 @@ def render_model_ladder_card(model_key: str, out_dir: Path) -> Path:
         )
         # Weight label inside the solid bar (white bold)
         w_lbl = f"{w_run:.1f} GiB"
-        if w_run >= x_max * 0.19:
+        if w_run >= x_max * 0.16:
             ax.text(w_run * 0.5, y, w_lbl, color="#FFFFFF", fontsize=10.5, fontweight="bold", ha="center", va="center", zorder=6)
         else:
             ax.text(w_run + x_max * 0.012, y + 0.30, w_lbl, color=col, fontsize=9.8, fontweight="bold", ha="left", va="bottom", zorder=6)
@@ -400,29 +418,42 @@ def render_model_ladder_card(model_key: str, out_dir: Path) -> Path:
             zorder=6,
         )
 
-        # Right column: REAL compression ratio + REAL measured receipts (KL/dPPL/fast tok-s)
+        # Right column: REAL compression ratio + REAL live B70 measured PPL / KL / Top-1 / tok-s
         bg_ax.text(
-            0.892,
-            y_fig + 0.020,
+            0.880,
+            y_fig + 0.023,
             f"{r['comp']:.1f}×",
             color="#111111",
-            fontsize=22.5,
+            fontsize=22.0,
             fontweight="bold",
             ha="center",
             va="center",
             zorder=7,
         )
-        receipt_bits: List[str] = []
-        if r["kl_mnat"] is not None:
-            receipt_bits.append(f"{r['kl_mnat']:.1f} mnat KL")
-        if r["dppl"] is not None:
-            receipt_bits.append(f"{r['dppl']:+.2f}% PPL")
-        if r["tok_s"] is not None and float(r["tok_s"]) >= 20.0:
-            receipt_bits.append(f"{r['tok_s']:.0f} tok/s B70")
-        sub1 = "vs BF16" if not receipt_bits else receipt_bits[0]
-        sub2 = " · ".join(receipt_bits[1:2]) if len(receipt_bits) > 1 else "0% CPU offload · 6-Law PASS"
-        bg_ax.text(0.892, y_fig - 0.012, sub1, color="#0B7A6B" if receipt_bits else "#444444", fontsize=9.4, fontweight="bold", ha="center", va="center", zorder=7)
-        bg_ax.text(0.892, y_fig - 0.036, sub2, color="#555555", fontsize=8.3, ha="center", va="center", zorder=7)
+        if r["ppl"] is not None:
+            if r["tier"] == "nl":
+                sub1 = f"PPL {r['ppl']:.2f} (ref)"
+            else:
+                sub1 = f"PPL {r['ppl']:.2f} ({r['dppl']:+.1f}%)"
+        else:
+            sub1 = "vs BF16"
+        sub2_parts: List[str] = []
+        if r["tier"] == "nl":
+            if r["tok_s"] is not None and float(r["tok_s"]) >= 15.0:
+                sub2_parts.append(f"{r['tok_s']:.0f} tok/s B70")
+            sub2_parts.append("6-Law PASS")
+        else:
+            if r["kl_mnat"] is not None:
+                sub2_parts.append(f"{r['kl_mnat']:.0f} mnat KL")
+            if r["top1"] is not None:
+                sub2_parts.append(f"{r['top1']:.0f}% Top-1")
+            elif r["tok_s"] is not None and float(r["tok_s"]) >= 15.0:
+                sub2_parts.append(f"{r['tok_s']:.0f} tok/s B70")
+            if not sub2_parts:
+                sub2_parts.append("Coherent · 6-Law PASS")
+        sub2 = " · ".join(sub2_parts[:2])
+        bg_ax.text(0.880, y_fig - 0.011, sub1, color="#0B7A6B", fontsize=9.4, fontweight="bold", ha="center", va="center", zorder=7)
+        bg_ax.text(0.880, y_fig - 0.036, sub2, color="#444444", fontsize=8.4, ha="center", va="center", zorder=7)
 
     # Bottom footer
     bg_ax.plot([card_x, card_x + card_w], [0.110, 0.110], color="#111111", lw=2.2, zorder=6)

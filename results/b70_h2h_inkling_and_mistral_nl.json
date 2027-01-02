@@ -1,0 +1,156 @@
+{
+  "models": {
+    "inkling-2-mini": {
+      "candidates": {
+        "exl3_sage_4.09bpw": {
+          "error": "xe-serve eval-prefill-logits failed (rc=1):\n[L0] Device 0: Intel(R) Arc(TM) Pro B70 Graphics (pci=0xe223, ip=20.2.0, arch=bmg_g31, VRAM=30.30 GiB)\n[L0] Device 0: Hint: Level Zero reports ~95% of VRAM (Intel compute-runtime < 26.44). Upgrade intel-compute-runtime >= 26.44.40734.8 to recover ~0.96 GiB.\n[L0] Device 0: uncompressed policy=peer, compression-hints extension=yes\n\nError: Fail-closed: Inkling2 EXL3 checkpoint missing quantization_config.json with 'mul1' tensor_storage\n",
+          "ok": false,
+          "repo": "r0b0tlab/Inkling-2-Mini-EXL3-4.09bpw-SAGE-REXL3"
+        },
+        "exl3_sc_5.10bpw": {
+          "error": "xe-serve eval-prefill-logits failed (rc=1):\n[L0] Device 0: Intel(R) Arc(TM) Pro B70 Graphics (pci=0xe223, ip=20.2.0, arch=bmg_g31, VRAM=30.30 GiB)\n[L0] Device 0: Hint: Level Zero reports ~95% of VRAM (Intel compute-runtime < 26.44). Upgrade intel-compute-runtime >= 26.44.40734.8 to recover ~0.96 GiB.\n[L0] Device 0: uncompressed policy=peer, compression-hints extension=yes\n\nError: zeKernelCreate failed for exl3_mul1_dense_dec_sk_b2 (ze_result_t=0x78000011)\n",
+          "ok": false,
+          "repo": "turboderp/Inkling-2-Mini-exl3"
+        },
+        "frank_nl": {
+          "decode_smoke": {
+            "b70_decode_tok_s": 72.32,
+            "coherent": true,
+            "decode_wall_s": 197.26,
+            "ok": true,
+            "sample_head": "if n < 2:\n        return False\n    for i in range(2, int(n**0.5) + 1):\n        if n % i == 0:"
+          },
+          "delta_ppl_vs_official_pct": 0.37,
+          "eval_meta": {
+            "eval_logits_s": 2.19,
+            "eval_wall_s": 263.24,
+            "vram_weights_gib": null
+          },
+          "ok": true,
+          "ppl": 5.0553,
+          "repo": "darioooooo0o/Inkling-2-Mini-Frank",
+          "revision": "main",
+          "subfolder": "nl",
+          "tail1": 12.0205,
+          "tail5": 9.2308,
+          "vs_official": {
+            "confident_flips_1nat_pct": 0.0,
+            "mean_jsd_vs_nl_mnat": 1.645,
+            "mean_kl_vs_nl_mnat": 6.718,
+            "mean_tv_vs_nl": 0.02813,
+            "median_kl_vs_nl_mnat": 2.245,
+            "p99_kl_vs_nl_mnat": 50.369,
+            "top1_vs_nl_pct": 97.266,
+            "top5_vs_nl_pct": 100.0
+          },
+          "weight_files_gib": 16.293
+        },
+        "official_modelopt": {
+          "decode_smoke": {
+            "b70_decode_tok_s": 70.71,
+            "coherent": true,
+            "decode_wall_s": 65.54,
+            "ok": true,
+            "sample_head": "if n < 2:\n        return False\n    for i in range(2, int(n**0.5) + 1):\n        if n % i == 0:"
+          },
+          "delta_ppl_vs_official_pct": 0.0,
+          "eval_meta": {
+            "eval_logits_s": 2.45,
+            "eval_wall_s": 61.42,
+            "vram_weights_gib": null
+          },
+          "ok": true,
+          "ppl": 5.0366,
+          "repo": "thinkingmachines/Inkling-2-Mini",
+          "revision": null,
+          "subfolder": null,
+          "tail1": 11.9706,
+          "tail5": 9.2786,
+          "vs_official": {
+            "confident_flips_1nat_pct": 0.0,
+            "mean_kl_vs_nl_mnat": 0.0,
+            "top1_vs_nl_pct": 100.0,
+            "top5_vs_nl_pct": 100.0
+          },
+          "weight_files_gib": 18.777
+        }
+      },
+      "probe_l": 128,
+      "probe_s": 4
+    },
+    "mistral-5-nano": {
+      "candidates": {
+        "exl3_sc_4.12bpw": {
+          "error": "xe-serve eval-prefill-logits failed (rc=1):\n[L0] Device 0: Intel(R) Arc(TM) Pro B70 Graphics (pci=0xe223, ip=20.2.0, arch=bmg_g31, VRAM=30.30 GiB)\n[L0] Device 0: Hint: Level Zero reports ~95% of VRAM (Intel compute-runtime < 26.44). Upgrade intel-compute-runtime >= 26.44.40734.8 to recover ~0.96 GiB.\n[L0] Device 0: uncompressed policy=peer, compression-hints extension=yes\n\n[hw-policy] --moe-cpu-cold auto -> pcie-bcs (auto keeps PCIe BCS: format 'exl3-mul1' has no CPU-cold path in the NemoChonk engine)\nError: No compatible AOT (.bin) or SPIR-V (.spv) kernel module found for nemochonk_exl3_ops i",
+          "ok": false,
+          "repo": "turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3",
+          "revision": "sc_4.12bpw"
+        },
+        "frank_nl": {
+          "decode_smoke": {
+            "b70_decode_tok_s": 4.98,
+            "coherent": true,
+            "decode_wall_s": 361.44,
+            "ok": true,
+            "sample_head": "if n < 2:\n        return False\n    for i in range(2, int(n**0.5) + 1):\n        if n % i == 0:\n            return False\n    return True\n```"
+          },
+          "delta_ppl_vs_official_pct": 1.65,
+          "eval_meta": {
+            "eval_logits_s": 42.73,
+            "eval_wall_s": 378.53,
+            "vram_weights_gib": 4.25
+          },
+          "ok": true,
+          "ppl": 12.1951,
+          "repo": "darioooooo0o/Mistral-5-Nano-Frank",
+          "revision": "main",
+          "subfolder": "nl",
+          "tail1": 12.8664,
+          "tail5": 11.0546,
+          "vs_official": {
+            "confident_flips_1nat_pct": 0.0,
+            "mean_jsd_vs_nl_mnat": 6.38,
+            "mean_kl_vs_nl_mnat": 26.018,
+            "mean_tv_vs_nl": 0.06715,
+            "median_kl_vs_nl_mnat": 17.747,
+            "p99_kl_vs_nl_mnat": 127.731,
+            "top1_vs_nl_pct": 92.969,
+            "top5_vs_nl_pct": 100.0
+          },
+          "weight_files_gib": 58.681
+        },
+        "official_mxfp4": {
+          "decode_smoke": {
+            "b70_decode_tok_s": 4.53,
+            "coherent": true,
+            "decode_wall_s": 33.17,
+            "ok": true,
+            "sample_head": "if n < 2:\n        return False\n    for i in range(2, int(n**0.5) + 1):\n        if n % i == 0:\n            return False\n    return True\n```"
+          },
+          "delta_ppl_vs_official_pct": 0.0,
+          "eval_meta": {
+            "eval_logits_s": 42.32,
+            "eval_wall_s": 62.56,
+            "vram_weights_gib": 4.25
+          },
+          "ok": true,
+          "ppl": 11.9973,
+          "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+          "revision": "main",
+          "subfolder": null,
+          "tail1": 12.4591,
+          "tail5": 10.8671,
+          "vs_official": {
+            "confident_flips_1nat_pct": 0.0,
+            "mean_kl_vs_nl_mnat": 0.0,
+            "top1_vs_nl_pct": 100.0,
+            "top5_vs_nl_pct": 100.0
+          },
+          "weight_files_gib": 58.944
+        }
+      },
+      "probe_l": 64,
+      "probe_s": 4
+    }
+  }
+}

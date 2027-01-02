@@ -31,7 +31,13 @@ from .laws import (
     assert_finite_weight,
     validate_law_6_verify_consistency,
 )
-from .mode_c import _MIXED_RADIX_TABLE, ModeCSlabTensor, dequantize_mode_c
+from .mode_c import (
+    _MIXED_RADIX_TABLE,
+    MODE_C_V2_SPECS,
+    ModeCSlabTensor,
+    dequantize_mode_c,
+    is_mode_c_v2,
+)
 from .mode_m import MXTensor, apply_block_u32, dequantize_mx
 from .mode_n import INT4Uint4b8Tensor, NVFP4Tensor, dequantize_int4_uint4b8, dequantize_nvfp4
 
@@ -928,6 +934,354 @@ if HAVE_TRITON:
             b_val = tl.load(bias_ptr + out_cols, mask=mask_n, other=0.0).to(tl.float32)
             acc = acc + b_val
         tl.store(out_ptr + pid_m * stride_om + out_cols * stride_on, acc, mask=mask_n)
+
+    @triton.jit
+    def _mode_c_v2_h32_transform_kernel(
+        x_ptr,
+        out_ptr,
+        stride_xm,
+        stride_xk,
+        stride_om,
+        stride_ok,
+        BLOCK_B: tl.constexpr,
+    ):
+        """Row-independent SplitMix32 sign + 5-stage H_32 Walsh-Hadamard transform (bit-exact with mode_c_v2_h32_signs)."""
+        pid_m = tl.program_id(0)
+        pid_g = tl.program_id(1)
+        b_offs = pid_g * BLOCK_B + tl.arange(0, BLOCK_B)
+        k_idx = b_offs[:, None] * 32 + tl.arange(0, 32)[None, :]
+
+        x_val = tl.load(x_ptr + pid_m * stride_xm + k_idx * stride_xk).to(tl.float32)
+        ku = k_idx.to(tl.uint32)
+        c0 = tl.full((BLOCK_B, 32), 0x9E3779B9, dtype=tl.uint32)
+        c1 = tl.full((BLOCK_B, 32), 0x85EBCA6B, dtype=tl.uint32)
+        c2 = tl.full((BLOCK_B, 32), 0xC2B2AE35, dtype=tl.uint32)
+        z = (ku ^ c0) * c1
+        z = (z ^ (z >> 13)) * c2
+        z = z ^ (z >> 16)
+        sign = tl.where((z & 1) != 0, -1.0, 1.0)
+        y = x_val * sign
+
+        a0, b0 = tl.split(tl.reshape(y, (BLOCK_B, 16, 2)))
+        y = tl.reshape(tl.join(a0 + b0, a0 - b0), (BLOCK_B, 32))
+
+        a1, b1 = tl.split(tl.permute(tl.reshape(y, (BLOCK_B, 8, 2, 2)), (0, 1, 3, 2)))
+        y = tl.reshape(tl.permute(tl.join(a1 + b1, a1 - b1), (0, 1, 3, 2)), (BLOCK_B, 32))
+
+        a2, b2 = tl.split(tl.permute(tl.reshape(y, (BLOCK_B, 4, 2, 4)), (0, 1, 3, 2)))
+        y = tl.reshape(tl.permute(tl.join(a2 + b2, a2 - b2), (0, 1, 3, 2)), (BLOCK_B, 32))
+
+        a3, b3 = tl.split(tl.permute(tl.reshape(y, (BLOCK_B, 2, 2, 8)), (0, 1, 3, 2)))
+        y = tl.reshape(tl.permute(tl.join(a3 + b3, a3 - b3), (0, 1, 3, 2)), (BLOCK_B, 32))
+
+        a4, b4 = tl.split(tl.permute(tl.reshape(y, (BLOCK_B, 2, 16)), (0, 2, 1)))
+        y = tl.reshape(tl.permute(tl.join(a4 + b4, a4 - b4), (0, 2, 1)), (BLOCK_B, 32))
+
+        y = y * 0.1767766952966369
+        tl.store(out_ptr + pid_m * stride_om + k_idx * stride_ok, y)
+
+    @triton.jit
+    def _decode_mc_v2_2b(c):
+        sgn = tl.where(c < 2, -1.0, 1.0)
+        mag = tl.where((c == 0) | (c == 3), 1.5104, 0.4528)
+        return sgn * mag
+
+    @triton.jit
+    def _decode_mc_v2_3b(c):
+        sym = tl.where(c < 4, 3 - c, c - 4)
+        sgn = tl.where(c < 4, -1.0, 1.0)
+        mag = tl.where(
+            sym == 0,
+            0.2451,
+            tl.where(sym == 1, 0.7560, tl.where(sym == 2, 1.3440, 2.1520)),
+        )
+        return sgn * mag
+
+    @triton.jit
+    def _mc_v2_row_dot(
+        x_row_ptr,
+        slab_base_ptr,
+        offs_n,
+        mask_n,
+        K,
+        stride_xk,
+        BITS_CODE: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
+        BLOCK_BYTES: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        """Compute FP32 dot product for [BLOCK_N] rows of a Mode-C v2 slab against rotated x_row."""
+        n_grp = K // GROUP_SIZE
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+
+        for g in range(0, n_grp):
+            blk_base = (offs_n.to(tl.int64) * n_grp + g) * BLOCK_BYTES
+            u8_sc = tl.load(slab_base_ptr + blk_base, mask=mask_n, other=0).to(tl.int32)
+            grp_sc = _decode_ue4m3_triton(u8_sc)
+            k_base = g * GROUP_SIZE
+
+            if BITS_CODE == 2:
+                STEP_B: tl.constexpr = GROUP_SIZE // 4
+                offs_b = tl.arange(0, STEP_B)
+                raw = tl.load(
+                    slab_base_ptr + blk_base[:, None] + 1 + offs_b[None, :],
+                    mask=mask_n[:, None],
+                    other=0,
+                ).to(tl.int32)
+                x_g = tl.load(x_row_ptr + (k_base + tl.arange(0, GROUP_SIZE)) * stride_xk).to(tl.float32)
+                x02, x13 = tl.split(tl.reshape(x_g, (GROUP_SIZE // 2, 2)))
+                x0, x2 = tl.split(tl.reshape(x02, (STEP_B, 2)))
+                x1, x3 = tl.split(tl.reshape(x13, (STEP_B, 2)))
+                g_dot = tl.sum(
+                    _decode_mc_v2_2b(raw & 3) * x0[None, :]
+                    + _decode_mc_v2_2b((raw >> 2) & 3) * x1[None, :]
+                    + _decode_mc_v2_2b((raw >> 4) & 3) * x2[None, :]
+                    + _decode_mc_v2_2b((raw >> 6) & 3) * x3[None, :],
+                    axis=1,
+                )
+                acc += g_dot * grp_sc
+            elif BITS_CODE == 3:
+                NUM_T: tl.constexpr = GROUP_SIZE // 8
+                offs_t = tl.arange(0, NUM_T)
+                t_off = blk_base[:, None] + 1 + offs_t[None, :] * 3
+                b0 = tl.load(slab_base_ptr + t_off + 0, mask=mask_n[:, None], other=0).to(tl.int32)
+                b1 = tl.load(slab_base_ptr + t_off + 1, mask=mask_n[:, None], other=0).to(tl.int32)
+                b2 = tl.load(slab_base_ptr + t_off + 2, mask=mask_n[:, None], other=0).to(tl.int32)
+                w24 = b0 | (b1 << 8) | (b2 << 16)
+                x_g = tl.load(x_row_ptr + (k_base + tl.arange(0, GROUP_SIZE)) * stride_xk).to(tl.float32)
+                xe, xo = tl.split(tl.reshape(x_g, (GROUP_SIZE // 2, 2)))
+                x04, x26 = tl.split(tl.reshape(xe, (GROUP_SIZE // 4, 2)))
+                x15, x37 = tl.split(tl.reshape(xo, (GROUP_SIZE // 4, 2)))
+                x0, x4 = tl.split(tl.reshape(x04, (NUM_T, 2)))
+                x2, x6 = tl.split(tl.reshape(x26, (NUM_T, 2)))
+                x1, x5 = tl.split(tl.reshape(x15, (NUM_T, 2)))
+                x3, x7 = tl.split(tl.reshape(x37, (NUM_T, 2)))
+                g_dot = tl.sum(
+                    _decode_mc_v2_3b(w24 & 7) * x0[None, :]
+                    + _decode_mc_v2_3b((w24 >> 3) & 7) * x1[None, :]
+                    + _decode_mc_v2_3b((w24 >> 6) & 7) * x2[None, :]
+                    + _decode_mc_v2_3b((w24 >> 9) & 7) * x3[None, :]
+                    + _decode_mc_v2_3b((w24 >> 12) & 7) * x4[None, :]
+                    + _decode_mc_v2_3b((w24 >> 15) & 7) * x5[None, :]
+                    + _decode_mc_v2_3b((w24 >> 18) & 7) * x6[None, :]
+                    + _decode_mc_v2_3b((w24 >> 21) & 7) * x7[None, :],
+                    axis=1,
+                )
+                acc += g_dot * grp_sc
+            else:
+                # 1.58-bit ternary (G=64): 12 bytes x 5 trits + 1 byte x 4 trits, zero integer division
+                g_dot = tl.zeros((BLOCK_N,), dtype=tl.float32)
+                for bi in tl.static_range(12):
+                    bv = tl.load(slab_base_ptr + blk_base + (1 + bi), mask=mask_n, other=0).to(tl.int32)
+                    k0 = k_base + bi * 5
+                    q0 = (bv * 171) >> 9
+                    t0 = bv - q0 * 3
+                    g_dot += (t0.to(tl.float32) - 1.0) * tl.load(x_row_ptr + (k0 + 0) * stride_xk).to(tl.float32)
+                    q1 = (q0 * 171) >> 9
+                    t1 = q0 - q1 * 3
+                    g_dot += (t1.to(tl.float32) - 1.0) * tl.load(x_row_ptr + (k0 + 1) * stride_xk).to(tl.float32)
+                    q2 = (q1 * 171) >> 9
+                    t2 = q1 - q2 * 3
+                    g_dot += (t2.to(tl.float32) - 1.0) * tl.load(x_row_ptr + (k0 + 2) * stride_xk).to(tl.float32)
+                    q3 = (q2 * 171) >> 9
+                    t3 = q2 - q3 * 3
+                    g_dot += (t3.to(tl.float32) - 1.0) * tl.load(x_row_ptr + (k0 + 3) * stride_xk).to(tl.float32)
+                    t4 = q3 - ((q3 * 171) >> 9) * 3
+                    g_dot += (t4.to(tl.float32) - 1.0) * tl.load(x_row_ptr + (k0 + 4) * stride_xk).to(tl.float32)
+                bt = tl.load(slab_base_ptr + blk_base + 13, mask=mask_n, other=0).to(tl.int32)
+                q0 = (bt * 171) >> 9
+                t0 = bt - q0 * 3
+                g_dot += (t0.to(tl.float32) - 1.0) * tl.load(x_row_ptr + (k_base + 60) * stride_xk).to(tl.float32)
+                q1 = (q0 * 171) >> 9
+                t1 = q0 - q1 * 3
+                g_dot += (t1.to(tl.float32) - 1.0) * tl.load(x_row_ptr + (k_base + 61) * stride_xk).to(tl.float32)
+                q2 = (q1 * 171) >> 9
+                t2 = q1 - q2 * 3
+                g_dot += (t2.to(tl.float32) - 1.0) * tl.load(x_row_ptr + (k_base + 62) * stride_xk).to(tl.float32)
+                t3 = q2 - ((q2 * 171) >> 9) * 3
+                g_dot += (t3.to(tl.float32) - 1.0) * tl.load(x_row_ptr + (k_base + 63) * stride_xk).to(tl.float32)
+                acc += g_dot * (grp_sc * 1.2240)
+        return acc
+
+    @triton.jit
+    def _mode_c_v2_gemv_kernel(
+        x_rot_ptr,
+        slab_ptr,
+        row_scales_ptr,
+        bias_ptr,
+        dest_idx_ptr,
+        out_ptr,
+        N,
+        K,
+        stride_xm,
+        stride_xk,
+        stride_om,
+        stride_on,
+        BITS_CODE: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
+        BLOCK_BYTES: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        HAS_DEST_IDX: tl.constexpr,
+    ):
+        """Row-independent Law-6 exact Mode-C v2 (H_32 + Inline UE4M3 + Lloyd-Max) GEMV."""
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < N
+
+        x_row_ptr = x_rot_ptr + pid_m * stride_xm
+        acc = _mc_v2_row_dot(
+            x_row_ptr,
+            slab_ptr,
+            offs_n,
+            mask_n,
+            K,
+            stride_xk,
+            BITS_CODE=BITS_CODE,
+            GROUP_SIZE=GROUP_SIZE,
+            BLOCK_BYTES=BLOCK_BYTES,
+            BLOCK_N=BLOCK_N,
+        )
+        r_scale = tl.load(row_scales_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+        acc = acc * (r_scale * (1.0 / 448.0))
+
+        if HAS_DEST_IDX:
+            out_cols = tl.load(dest_idx_ptr + offs_n, mask=mask_n, other=0).to(tl.int64)
+        else:
+            out_cols = offs_n.to(tl.int64)
+        if HAS_BIAS:
+            b_val = tl.load(bias_ptr + out_cols, mask=mask_n, other=0.0).to(tl.float32)
+            acc = acc + b_val
+        tl.store(out_ptr + pid_m.to(tl.int64) * stride_om + out_cols * stride_on, acc, mask=mask_n)
+
+    @triton.jit
+    def _mode_c_v2_moe_w13_swiglu_kernel(
+        x_rot_ptr,
+        w13_slab_ptr,
+        w13_scales_ptr,
+        topk_ids_ptr,
+        topk_weights_ptr,
+        expert_map_ptr,
+        inter_ptr,
+        num_experts,
+        inter_size,
+        K,
+        slab_stride_bytes,
+        emap_len,
+        stride_xm,
+        stride_xk,
+        stride_se,
+        stride_sn,
+        stride_im,
+        stride_in,
+        TOP_K: tl.constexpr,
+        BITS_CODE: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
+        BLOCK_BYTES: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        APPLY_WEIGHT_ON_INPUT: tl.constexpr,
+        HAS_EXPERT_MAP: tl.constexpr,
+    ):
+        """Fused Mode-C v2 3D MoE W13 (gate+up) + SwiGLU kernel (100% CUDA-graph safe)."""
+        route_idx = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        m_idx = route_idx // TOP_K
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < inter_size
+
+        raw_eid = tl.load(topk_ids_ptr + route_idx).to(tl.int32)
+        if HAS_EXPERT_MAP:
+            valid_raw = (raw_eid >= 0) & (raw_eid < emap_len)
+            eid = tl.load(expert_map_ptr + tl.where(valid_raw, raw_eid, 0)).to(tl.int32)
+            eid = tl.where(valid_raw, eid, -1)
+        else:
+            eid = raw_eid
+        valid_e = (eid >= 0) & (eid < num_experts)
+        if not valid_e:
+            tl.store(inter_ptr + route_idx * stride_im + offs_n * stride_in, 0.0, mask=mask_n)
+            return
+
+        slab_e = w13_slab_ptr + eid.to(tl.int64) * slab_stride_bytes
+        x_row_ptr = x_rot_ptr + m_idx * stride_xm
+        acc_g = _mc_v2_row_dot(
+            x_row_ptr, slab_e, offs_n, mask_n, K, stride_xk,
+            BITS_CODE=BITS_CODE, GROUP_SIZE=GROUP_SIZE, BLOCK_BYTES=BLOCK_BYTES, BLOCK_N=BLOCK_N,
+        )
+        acc_u = _mc_v2_row_dot(
+            x_row_ptr, slab_e, offs_n + inter_size, mask_n, K, stride_xk,
+            BITS_CODE=BITS_CODE, GROUP_SIZE=GROUP_SIZE, BLOCK_BYTES=BLOCK_BYTES, BLOCK_N=BLOCK_N,
+        )
+        sc_g = tl.load(w13_scales_ptr + eid * stride_se + offs_n * stride_sn, mask=mask_n, other=0.0).to(tl.float32)
+        sc_u = tl.load(w13_scales_ptr + eid * stride_se + (offs_n + inter_size) * stride_sn, mask=mask_n, other=0.0).to(tl.float32)
+        g_val = acc_g * (sc_g * (1.0 / 448.0))
+        u_val = acc_u * (sc_u * (1.0 / 448.0))
+        if APPLY_WEIGHT_ON_INPUT:
+            rw = tl.load(topk_weights_ptr + route_idx).to(tl.float32)
+            g_val = g_val * rw
+            u_val = u_val * rw
+        y = (g_val * tl.sigmoid(g_val)) * u_val
+        tl.store(inter_ptr + route_idx * stride_im + offs_n * stride_in, y, mask=mask_n)
+
+    @triton.jit
+    def _mode_c_v2_moe_w2_reduce_kernel(
+        inter_rot_ptr,
+        w2_slab_ptr,
+        w2_scales_ptr,
+        topk_ids_ptr,
+        topk_weights_ptr,
+        expert_map_ptr,
+        out_ptr,
+        num_experts,
+        hidden_size,
+        K,
+        slab_stride_bytes,
+        emap_len,
+        stride_im,
+        stride_ik,
+        stride_se,
+        stride_sn,
+        stride_om,
+        stride_on,
+        TOP_K: tl.constexpr,
+        BITS_CODE: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
+        BLOCK_BYTES: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        APPLY_WEIGHT_ON_INPUT: tl.constexpr,
+        HAS_EXPERT_MAP: tl.constexpr,
+    ):
+        """Fused Mode-C v2 3D MoE W2 + deterministic FP32 top-k weighted reduction."""
+        m_idx = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = offs_n < hidden_size
+
+        acc_out = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        for tk in range(0, TOP_K):
+            route_idx = m_idx * TOP_K + tk
+            raw_eid = tl.load(topk_ids_ptr + route_idx).to(tl.int32)
+            if HAS_EXPERT_MAP:
+                valid_raw = (raw_eid >= 0) & (raw_eid < emap_len)
+                eid = tl.load(expert_map_ptr + tl.where(valid_raw, raw_eid, 0)).to(tl.int32)
+                eid = tl.where(valid_raw, eid, -1)
+            else:
+                eid = raw_eid
+            valid_e = (eid >= 0) & (eid < num_experts)
+            if valid_e:
+                slab_e = w2_slab_ptr + eid.to(tl.int64) * slab_stride_bytes
+                x_row_ptr = inter_rot_ptr + route_idx * stride_im
+                dot_e = _mc_v2_row_dot(
+                    x_row_ptr, slab_e, offs_n, mask_n, K, stride_ik,
+                    BITS_CODE=BITS_CODE, GROUP_SIZE=GROUP_SIZE, BLOCK_BYTES=BLOCK_BYTES, BLOCK_N=BLOCK_N,
+                )
+                sc_e = tl.load(w2_scales_ptr + eid * stride_se + offs_n * stride_sn, mask=mask_n, other=0.0).to(tl.float32)
+                val_e = dot_e * (sc_e * (1.0 / 448.0))
+                if not APPLY_WEIGHT_ON_INPUT:
+                    rw = tl.load(topk_weights_ptr + route_idx).to(tl.float32)
+                    val_e = val_e * rw
+                acc_out += val_e
+        tl.store(out_ptr + m_idx * stride_om + offs_n * stride_on, acc_out, mask=mask_n)
 
     @triton.jit
     def _mode_c_n24_gemv_kernel(
@@ -3394,6 +3748,37 @@ def _get_mode_c_horner_lut(radix: int, device: torch.device) -> torch.Tensor:
     return lut
 
 
+def fast_mode_c_v2_h32(x2d: torch.Tensor) -> torch.Tensor:
+    """Zero-sync GPU-native SplitMix32 sign + block-local H_32 transform for Mode-C v2 activations."""
+    m, k = int(x2d.shape[0]), int(x2d.shape[1])
+    if not x2d.is_contiguous():
+        x2d = x2d.contiguous()
+    out = torch.empty((m, k), device=x2d.device, dtype=torch.float32)
+    if m == 0 or k == 0:
+        return out
+    n_blk = k // 32
+    block_b = 4 if (n_blk % 4 == 0) else (2 if (n_blk % 2 == 0) else 1)
+    grid = (m, n_blk // block_b)
+    _mode_c_v2_h32_transform_kernel[grid](
+        x2d,
+        out,
+        x2d.stride(0),
+        x2d.stride(1),
+        out.stride(0),
+        out.stride(1),
+        BLOCK_B=block_b,
+        num_warps=4,
+    )
+    return out
+
+
+def _mode_c_v2_kernel_consts(n16: int) -> Tuple[int, int, int]:
+    spec = MODE_C_V2_SPECS[int(n16)]
+    bits_f = float(spec["bits"])
+    bits_code = 158 if bits_f == 1.58 else int(round(bits_f))
+    return bits_code, int(spec["group_size"]), int(spec["block_bytes"])
+
+
 def fast_mode_c_gemv(
     x2d: torch.Tensor,
     slab_payload: torch.Tensor,
@@ -3405,7 +3790,7 @@ def fast_mode_c_gemv(
     out: Optional[torch.Tensor] = None,
     dest_idx: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Zero-sync, CUDA-graph-safe fused Mode-C 0x3600 GEMV/GEMM (coalesced-K LUT + Tensor-Core dot)."""
+    """Zero-sync, CUDA-graph-safe fused Mode-C 0x3600 GEMV/GEMM (v1 coalesced-K LUT + v2 H_32 Lloyd-Max)."""
     m = x2d.shape[0]
     if out is None:
         out = torch.empty((m, n), device=x2d.device, dtype=x2d.dtype)
@@ -3417,6 +3802,35 @@ def fast_mode_c_gemv(
     d_ptr = dest_idx if has_dest else _get_dummy_tensor(x2d.device, torch.int64)
     slab_1d = slab_payload[0] if slab_payload.ndim == 2 else slab_payload
     scales_1d = row_scales[0] if row_scales.ndim == 2 else row_scales
+
+    if is_mode_c_v2(n16):
+        bits_code, gs, bbytes = _mode_c_v2_kernel_consts(n16)
+        x_rot = fast_mode_c_v2_h32(x2d)
+        block_n = 16 if (bits_code == 158 or n < 8192) else 32
+        grid_v2 = (m, (n + block_n - 1) // block_n)
+        _mode_c_v2_gemv_kernel[grid_v2](
+            x_rot,
+            slab_1d,
+            scales_1d,
+            b_ptr,
+            d_ptr,
+            out,
+            n,
+            k,
+            x_rot.stride(0),
+            x_rot.stride(1),
+            out.stride(0),
+            out.stride(1),
+            BITS_CODE=bits_code,
+            GROUP_SIZE=gs,
+            BLOCK_BYTES=bbytes,
+            BLOCK_N=block_n,
+            HAS_BIAS=has_bias,
+            HAS_DEST_IDX=has_dest,
+            num_warps=4,
+        )
+        return out
+
     n8 = int(n16) // 2
     r_tuple = _MIXED_RADIX_TABLE[n8]
 
@@ -3594,10 +4008,11 @@ def fast_mode_c_moe(
 
     block_n1 = 16 if inter_size <= 4096 else 32
     grid1 = (m * top_k, (inter_size + block_n1 - 1) // block_n1)
-    n8_13 = int(n16_13) // 2
-    if n8_13 == 24:
-        _mode_c_moe_w13_swiglu_n24_kernel[grid1](
-            x2d,
+    if is_mode_c_v2(n16_13):
+        bc13, gs13, bb13 = _mode_c_v2_kernel_consts(n16_13)
+        x_rot = fast_mode_c_v2_h32(x2d)
+        _mode_c_v2_moe_w13_swiglu_kernel[grid1](
+            x_rot,
             w13_slab,
             w13_scales,
             topk_ids,
@@ -3609,61 +4024,93 @@ def fast_mode_c_moe(
             hidden_size,
             int(w13_slab.stride(0)),
             emap_len,
-            x2d.stride(0),
-            x2d.stride(1),
+            x_rot.stride(0),
+            x_rot.stride(1),
             w13_scales.stride(0),
             w13_scales.stride(1),
             inter.stride(0),
             inter.stride(1),
             TOP_K=top_k,
+            BITS_CODE=bc13,
+            GROUP_SIZE=gs13,
+            BLOCK_BYTES=bb13,
             BLOCK_N=block_n1,
             APPLY_WEIGHT_ON_INPUT=bool(apply_router_weight_on_input),
             HAS_EXPERT_MAP=has_emap,
             num_warps=4,
         )
     else:
-        r0, r1, r2, r3, r4, r5, r6, r7 = _MIXED_RADIX_TABLE[n8_13]
-        _mode_c_moe_w13_swiglu_general_kernel[grid1](
-            x2d,
-            w13_slab,
-            w13_scales,
-            topk_ids,
-            topk_weights,
-            emap_ptr,
-            inter,
-            num_experts,
-            inter_size,
-            hidden_size,
-            int(w13_slab.stride(0)),
-            emap_len,
-            x2d.stride(0),
-            x2d.stride(1),
-            w13_scales.stride(0),
-            w13_scales.stride(1),
-            inter.stride(0),
-            inter.stride(1),
-            TOP_K=top_k,
-            N8=n8_13,
-            R0=r0,
-            R1=r1,
-            R2=r2,
-            R3=r3,
-            R4=r4,
-            R5=r5,
-            R6=r6,
-            R7=r7,
-            BLOCK_N=block_n1,
-            APPLY_WEIGHT_ON_INPUT=bool(apply_router_weight_on_input),
-            HAS_EXPERT_MAP=has_emap,
-            num_warps=4,
-        )
+        n8_13 = int(n16_13) // 2
+        if n8_13 == 24:
+            _mode_c_moe_w13_swiglu_n24_kernel[grid1](
+                x2d,
+                w13_slab,
+                w13_scales,
+                topk_ids,
+                topk_weights,
+                emap_ptr,
+                inter,
+                num_experts,
+                inter_size,
+                hidden_size,
+                int(w13_slab.stride(0)),
+                emap_len,
+                x2d.stride(0),
+                x2d.stride(1),
+                w13_scales.stride(0),
+                w13_scales.stride(1),
+                inter.stride(0),
+                inter.stride(1),
+                TOP_K=top_k,
+                BLOCK_N=block_n1,
+                APPLY_WEIGHT_ON_INPUT=bool(apply_router_weight_on_input),
+                HAS_EXPERT_MAP=has_emap,
+                num_warps=4,
+            )
+        else:
+            r0, r1, r2, r3, r4, r5, r6, r7 = _MIXED_RADIX_TABLE[n8_13]
+            _mode_c_moe_w13_swiglu_general_kernel[grid1](
+                x2d,
+                w13_slab,
+                w13_scales,
+                topk_ids,
+                topk_weights,
+                emap_ptr,
+                inter,
+                num_experts,
+                inter_size,
+                hidden_size,
+                int(w13_slab.stride(0)),
+                emap_len,
+                x2d.stride(0),
+                x2d.stride(1),
+                w13_scales.stride(0),
+                w13_scales.stride(1),
+                inter.stride(0),
+                inter.stride(1),
+                TOP_K=top_k,
+                N8=n8_13,
+                R0=r0,
+                R1=r1,
+                R2=r2,
+                R3=r3,
+                R4=r4,
+                R5=r5,
+                R6=r6,
+                R7=r7,
+                BLOCK_N=block_n1,
+                APPLY_WEIGHT_ON_INPUT=bool(apply_router_weight_on_input),
+                HAS_EXPERT_MAP=has_emap,
+                num_warps=4,
+            )
 
     block_n2 = 16 if hidden_size <= 4096 else 32
     grid2 = (m, (hidden_size + block_n2 - 1) // block_n2)
-    n8_2 = int(n16_2) // 2
-    if n8_2 == 24:
-        _mode_c_moe_w2_reduce_n24_kernel[grid2](
-            inter,
+    if is_mode_c_v2(n16_2):
+        bc2, gs2, bb2 = _mode_c_v2_kernel_consts(n16_2)
+        inter_rot = fast_mode_c_v2_h32(inter)
+        _mode_c_v2_moe_w2_reduce_kernel[grid2](
+            inter_rot,
             w2_slab,
             w2_scales,
             topk_ids,
@@ -3675,54 +4122,85 @@ def fast_mode_c_moe(
             inter_size,
             int(w2_slab.stride(0)),
             emap_len,
-            inter.stride(0),
-            inter.stride(1),
+            inter_rot.stride(0),
+            inter_rot.stride(1),
             w2_scales.stride(0),
             w2_scales.stride(1),
             out.stride(0),
             out.stride(1),
             TOP_K=top_k,
+            BITS_CODE=bc2,
+            GROUP_SIZE=gs2,
+            BLOCK_BYTES=bb2,
             BLOCK_N=block_n2,
             APPLY_WEIGHT_ON_INPUT=bool(apply_router_weight_on_input),
             HAS_EXPERT_MAP=has_emap,
             num_warps=4,
         )
     else:
-        r0, r1, r2, r3, r4, r5, r6, r7 = _MIXED_RADIX_TABLE[n8_2]
-        _mode_c_moe_w2_reduce_general_kernel[grid2](
-            inter,
-            w2_slab,
-            w2_scales,
-            topk_ids,
-            topk_weights,
-            emap_ptr,
-            out,
-            num_experts,
-            hidden_size,
-            inter_size,
-            int(w2_slab.stride(0)),
-            emap_len,
-            inter.stride(0),
-            inter.stride(1),
-            w2_scales.stride(0),
-            w2_scales.stride(1),
-            out.stride(0),
-            out.stride(1),
-            TOP_K=top_k,
-            N8=n8_2,
-            R0=r0,
-            R1=r1,
-            R2=r2,
-            R3=r3,
-            R4=r4,
-            R5=r5,
-            R6=r6,
-            R7=r7,
-            BLOCK_N=block_n2,
-            APPLY_WEIGHT_ON_INPUT=bool(apply_router_weight_on_input),
-            HAS_EXPERT_MAP=has_emap,
-            num_warps=4,
-        )
+        n8_2 = int(n16_2) // 2
+        if n8_2 == 24:
+            _mode_c_moe_w2_reduce_n24_kernel[grid2](
+                inter,
+                w2_slab,
+                w2_scales,
+                topk_ids,
+                topk_weights,
+                emap_ptr,
+                out,
+                num_experts,
+                hidden_size,
+                inter_size,
+                int(w2_slab.stride(0)),
+                emap_len,
+                inter.stride(0),
+                inter.stride(1),
+                w2_scales.stride(0),
+                w2_scales.stride(1),
+                out.stride(0),
+                out.stride(1),
+                TOP_K=top_k,
+                BLOCK_N=block_n2,
+                APPLY_WEIGHT_ON_INPUT=bool(apply_router_weight_on_input),
+                HAS_EXPERT_MAP=has_emap,
+                num_warps=4,
+            )
+        else:
+            r0, r1, r2, r3, r4, r5, r6, r7 = _MIXED_RADIX_TABLE[n8_2]
+            _mode_c_moe_w2_reduce_general_kernel[grid2](
+                inter,
+                w2_slab,
+                w2_scales,
+                topk_ids,
+                topk_weights,
+                emap_ptr,
+                out,
+                num_experts,
+                hidden_size,
+                inter_size,
+                int(w2_slab.stride(0)),
+                emap_len,
+                inter.stride(0),
+                inter.stride(1),
+                w2_scales.stride(0),
+                w2_scales.stride(1),
+                out.stride(0),
+                out.stride(1),
+                TOP_K=top_k,
+                N8=n8_2,
+                R0=r0,
+                R1=r1,
+                R2=r2,
+                R3=r3,
+                R4=r4,
+                R5=r5,
+                R6=r6,
+                R7=r7,
+                BLOCK_N=block_n2,
+                APPLY_WEIGHT_ON_INPUT=bool(apply_router_weight_on_input),
+                HAS_EXPERT_MAP=has_emap,
+                num_warps=4,
+            )
     return out
 
 

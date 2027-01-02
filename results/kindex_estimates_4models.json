@@ -49,7 +49,7 @@
         },
         "q2": {
           "model_slug": "qwen4-35b-a3b",
-          "effective_bpw": 3.2833,
+          "effective_bpw": 3.3709,
           "no_emb_gb": 12.023,
           "score": 71.35,
           "est_lo": 67.92,
@@ -68,7 +68,7 @@
         },
         "q2-xs": {
           "model_slug": "qwen4-35b-a3b",
-          "effective_bpw": 2.7981,
+          "effective_bpw": 2.9594,
           "no_emb_gb": 8.577,
           "score": 45.64,
           "est_lo": 43.08,
@@ -343,7 +343,7 @@
         },
         "compact": {
           "model_slug": "glimmer-1.5-30b",
-          "effective_bpw": 4.0541,
+          "effective_bpw": 4.6028,
           "no_emb_gb": 13.283,
           "score": 94.0,
           "est_lo": 90.65,
@@ -362,7 +362,7 @@
         },
         "q2": {
           "model_slug": "glimmer-1.5-30b",
-          "effective_bpw": 3.2793,
+          "effective_bpw": 3.184,
           "no_emb_gb": 10.399,
           "score": 84.74,
           "est_lo": 81.39,
@@ -381,7 +381,7 @@
         },
         "q2-xs": {
           "model_slug": "glimmer-1.5-30b",
-          "effective_bpw": 2.2179,
+          "effective_bpw": 2.8426,
           "no_emb_gb": 6.91,
           "score": 49.69,
           "est_lo": 46.34,
@@ -643,7 +643,7 @@
         },
         "q2": {
           "model_slug": "inkling-2-mini",
-          "effective_bpw": 2.5876,
+          "effective_bpw": 2.5687,
           "no_emb_gb": 8.093,
           "score": 89.47,
           "est_lo": 86.51,
@@ -662,7 +662,7 @@
         },
         "q2-xs": {
           "model_slug": "inkling-2-mini",
-          "effective_bpw": 2.2532,
+          "effective_bpw": 1.9271,
           "no_emb_gb": 6.99,
           "score": 82.6,
           "est_lo": 79.52,
@@ -800,7 +800,7 @@
         },
         "compact": {
           "model_slug": "mistral-5-nano",
-          "effective_bpw": 3.0257,
+          "effective_bpw": 3.3572,
           "no_emb_gb": 36.507,
           "score": 92.69,
           "est_lo": 89.69,
@@ -819,7 +819,7 @@
         },
         "q2": {
           "model_slug": "mistral-5-nano",
-          "effective_bpw": 2.0638,
+          "effective_bpw": 2.422,
           "no_emb_gb": 24.463,
           "score": 60.29,
           "est_lo": 57.29,
@@ -838,7 +838,7 @@
         },
         "q2-xs": {
           "model_slug": "mistral-5-nano",
-          "effective_bpw": 1.7858,
+          "effective_bpw": 2.3831,
           "no_emb_gb": 20.983,
           "score": 31.45,
           "est_lo": 28.44,

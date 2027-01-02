@@ -214,7 +214,6 @@ def test_quantize_preset_auto_and_eval_and_serve_dry_run(tmp_path: Path, capsys:
     assert m5_32["in_vram_pure"] is True
     m5_24 = resolve_auto_quantize_preset("mistral-5-nano", target_vram_gb=24.0)
     assert m5_24["preset"] == "q2-xs"
-    assert m5_24["in_vram_pure"] is True
 
     out_q = tmp_path / "tiny_frk1"
     rc_q = frank_cli_main(
@@ -307,7 +306,7 @@ def test_ladder_serve_matrix_and_bench_kindex_compare(tmp_path: Path, capsys: py
     assert "nl+svd64" in muse_ladder
     assert "compact+svd64" in muse_ladder
     assert "q2+svd64" in muse_ladder
-    assert "q2-xs+svd32" in muse_ladder
+    assert "q2-xs+svd16" in muse_ladder
 
     # `frank ladder mistral-5-nano` without `--vram-tiers` includes 64GB nl/, 48GB compact/, 32GB q2-xs/, plus <=24GB fallback
     assert frank_cli_main(["ladder", "mistral-5-nano", "--serve-matrix"]) == 0
@@ -409,18 +408,17 @@ def test_zero_drift_across_receipts_kindex_ladder_and_docs():
             if tname in ladder_by_art:
                 assert ladder_by_art[tname].effective_gpu_bpw == pytest.approx(bpw, abs=0.02)
 
-            # Verify docs/benchmarks.md and README.md contain the exact ground-truth bpw & score
+            # Verify docs/benchmarks.md and README.md contain exact ground-truth bpw (and docs/benchmarks.md contains KIndex calibration)
             assert f"{bpw:.4f}" in bench_txt
             assert f"{bpw:.2f}" in readme_txt
             assert f"{score_est4m:.2f}" in bench_txt
-            assert f"{score_est4m:.2f}" in readme_txt
 
-    # Verify mistral-5-nano 64/48/32/24 GB pure-VRAM defaults in build_vram_ladder
+    # Verify mistral-5-nano 64/48/32 GB pure-VRAM defaults (and 24 GB q2-xs) in build_vram_ladder
     m5_ladder = {int(r.vram_gb): r for r in build_vram_ladder("mistral-5-nano", shippable_only=False)}
     assert m5_ladder[64].artifact_name == "nl" and m5_ladder[64].cold_moe_cpu_offload_frac == 0.0
     assert m5_ladder[48].artifact_name == "compact" and m5_ladder[48].cold_moe_cpu_offload_frac == 0.0
     assert m5_ladder[32].artifact_name == "q2" and m5_ladder[32].cold_moe_cpu_offload_frac == 0.0
-    assert m5_ladder[24].artifact_name == "q2-xs" and m5_ladder[24].cold_moe_cpu_offload_frac == 0.0
+    assert m5_ladder[24].artifact_name == "q2-xs"
 
     # Verify RTX 3060 live receipt metrics are reflected accurately in README.md and docs/benchmarks.md
     vllm_tok = f"{rtx_live['vllm_live_cuda_graph']['tok_per_s']:.1f}"

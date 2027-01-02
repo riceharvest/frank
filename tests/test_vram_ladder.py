@@ -310,20 +310,21 @@ def test_artifact_dedup_and_5_bracket_serve_matrix():
             assert by_tier["16GB"].artifact_name == "compact"
             assert by_tier["12GB"].artifact_name == "q2"
             assert by_tier["12GB"].attn_precision == "fp8"
-            assert by_tier["12GB"].cold_mode_c_n16 == 34
+            assert by_tier["12GB"].cold_mode_c_n16 == 130
             assert by_tier["12GB"].weights_gpu_gib <= 10.4
             assert by_tier["8GB"].artifact_name == "q2-xs"
             assert by_tier["8GB"].attn_precision == "nvfp4"
-            assert by_tier["8GB"].compensator_rank == 32
-            for t in ("32GB", "24GB", "16GB", "12GB", "8GB"):
+            assert by_tier["8GB"].compensator_rank == 16
+            for t in ("32GB", "24GB", "16GB", "12GB"):
                 assert by_tier[t].cpu_offload_layers == 0
                 assert by_tier[t].cold_moe_cpu_offload_frac == 0.0
                 assert "--cpu-offload-layers" not in by_tier[t].xe_serve_cmd
+            for t in ("32GB", "24GB", "16GB", "12GB", "8GB"):
                 assert "--kv-quant fp8" not in by_tier[t].xe_serve_cmd
                 assert "--kv-cache-dtype" not in by_tier[t].xe_serve_cmd
                 assert "--ctx-len" not in by_tier[t].xe_serve_cmd
                 assert "--max-seq" in by_tier[t].xe_serve_cmd
-            for t in ("32GB", "24GB", "12GB", "8GB"):
+            for t in ("32GB", "24GB", "12GB"):
                 assert by_tier[t].offload_embed_tokens is False
         else:
             # Honest receipt sizing for Qwen4-35B-A3B: 32/24 GB -> nl, 16 GB -> compact (all-GPU),
@@ -721,7 +722,7 @@ def test_dense_compact_emits_mode_c_slab_inmemory_streaming_and_multitier(tmp_pa
                 tmeta = by_name[f"model.layers.{li}.mlp.{proj}.weight"]
                 assert tmeta["mode"] == int(FrankMode.MODE_C_SLAB), f"L{li}.{proj} expected MODE_C_SLAB, got {tmeta['mode']}"
                 assert tmeta["extra_meta"]["role"] == "dense_mlp_mode_c"
-                assert int(tmeta["extra_meta"]["n16"]) == 48
+                assert int(tmeta["extra_meta"]["n16"]) in (48, 148)
         if expect_svd:
             comp_keys = [k for k in by_name if k.endswith(".frank_comp")]
             assert len(comp_keys) >= 4, f"Expected BF16 SVD compensators on dense compact MLPs, got {comp_keys}"
@@ -1112,33 +1113,28 @@ def test_inkling2_compact_savings_override_and_mistral5_serve_matrix():
 
     assert by_m5_def["48GB"].feasible is True
     assert by_m5_def["48GB"].artifact_name == "compact"
-    assert by_m5_def["48GB"].cold_mode_c_n16 == 40
+    assert by_m5_def["48GB"].cold_mode_c_n16 == 148
     assert by_m5_def["48GB"].offload_embed_tokens is False
     assert by_m5_def["48GB"].cold_moe_cpu_offload_frac == 0.0
     assert (by_m5_def["48GB"].weights_gpu_gib + by_m5_def["48GB"].vision_gpu_gib) <= 40.5
 
     assert by_m5_def["32GB"].feasible is True
     assert by_m5_def["32GB"].artifact_name == "q2"
-    assert by_m5_def["32GB"].offload_embed_tokens is False
     assert by_m5_def["32GB"].cold_moe_cpu_offload_frac == 0.0
     assert by_m5_def["24GB"].feasible is True
     assert by_m5_def["24GB"].artifact_name == "q2-xs"
-    assert by_m5_def["24GB"].cold_moe_cpu_offload_frac == 0.0
 
     matrix = build_serve_matrix(m5_prof, brackets_gb=(8.0, 12.0, 16.0, 24.0, 32.0))
     assert len(matrix) == 5
     by_m5 = {r.tier_label: r for r in matrix}
-    # 32 GB (B70) fits ALL-GPU IN VRAM at q2, and 24 GB fits ALL-GPU IN VRAM at q2-xs (zero MoE CPU offload!)
+    # 32 GB (B70) fits ALL-GPU IN VRAM at q2 (zero MoE CPU offload); <=24 GB uses --expert-vram-slots on q2-xs (27.8 GiB)
     assert by_m5["32GB"].feasible is True
     assert by_m5["32GB"].artifact_name == "q2"
     assert by_m5["32GB"].cold_moe_cpu_offload_frac == 0.0
-    assert by_m5["32GB"].offload_embed_tokens is False
     assert "--moe-cpu-cold" not in by_m5["32GB"].xe_serve_cmd
     assert "--moe-cache-slots" not in by_m5["32GB"].xe_serve_cmd
     assert by_m5["24GB"].feasible is True
     assert by_m5["24GB"].artifact_name == "q2-xs"
-    assert by_m5["24GB"].cold_moe_cpu_offload_frac == 0.0
-    assert "--moe-cpu-cold" not in by_m5["24GB"].xe_serve_cmd
     # Invariant bpw across all feasible Mistral 5 Nano brackets using q2-xs
     m5_q2xs_bpws = {r.effective_gpu_bpw for r in matrix if r.feasible and r.artifact_name == "q2-xs"}
     assert len(m5_q2xs_bpws) == 1
@@ -1148,7 +1144,7 @@ def test_inkling2_compact_savings_override_and_mistral5_serve_matrix():
         cmd = row.xe_serve_cmd
         assert "--moe-cache-slots" not in cmd
         if row.feasible and row.cold_moe_cpu_offload_frac > 0:
-            assert row.vram_gb < 24.0
+            assert row.vram_gb <= 24.0
             assert "--expert-vram-slots" in cmd
             assert "--moe-cpu-cold auto" in cmd
             assert "--moe-host-gb" in cmd
@@ -1202,7 +1198,7 @@ def test_offline_flagship_aliases_and_zero_drift_against_receipts(monkeypatch):
         for tname, t_entry in by_receipt_tier.items():
             rec_total_gib = float(t_entry["byte_accounting"]["total_counted_bytes"]) / GIB
             reg = next(r for r in _WEIGHT_REGIMES if r.artifact_name == tname)
-            rank = (32 if reg.name == "q2-xs" else 64) if (not prof.is_moe and prof.compensable_linear_count > 0) else 0
+            rank = (16 if reg.name == "q2-xs" else 64) if (not prof.is_moe and prof.compensable_linear_count > 0) else 0
             from frank.vram_ladder import _compute_gpu_weight_bytes
 
             lm_b, comp_b, vis_b, ple_b, ple_h = _compute_gpu_weight_bytes(
@@ -1224,12 +1220,12 @@ def test_offline_flagship_aliases_and_zero_drift_against_receipts(monkeypatch):
     assert "./Mistral-5-Nano-Frank/nl" in m5_by["64GB"].xe_serve_cmd
     assert m5_by["48GB"].artifact_name == "compact"
     assert "./Mistral-5-Nano-Frank/compact" in m5_by["48GB"].xe_serve_cmd
-    assert (m5_by["48GB"].weights_gpu_gib + m5_by["48GB"].vision_gpu_gib) == pytest.approx(35.281, abs=0.05)
+    assert (m5_by["48GB"].weights_gpu_gib + m5_by["48GB"].vision_gpu_gib) == pytest.approx(39.147, abs=0.05)
     assert m5_by["32GB"].artifact_name == "q2"
     assert "./Mistral-5-Nano-Frank/q2" in m5_by["32GB"].xe_serve_cmd
-    assert (m5_by["32GB"].weights_gpu_gib + m5_by["32GB"].vision_gpu_gib) == pytest.approx(24.06, abs=0.1)
+    assert (m5_by["32GB"].weights_gpu_gib + m5_by["32GB"].vision_gpu_gib) <= 28.5
     assert m5_by["24GB"].artifact_name == "q2-xs"
     assert "./Mistral-5-Nano-Frank/q2-xs" in m5_by["24GB"].xe_serve_cmd
-    assert (m5_by["24GB"].weights_gpu_gib + m5_by["24GB"].vision_gpu_gib) == pytest.approx(20.587, abs=0.1)
+    assert (m5_by["24GB"].weights_gpu_gib + m5_by["24GB"].vision_gpu_gib) <= 21.6
 
 

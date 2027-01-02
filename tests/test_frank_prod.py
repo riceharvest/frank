@@ -602,7 +602,7 @@ class TestVLLMPluginAndCLI:
         assert env_vars["UNISPEC_PROFILE"] == "agent-parallel"
         assert "--port" in vllm_argv and "8088" in vllm_argv
 
-        rc_s = frank_serve_main([str(out_dir), "--profile", "agent-parallel-longctx", "--dry-run"])
+        rc_s = frank_serve_main([str(out_dir), "--backend", "vllm", "--profile", "agent-parallel-longctx", "--dry-run"])
         assert rc_s == 0
         serve_line = capsys.readouterr().out
         assert "MANIFOLD_KV_ABSORBED_RV=1" in serve_line
@@ -3817,7 +3817,7 @@ class TestM3RuntimeIntegrationAndArchLoaders:
             tie_word_embeddings=False,
         )
         dense_m = Qwen2ForCausalLM(dense_cfg).to(torch.float32).eval()
-        for preset_name, expected_n16_set in (("q2", {32, 34, 36}), ("q2-xs", {24, 28})):
+        for preset_name, expected_n16_set in (("q2", {130, 132}), ("q2-xs", {130})):
             out_d = tmp_path / f"dense_{preset_name}"
             rep_d = quantize_hf_model(
                 dense_m,
@@ -3902,7 +3902,7 @@ class TestM3RuntimeIntegrationAndArchLoaders:
             tie_word_embeddings=False,
         )
         moe_m = MixtralForCausalLM(moe_cfg).to(torch.float32).eval()
-        for preset_name, expected_n16_set in (("q2", {32, 34, 36}), ("q2-xs", {24, 28})):
+        for preset_name, expected_n16_set in (("q2", {130, 132}), ("q2-xs", {128})):
             out_m = tmp_path / f"moe_{preset_name}"
             rep_m = quantize_hf_model(
                 moe_m,

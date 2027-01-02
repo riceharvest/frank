@@ -26,6 +26,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 import hashlib
 import json
 import math
+import os
 import shutil
 import struct
 import threading
@@ -1249,6 +1250,9 @@ class StreamingFRK1Writer:
 
     def _writer_loop(self) -> None:
         assert self._write_q is not None
+        _fadvise = getattr(os, "posix_fadvise", None)
+        _dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+        bytes_since_advise = 0
         try:
             while not self._stop_event.is_set():
                 try:
@@ -1261,8 +1265,18 @@ class StreamingFRK1Writer:
                 if pad > 0:
                     self._fh.write(b"\x00" * pad)
                 mv, _owner = _tensor_to_memoryview(tensor_cpu)
+                n_w = pad + len(mv)
                 self._fh.write(mv)
                 del mv, _owner, tensor_cpu, item
+                bytes_since_advise += n_w
+                if bytes_since_advise >= 64 * 1024 * 1024:
+                    self._fh.flush()
+                    if _fadvise is not None and _dontneed is not None:
+                        try:
+                            _fadvise(self._fh.fileno(), 0, self._fh.tell(), _dontneed)
+                        except OSError:
+                            pass
+                    bytes_since_advise = 0
         except BaseException as exc:
             if self._worker_exc is None:
                 self._worker_exc = exc

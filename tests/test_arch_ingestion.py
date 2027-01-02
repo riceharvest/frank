@@ -657,8 +657,8 @@ def test_q2_and_q2_xs_presets_streaming_dense_inkling_and_mistral_six_laws(tmp_p
     )
 
     for preset_name, exp_n16, exp_attn_mode, exp_emb_mode in (
-        ("q2", 34, FrankMode.FP8_BLK128, FrankMode.MODE_N_NVFP4),
-        ("q2-xs", 24, FrankMode.MODE_N_NVFP4, FrankMode.MODE_C_SLAB),
+        ("q2", 130, FrankMode.FP8_BLK128, FrankMode.MODE_N_NVFP4),
+        ("q2-xs", 130, FrankMode.MODE_N_NVFP4, FrankMode.MODE_C_SLAB),
     ):
         out_d = tmp_path / f"dense_{preset_name}"
         rep_d = quantize_hf_model_streaming(

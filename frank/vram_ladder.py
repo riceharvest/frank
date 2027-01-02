@@ -60,6 +60,11 @@ BYTES_PER_PARAM: Dict[str, float] = {
     "nvfp4": 0.5628,       # 4b E2M1 + 8b E4M3 / 16 (4.50 bpw = 0.5625) + align
     "mxfp4": 0.5320,       # 4b E2M1 + 8b UE8M0 / 32 (4.25 bpw = 0.53125) + align
     "int4": 0.5160,        # 4b uint4b8 + FP16 / 128 (4.125 bpw) + align
+    "mode_c_n150": 0.4075, # 3.260 bpw Mode-C v2 H_32 3b G=32
+    "mode_c_n148": 0.3919, # 3.135 bpw Mode-C v2 H_32 3b G=64
+    "mode_c_n132": 0.2825, # 2.260 bpw Mode-C v2 H_32 2b G=32
+    "mode_c_n130": 0.2669, # 2.135 bpw Mode-C v2 H_32 2b G=64
+    "mode_c_n128": 0.2200, # 1.760 bpw Mode-C v2 H_32 1.58b ternary G=64
     "mode_c_n48": 0.3760,  # 3.008 bpw Mode-C 0x3600 slab (exact measured)
     "mode_c_n44": 0.3450,  # 2.758 bpw Mode-C 0x3600 slab (exact measured)
     "mode_c_n42": 0.3294,  # 2.635 bpw Mode-C 0x3600 slab
@@ -934,13 +939,13 @@ _WEIGHT_REGIMES: Tuple[_WeightRegime, ...] = (
         base_mode="nvfp4",
         attn_precision="fp8",
         interior_codec_moe="mode_c_n44",
-        interior_codec_dense="mode_c_n48",
+        interior_codec_dense="mode_c_n148",
         spine_codec="fp8",
         lm_head_policy="no_mode_c_tail",
         allow_cold_mode_c=True,
         cold_mode_c_n16_moe=44,
-        cold_mode_c_n16_dense=48,
-        quality_score=0.870,
+        cold_mode_c_n16_dense=148,
+        quality_score=0.900,
         marlin_pure=False,
         requires_compact_kernel=True,
         quantize_embed_vision=True,
@@ -951,14 +956,14 @@ _WEIGHT_REGIMES: Tuple[_WeightRegime, ...] = (
         preset="q2",
         base_mode="nvfp4",
         attn_precision="nvfp4",
-        interior_codec_moe="mode_c_n32",
-        interior_codec_dense="mode_c_n34",
+        interior_codec_moe="mode_c_n130",
+        interior_codec_dense="mode_c_n130",
         spine_codec="fp8",
         lm_head_policy="no_mode_c_tail",
         allow_cold_mode_c=True,
-        cold_mode_c_n16_moe=32,
-        cold_mode_c_n16_dense=34,
-        quality_score=0.770,
+        cold_mode_c_n16_moe=130,
+        cold_mode_c_n16_dense=130,
+        quality_score=0.830,
         marlin_pure=False,
         requires_compact_kernel=True,
         compact_nvfp4_layers_cap=1,
@@ -972,22 +977,22 @@ _WEIGHT_REGIMES: Tuple[_WeightRegime, ...] = (
         preset="q2-xs",
         base_mode="nvfp4",
         attn_precision="nvfp4",
-        interior_codec_moe="mode_c_n24",
-        interior_codec_dense="mode_c_n24",
+        interior_codec_moe="mode_c_n128",
+        interior_codec_dense="mode_c_n130",
         spine_codec="nvfp4",
-        lm_head_policy="zipf_compact",
+        lm_head_policy="no_mode_c_tail",
         allow_cold_mode_c=True,
-        cold_mode_c_n16_moe=24,
-        cold_mode_c_n16_dense=24,
-        quality_score=0.690,
+        cold_mode_c_n16_moe=128,
+        cold_mode_c_n16_dense=130,
+        quality_score=0.785,
         marlin_pure=False,
         requires_compact_kernel=True,
         compact_nvfp4_layers_cap=0,
         quantize_embed_vision=True,
         dense_edge_codec="nvfp4",
         dense_attn_codec="nvfp4",
-        dense_embed_codec="mode_c_n28",
-        dense_lm_head_policy="zipf_compact",
+        dense_embed_codec="mode_c_n130",
+        dense_lm_head_policy="no_mode_c_tail",
     ),
 )
 
@@ -1103,12 +1108,12 @@ def _resolve_compact_regime_for_profile(profile: ModelArchitectureProfile, regim
             preset=regime.preset,
             base_mode=regime.base_mode,
             attn_precision=regime.attn_precision,
-            interior_codec_moe="mode_c_n40",
+            interior_codec_moe="mode_c_n148",
             interior_codec_dense=regime.interior_codec_dense,
             spine_codec=regime.spine_codec,
             lm_head_policy=regime.lm_head_policy,
             allow_cold_mode_c=regime.allow_cold_mode_c,
-            cold_mode_c_n16_moe=40,
+            cold_mode_c_n16_moe=148,
             cold_mode_c_n16_dense=regime.cold_mode_c_n16_dense,
             quality_score=regime.quality_score,
             marlin_pure=regime.marlin_pure,
@@ -1119,7 +1124,7 @@ def _resolve_compact_regime_for_profile(profile: ModelArchitectureProfile, regim
             dense_attn_codec=regime.dense_attn_codec,
         )
     if (
-        regime.name == "q2"
+        regime.name in ("q2", "q2-xs")
         and profile.is_moe
         and profile.lm_core_params >= LARGE_MODEL_CORE_PARAMS_THRESHOLD
     ):
@@ -1129,12 +1134,12 @@ def _resolve_compact_regime_for_profile(profile: ModelArchitectureProfile, regim
             preset=regime.preset,
             base_mode=regime.base_mode,
             attn_precision=regime.attn_precision,
-            interior_codec_moe="mode_c_n28",
+            interior_codec_moe="mode_c_n130",
             interior_codec_dense=regime.interior_codec_dense,
             spine_codec=regime.spine_codec,
             lm_head_policy=regime.lm_head_policy,
             allow_cold_mode_c=regime.allow_cold_mode_c,
-            cold_mode_c_n16_moe=28,
+            cold_mode_c_n16_moe=130,
             cold_mode_c_n16_dense=regime.cold_mode_c_n16_dense,
             quality_score=regime.quality_score,
             marlin_pure=regime.marlin_pure,
@@ -1245,7 +1250,7 @@ def _compute_gpu_weight_bytes(
         if rec_tier is not None:
             rec_total = int(rec_tier["total_counted_bytes"])
             can_comp_rank = (
-                (32 if regime.name == "q2-xs" else 64)
+                (16 if regime.name == "q2-xs" else 64)
                 if (not profile.is_moe and profile.compensable_linear_count > 0)
                 else 0
             )
@@ -1456,7 +1461,7 @@ def plan_vram_tier(
     def _pick_comp_rank(reg: _WeightRegime, max_budget: int) -> Tuple[int, int]:
         if profile.is_moe or profile.compensable_linear_count <= 0:
             return 0, 0
-        cands = (32, 16) if reg.name == "q2-xs" else (64, 32, 16)
+        cands = (16,) if reg.name == "q2-xs" else (64, 32, 16)
         for r_cand in cands:
             cb = _compensator_bytes(profile, r_cand)
             if cb <= max(0, max_budget):
@@ -1650,7 +1655,7 @@ def plan_vram_tier(
         o_ple = ple_opts[0] if len(ple_opts) == 1 else (profile.engram_ple_params > 0)
         o_vis = vis_opts[-1]
         o_emb = emb_opts[-1]
-        comp_rank = 64 if profile.compensable_linear_count > 0 else 0
+        comp_rank = (16 if reg_off.name == "q2-xs" else 64) if profile.compensable_linear_count > 0 else 0
         best_dense_score = -1e9
         for kv_name, _, _, _, kv_q, uses_mkv in kv_pool:
             kv_b = compute_kv_cache_bytes(profile, req_ctx, kv_name, batch_size=batch_size)

@@ -40,8 +40,12 @@ from .mode_c import (
     _ModeCHessianBlockPlan,
     _build_mode_c_hessian_plan,
     _quantize_mode_c_2d_with_optional_ldlq,
+    dequantize_mode_c,
+    is_mode_c_v2,
+    mode_c_bpw,
     pack_mode_c_2d_rows,
     quantize_mode_c,
+    quantize_mode_c_v2_2d_ldlq,
 )
 from .mode_m import (
     MXFP4_CMID,
@@ -1953,6 +1957,45 @@ def schur_replay_mode_c_quantize(
     else:
         h_diag_f = torch.ones((k,), device=dev, dtype=torch.float32)
 
+    if is_mode_c_v2(n16):
+        wf = weight.detach().to(device=dev, dtype=torch.float32)
+        slab_rtn = quantize_mode_c(wf, n16=int(n16))
+        if weight.ndim == 2 and xq_f is not None and use_full_hessian:
+            wh_rtn = dequantize_mode_c(slab_rtn, dtype=torch.float32)
+            y_ref = torch.matmul(xq_f, wf.T)
+            mse_rtn = float((y_ref - torch.matmul(xq_f, wh_rtn.T)).pow(2).mean().item())
+            del wh_rtn
+            slab_ldlq, wh_ldlq = quantize_mode_c_v2_2d_ldlq(
+                wf,
+                n16=int(n16),
+                woodbury_x=xq_f,
+                damp_rel=max(float(damping), 0.01),
+            )
+            mse_ldlq = float((y_ref - torch.matmul(xq_f, wh_ldlq.T)).pow(2).mean().item())
+            del wh_ldlq
+            if math.isfinite(mse_ldlq) and mse_ldlq <= mse_rtn:
+                return ModeCSchurReplayResult(
+                    slab=slab_ldlq,
+                    clip_percentile=1.0,
+                    output_mse_rtn=mse_rtn,
+                    output_mse_final=mse_ldlq,
+                    used_fallback_rtn=False,
+                )
+            return ModeCSchurReplayResult(
+                slab=slab_rtn,
+                clip_percentile=1.0,
+                output_mse_rtn=mse_rtn,
+                output_mse_final=mse_rtn,
+                used_fallback_rtn=True,
+            )
+        return ModeCSchurReplayResult(
+            slab=slab_rtn,
+            clip_percentile=1.0,
+            output_mse_rtn=0.0,
+            output_mse_final=0.0,
+            used_fallback_rtn=False,
+        )
+
     # Compute H^{-1} / Woodbury and Block-512 Schur plan ONCE across all experts & clip candidates
     # When T < max(128, K // 4), rank-deficient dense Woodbury overfits T seen tokens -> disable
     # dense off-diagonal Woodbury and fall back to diagonal-weighted h_diag + clip_percentile search.
@@ -2123,10 +2166,10 @@ def schur_replay_mode_c_quantize(
 # Mixed-Rate Bit Allocation (KLD/Fisher + Six-Law + Loop Amplification)
 # =============================================================================
 
-DENSE_COMPACT_N16_RUNGS: Tuple[int, ...] = (44, 46, 48, 52, 56)
+DENSE_COMPACT_N16_RUNGS: Tuple[int, ...] = (148, 150)
 MOE_COMPACT_N16_RUNGS: Tuple[int, ...] = (40, 42, 44, 48)
-Q2_DENSE_N16_RUNGS: Tuple[int, ...] = (28, 32, 34, 36)
-Q2_MOE_N16_RUNGS: Tuple[int, ...] = (28, 32, 34, 36)
+Q2_DENSE_N16_RUNGS: Tuple[int, ...] = (128, 130, 132)
+Q2_MOE_N16_RUNGS: Tuple[int, ...] = (128, 130, 132)
 _DOWN_PROJ_NAMES = frozenset({"down_proj", "w2", "c_proj", "fc2"})
 _ATTN_PROJ_NAMES = frozenset({
     "q_proj", "k_proj", "v_proj", "o_proj", "qkv_proj", "c_attn",
@@ -2375,7 +2418,7 @@ def allocate_mixed_rate_bits(
             )
             # Check budget feasibility for NVFP4 promotion
             q_total_params = sum(it.numel for it, _, _ in quantizable)
-            min_bpw = float(min(resolved_moe_rungs)) / 16.0
+            min_bpw = min(mode_c_bpw(r) for r in resolved_moe_rungs)
             max_extra_bits = max(0.0, (float(budget_bpw) - min_bpw) * float(q_total_params))
             used_extra_bits = 0.0
             for l_idx in ranked_layers:
@@ -2388,7 +2431,7 @@ def allocate_mixed_rate_bits(
                         used_extra_bits += extra
 
     # Allocate rungs across remaining Mode-C quantizable tensors
-    rungs = sorted(int(r) for r in (resolved_moe_rungs if is_moe else resolved_dense_rungs))
+    rungs = sorted((int(r) for r in (resolved_moe_rungs if is_moe else resolved_dense_rungs)), key=mode_c_bpw)
     for r in rungs:
         if r not in VALID_N16_VALUES:
             raise ValueError(f"Invalid Mode-C n16 rung {r}; expected in {VALID_N16_VALUES}")
@@ -2412,10 +2455,10 @@ def allocate_mixed_rate_bits(
     target_q_bits = float(budget_bpw) * float(q_total_params)
     min_rung = rungs[0]
     cur_rung_idx: Dict[str, int] = {it.name: 0 for it, _, _ in mode_c_items}
-    cur_bits = nvfp4_bits_used + sum((float(min_rung) / 16.0) * float(it.numel) for it, _, _ in mode_c_items)
+    cur_bits = nvfp4_bits_used + sum(mode_c_bpw(min_rung) * float(it.numel) for it, _, _ in mode_c_items)
 
     # Compute baseline uniform distortion at the closest uniform bpw <= budget_bpw
-    uniform_bpw = min(float(rungs[-1]) / 16.0, max(float(rungs[0]) / 16.0, float(budget_bpw)))
+    uniform_bpw = min(mode_c_bpw(rungs[-1]), max(mode_c_bpw(rungs[0]), float(budget_bpw)))
     baseline_dist = sum(_distortion(eff_s, uniform_bpw) for _, _, eff_s in quantizable)
 
     # Greedy MCKP marginal-distortion-drop-per-bit upgrades
@@ -2434,8 +2477,8 @@ def allocate_mixed_rate_bits(
                 idx = layer_rungs[k_l]
                 if idx + 1 >= len(rungs):
                     continue
-                b_cur = float(rungs[idx]) / 16.0
-                b_nxt = float(rungs[idx + 1]) / 16.0
+                b_cur = mode_c_bpw(rungs[idx])
+                b_nxt = mode_c_bpw(rungs[idx + 1])
                 grp_numel = sum(it.numel for it, _, _ in grp)
                 delta_bits = (b_nxt - b_cur) * float(grp_numel)
                 if cur_bits + delta_bits > target_q_bits + 1e-6:
@@ -2461,8 +2504,8 @@ def allocate_mixed_rate_bits(
                 idx = cur_rung_idx[it.name]
                 if idx + 1 >= len(rungs):
                     continue
-                b_cur = float(rungs[idx]) / 16.0
-                b_nxt = float(rungs[idx + 1]) / 16.0
+                b_cur = mode_c_bpw(rungs[idx])
+                b_nxt = mode_c_bpw(rungs[idx + 1])
                 delta_bits = (b_nxt - b_cur) * float(it.numel)
                 if cur_bits + delta_bits > target_q_bits + 1e-6:
                     continue
@@ -2483,7 +2526,7 @@ def allocate_mixed_rate_bits(
             pred_dist += _distortion(eff_s, assignments[it.name].bpw)
             continue
         r_val = rungs[cur_rung_idx[it.name]]
-        b_val = float(r_val) / 16.0
+        b_val = mode_c_bpw(r_val)
         assignments[it.name] = TensorBitAssignment(
             it.name, "mode_c", b_val, r_val, None, eff_s, li
         )
@@ -2717,7 +2760,7 @@ class CompactRecipeDefaults:
     default_calib_mode: str = "full"
     fallback_calib_mode: str = "online"
     dense_n16_rungs: Tuple[int, ...] = DENSE_COMPACT_N16_RUNGS
-    dense_default_n16: int = 48
+    dense_default_n16: int = 148
     moe_n16_rungs: Tuple[int, ...] = MOE_COMPACT_N16_RUNGS
     moe_default_n16: int = 44
     compact_nvfp4_layers: int = 2
@@ -2763,9 +2806,9 @@ class Q2RecipeDefaults:
     default_calib_mode: str = "full"
     fallback_calib_mode: str = "online"
     dense_n16_rungs: Tuple[int, ...] = Q2_DENSE_N16_RUNGS
-    dense_default_n16: int = 32
+    dense_default_n16: int = 130
     moe_n16_rungs: Tuple[int, ...] = Q2_MOE_N16_RUNGS
-    moe_default_n16: int = 32
+    moe_default_n16: int = 130
     compact_nvfp4_layers: int = 1
     dense_down_proj_compensator_rank: int = 64
     dense_gate_up_compensator_rank: int = 32
